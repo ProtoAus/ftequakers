@@ -12,6 +12,7 @@ See gl_terrain.h for terminology, networking notes, etc.
 #include "glquake.h"
 #include "shader.h"
 #include "com_mesh.h"
+#include "com_bih.h"
 
 #include "pr_common.h"
 
@@ -6454,6 +6455,7 @@ static brushes_t *Terr_Brush_Insert(model_t *model, heightmap_t *hm, brushes_t *
 	if (out->patch && (out->patch->subdiv[0] || out->patch->subdiv[1]))
 		out->patch->tessvert = PatchInfo_Evaluate(out->patch->cp, out->patch->numcp, out->patch->subdiv, out->patch->tesssize);
 
+	BIH_CollisionChanged(); // The brush/patch and the containing model's reach changed in place.
 	return out;
 }
 
@@ -6519,6 +6521,7 @@ static void Terr_Brush_DeleteIdx(heightmap_t *hm, size_t idx)
 	//plug the hole with some other brush.
 	if (idx < hm->numbrushes)
 		hm->wbrushes[idx] = hm->wbrushes[hm->numbrushes];
+	BIH_CollisionChanged();
 }
 static qboolean Terr_Brush_DeleteId(heightmap_t *hm, unsigned int brushid)
 {
@@ -6766,6 +6769,8 @@ void CL_Parse_BrushEdit(void)
 	{
 		brushes_t brush;
 		size_t tempmemsize;
+		void *tempmem;
+		qboolean have = false;
 
 		hm = CL_BrushEdit_ForceContext(mod);	//do this early, to ensure that the textures are correct
 
@@ -6773,10 +6778,16 @@ void CL_Parse_BrushEdit(void)
 		tempmemsize = Brush_DeserialiseHeader(&brush, (cmd == hmcmd_patch_insert));
 		if (!tempmemsize)
 			Host_EndGame("CL_Parse_BrushEdit: unparsable %s\n", brush.ispatch?"patch":"brush");
-		if (!Brush_Deserialise(hm, &brush, alloca(tempmemsize)))
+		tempmem = BZ_Malloc(tempmemsize);	//FTESurf P2040: sized by the server's count (up to ~1 MB), so not on the stack
+		if (!Brush_Deserialise(hm, &brush, tempmem))
+		{
+			BZ_Free(tempmem);
 			Host_EndGame("CL_Parse_BrushEdit: unparsable %s\n", brush.ispatch?"patch":"brush");
+		}
 
-		if (!ignore)	//ignore if we're the server, we should already have it anyway (but might need it for demos, hence why its still sent).
+		//FTESurf P2040: without a terrain context (no such model, or one that can't hold brushes) there is nothing to
+		//add it to, and its textures were never looked up.
+		if (!ignore && hm)	//ignore if we're the server, we should already have it anyway (but might need it for demos, hence why its still sent).
 		{
 			if (brush.id)
 			{
@@ -6789,12 +6800,17 @@ void CL_Parse_BrushEdit(void)
 					{
 						brushes_t *br = &hm->wbrushes[i];
 						if (br->id == brush.id)
-							return;	//we already have it. assume we just edited it.
+						{
+							have = true;	//we already have it. assume we just edited it.
+							break;
+						}
 					}
 				}
 			}
-			Terr_Brush_Insert(mod, hm, &brush);
+			if (!have)
+				Terr_Brush_Insert(mod, hm, &brush);
 		}
+		BZ_Free(tempmem);
 	}
 	else if (cmd == hmcmd_prespawning)
 	{	//delete all
@@ -6815,11 +6831,14 @@ void CL_Parse_BrushEdit(void)
 	{	//ent edit
 		int id = MSG_ReadLong();
 		const char *data;
-		int idx = mod->numentityinfo, i;
+		int idx, i;
 		if (cmd == hmcmd_ent_edit)
 			data = MSG_ReadString();
 		else
 			data = NULL;
+		if (!mod)
+			return;	//FTESurf P2040: no such model
+		idx = mod->numentityinfo;
 
 		//convert id to idx
 		for (i = 0; i < mod->numentityinfo; i++)
@@ -6957,6 +6976,12 @@ qboolean SV_Parse_BrushEdit(void)
 	{
 		brushes_t brush;
 		size_t tempmemsize;
+		void *tempmem;
+		if (!authorise)
+		{	//don't parse or allocate anything for them. we can't skip it safely, so the rest of the message is ignored too.
+			SV_PrintToClient(host_client, PRINT_MEDIUM, "Brush editing ignored: you are not a mapper\n");
+			return false;
+		}
 		memset(&brush, 0, sizeof(brush));
 		brush.ispatch = (cmd == hmcmd_patch_insert);
 
@@ -6966,21 +6991,27 @@ qboolean SV_Parse_BrushEdit(void)
 			Con_Printf("SV_Parse_BrushEdit: %s sent an abusive %s\n", host_client->name, brush.ispatch?"patch":"brush");
 			return false;
 		}
-		if (!Brush_Deserialise(hm, &brush, alloca(tempmemsize)))
+		tempmem = BZ_Malloc(tempmemsize);	//FTESurf P2040: sized by the sender's count (up to ~1 MB), so not on the stack
+		if (!Brush_Deserialise(hm, &brush, tempmem))
 		{
+			BZ_Free(tempmem);
 			Con_Printf("SV_Parse_BrushEdit: %s sent an unparsable brush\n", host_client->name);
 			return false;
 		}
 
 		if (!authorise)
 		{
+			BZ_Free(tempmem);
 			SV_PrintToClient(host_client, PRINT_MEDIUM, "Brush editing ignored: you are not a mapper\n");
 			return true;
 		}
 
 		Terr_Brush_DeleteId(hm, brush.id);
 		if (!Terr_Brush_Insert(mod, hm, &brush))
+		{
+			BZ_Free(tempmem);
 			return true;	//looks mostly valid, but something was degenerate. fpu precision...
+		}
 
 		//FIXME: expand the world entity's sizes if needed?
 
@@ -6991,6 +7022,7 @@ qboolean SV_Parse_BrushEdit(void)
 			Patch_Serialise(&sv.multicast, &brush);
 		else
 			Brush_Serialise(&sv.multicast, &brush);
+		BZ_Free(tempmem);
 		SV_MulticastProtExt(vec3_origin, MULTICAST_ALL_R, ~0, 0, 0);
 		return true;
 	}
@@ -6998,7 +7030,7 @@ qboolean SV_Parse_BrushEdit(void)
 	{
 		unsigned int entid = MSG_ReadLong();
 		char *keyvals = (cmd == hmcmd_ent_edit)?MSG_ReadString():NULL;
-		if (mod->submodelof != mod)
+		if (!mod || mod->submodelof != mod)
 			return true;
 		if (!authorise)
 		{
@@ -8786,6 +8818,8 @@ void *Mod_LoadTerrainInfo(model_t *mod, char *loadname, qboolean force)
 
 	hm->exteriorcontents = FTECONTENTS_EMPTY;	//bsp geometry outside the heightmap
 
+	// A live editor can attach this to an already-loaded model. Prediction must drop its old static-list stamp.
+	BIH_CollisionChanged();
 	return hm;
 }
 
@@ -8989,6 +9023,8 @@ void Mod_Terrain_Create_f(void)
 	vfsfile_t *file;
 	model_t mod;
 	memset(&mod, 0, sizeof(mod));
+	if (Cmd_IsInsecure())
+		return;	//writes a map file
 	if (Cmd_Argc() < 2)
 	{
 		Con_Printf("%s: NAME \"DESCRIPTION\" SKYNAME DEFAULTGROUNDTEX DEFAULTHEIGHT DEFAULTWATER DEFAULTWATERHEIGHT seed\nGenerates a fresh maps/foo.hmp file. You may wish to edit it with notepad later to customise it. You will need csaddon.dat in order to edit the actual terrain.\n", Cmd_Argv(0));
@@ -9089,8 +9125,11 @@ void Mod_Terrain_Convert_f(void)
 {
 	model_t *mod;
 	heightmap_t *hm;
-	if (Cmd_FromGamecode())
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
 		return;
+	}
 
 	if (Cmd_Argc() >= 2)
 		mod = Mod_FindName(va("maps/%s.hmp", Cmd_Argv(1)));

@@ -157,6 +157,7 @@ pbool flag_qcfuncs;			//void() is a function type, and not a syntax error.
 pbool flag_allowuninit;		//ignore uninitialised locals, avoiding all private locals.
 pbool flag_embedsrc;		//embed all source files inside the .dat (can be opened with any zip program)
 pbool flag_noreflection;	//no reflection stuff, for smaller unsavable binaries.
+pbool flag_noarraydefs;		//no per-element array defs, for progs that are never saved (csqc, menuqc).
 pbool flag_nopragmafileline;//ignore #pragma file and #pragma line, so that I can actually read+debug xonotic's code.
 pbool flag_utf8strings;		//strings default to u8"" string rules.
 pbool flag_reciprocalmaths;	//unsafe maths optimisations
@@ -7248,6 +7249,8 @@ static void QCC_VerifyArgs_setviewprop (const char *funcname, QCC_ref_t **arglis
 //		{"VF_DP_CLEARSCENE",	201, ev_float},
 		{"VF_ACTIVESEAT",		202, ev_float, ev_float},
 		{"VF_AFOV",				203, ev_float},
+		{"VF_VIEWMODEL_AFOV",	227, ev_float},
+		{"VF_MOTIONVEL",		229, ev_vector},	//FTESurf P2276
 //		{"VF_SCREENVSIZE",		204, ev_vector},
 //		{"VF_SCREENPSIZE",		205, ev_vector},
 		{"VF_VIEWENTITY",		206, ev_float},
@@ -9009,7 +9012,10 @@ static QCC_sref_t QCC_PR_ParseFunctionCall (QCC_ref_t *funcref)	//warning, the f
 			{
 				e.ofs = param[0]->base.ofs;
 				e.cast = param[0]->cast;
-				e.sym = QCC_PR_DummyDef(e.cast, param[0]->base.sym->name, pr_scope, 0, param[0]->base.sym, 0, true, GDF_ALIAS|GDF_STRIP);
+				// This call-only alias must not shadow the global builtin in
+				// subsequent source expressions. It is not an initialized local.
+				e.sym = QCC_PR_DummyDef(e.cast, param[0]->base.sym->name, pr_scope, 0, param[0]->base.sym, 0, false, GDF_ALIAS|GDF_STRIP);
+				e.sym->builtinchecked = true;
 				e = QCC_PR_GenerateFunctionCallSref(newself, func, &e, 1);
 			}
 			else
@@ -16352,6 +16358,10 @@ static pbool QCC_FuncJumpsTo(int first, int last, int statement)
 	int st;
 	for (st = first; st < last; st++)
 	{
+		// BOUNDCHECK's NULL-typed b/c operands are immediate bounds,
+		// not relative branches. Never use them as reachability edges.
+		if (statements[st].op == OP_BOUNDCHECK)
+			continue;
 		if (pr_opcodes[statements[st].op].type_a == NULL)
 		{
 			if (st + statements[st].a.jumpofs == statement)
@@ -16506,6 +16516,10 @@ static void QCC_CompoundJumps(int first, int last)
 	int infloop;
 	for (st = first; st < last; st++)
 	{
+		// NULL operand types also describe BOUNDCHECK's literal bounds.
+		// Treating them as jump offsets can silently rewrite an array size.
+		if (statements[st].op == OP_BOUNDCHECK)
+			continue;
 		if (pr_opcodes[statements[st].op].type_a == NULL)
 		{
 			statement = st + statements[st].a.jumpofs;
@@ -16684,6 +16698,8 @@ int QCC_AStatementJumpsTo(int targ, int first, int last)
 	int st;
 	for (st = first; st < last; st++)
 	{
+		if (statements[st].op == OP_BOUNDCHECK)
+			continue;
 		if (pr_opcodes[statements[st].op].type_a == NULL)
 		{
 			if (st + statements[st].a.jumpofs == targ && statements[st].a.ofs)
@@ -18346,6 +18362,7 @@ QCC_def_t *QCC_PR_DummyDef(QCC_type_t *type, const char *name, QCC_function_t *s
 			redec = false;
 		}
 		def->arraysize = a>=0?0:arraysize;
+		def->arrayelement = a>=0;
 
 		def->s_line = pr_source_line;
 		def->unitn = s_unitn;
@@ -18861,10 +18878,21 @@ QCC_sref_t QCC_PR_GetSRef (QCC_type_t *type, const char *name, QCC_function_t *s
 		sr.ofs = 0;
 		if (def->deprecated)
 		{
-			if (*def->deprecated)	//we have a reason for it
-				QCC_PR_ParseWarning(pr_ignoredeprecation?WARN_MUTEDEPRECATEDVARIABLE:WARN_DEPRECATEDVARIABLE, "Variable \"%s\" is deprecated: %s", def->name, def->deprecated);
-			else		//we don't have any reason for it.
-				QCC_PR_ParseWarning(pr_ignoredeprecation?WARN_MUTEDEPRECATEDVARIABLE:WARN_DEPRECATEDVARIABLE, "Variable \"%s\" is deprecated", def->name);
+			QCC_def_t *checked = NULL;
+			// Keep checkbuiltin's warning suppression, but never resolve a
+			// subsequent call through its uninitialized local alias. Scope
+			// identity prevents this exemption leaking into another function.
+			if (scope)
+				for (checked = pr.local_head.nextlocal; checked; checked = checked->nextlocal)
+					if (checked->builtinchecked && !checked->subscoped_away && checked->scope == scope && checked->symbolheader == def->symbolheader)
+						break;
+			if (!checked)
+			{
+				if (*def->deprecated)	//we have a reason for it
+					QCC_PR_ParseWarning(pr_ignoredeprecation?WARN_MUTEDEPRECATEDVARIABLE:WARN_DEPRECATEDVARIABLE, "Variable \"%s\" is deprecated: %s", def->name, def->deprecated);
+				else		//we don't have any reason for it.
+					QCC_PR_ParseWarning(pr_ignoredeprecation?WARN_MUTEDEPRECATEDVARIABLE:WARN_DEPRECATEDVARIABLE, "Variable \"%s\" is deprecated", def->name);
+			}
 		}
 		return sr;
 	}
@@ -21361,7 +21389,8 @@ pbool QCC_Include(const char *filename, pbool newunit)
 	opr_file_p = pr_file_p;
 	oldcurrentchunk = currentchunk;
 
-	strcpy(fname, filename);
+	if (!QC_strlcpy(fname, filename, sizeof(fname)))
+		QCC_Error(ERR_NAMETOOLONG, "Include path exceeds %u bytes", (unsigned)sizeof(fname)-1);
 	QCC_LoadFile(fname, (void*)&newfile);
 
 	if (!newunit)

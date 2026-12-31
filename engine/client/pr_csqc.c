@@ -32,9 +32,17 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #ifdef CSQC_DAT
 
 #include "glquake.h"	//evil to include this
+#include "r_latewarp.h"
 #include "shader.h"
 
 #include "pr_common.h"
+#include "snd_vis.h"
+#include "com_bih.h"
+
+//FTESurf Patch 1446: r_spikes' per-frame counts (cl_screen.c reads and zeroes them); the times only while r_speeds_timing
+unsigned int r_spikes_entnew, r_spikes_entupd, r_spikes_pmoves, r_spikes_qcpmoves;
+double r_spikes_entus, r_spikes_predus[3], r_spikes_pmus, r_spikes_hookus;
+int r_spikes_physents;
 
 extern usercmd_t cl_pendingcmd[MAX_SPLITS];
 extern cvar_t sv_demo_write_csqc;
@@ -59,6 +67,17 @@ static qboolean csqc_isdarkplaces;
 #endif
 static qboolean csqc_nogameaccess;	/*the module is not trusted by the server, so isn't allowed to access origins+stuffcmds+etc*/
 static qboolean csqc_singlecheats;	/*single player or cheats active, allowing custom addons*/
+static float *csqc_pmove_rampcontact, *csqc_pmove_topspeed;
+//FTESurf Patch 1576: connected without cheats, no debugger may change the client's game code -- the ranked
+//input report lives there. poke_csqc's own rule, for every other way in (pipe, breakpoints, editor).
+qboolean CSQC_DebugAllowed(void)
+{
+	return csqc_singlecheats || !cls.state;
+}
+static int CSQC_DebugWriteBlocked(void *ppf)
+{
+	return ppf && ppf == (void*)csqcprogs && !CSQC_DebugAllowed();
+}
 static qboolean csqc_mayread;		/*csqc is allowed to ReadByte();*/
 static qboolean csqc_worldchanged;	/*make sure any caches are rebuilt properly before the next renderscene*/
 
@@ -67,6 +86,8 @@ static char csqc_printbuffer[8192];
 #define CSQCPROGSGROUP "CSQC progs control"
 cvar_t	pr_csqc_maxedicts = CVAR("pr_csqc_maxedicts", "65536");	//not tied to protocol nor server. can be set arbitrarily high, except for memory allocations.
 cvar_t	pr_csqc_memsize = CVAR("pr_csqc_memsize", "-1");
+//FTESurf Patch 2936: takes effect at once, in both directions
+static cvar_t	pr_csqc_jit = CVARFD("pr_csqc_jit", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Turns the client's game code into machine code as it runs, on 64-bit PCs. Faster. 0 interprets it, as before.");
 cvar_t	cl_csqcdebug = CVAR("cl_csqcdebug", "0");	//prints entity numbers which arrive (so I can tell people not to apply it to players...)
 static cvar_t	cl_csqc_nodeprecate = CVARAD("cl_csqc_nodeprecate", "0", "dpcompat_nocsqcwarnings", "When set, disables deprecation warnings.");
 cvar_t  cl_nocsqc = CVAR("cl_nocsqc", "0");
@@ -83,6 +104,12 @@ extern cvar_t	in_vraim;
 // standard effect cvars/sounds
 extern cvar_t r_explosionlight;
 extern cvar_t r_ragdoll_timescale;	//nettest: client ragdoll slow-mo/freeze (com_mesh.c)
+extern cvar_t r_ragdoll_rate;	//FTESurf Patch 2279: client ragdoll step rate (com_mesh.c)
+extern cvar_t r_ragdoll_async;	//FTESurf Patch 2281: client ragdoll steps on a worker thread (com_mesh.c)
+#if defined(USERBE) && defined(RAGDOLL)
+static void CSQC_RagKick(void);
+void CSQC_RagJoin(void);
+#endif
 extern sfx_t			*cl_sfx_wizhit;
 extern sfx_t			*cl_sfx_knighthit;
 extern sfx_t			*cl_sfx_tink1;
@@ -113,6 +140,7 @@ typedef struct {
 #undef globalentity
 #undef globalstring
 #undef globalfunction
+	float *portal_exitclip_normal, *portal_exitclip_dist;
 } csqcglobals_t;
 static csqcglobals_t csqcg;
 
@@ -151,6 +179,10 @@ static void CSQC_ChangeLocalPlayer(int seat)
 	if (csqc_nogameaccess)
 		return;	//don't give much info otherwise.
 
+	if (csqc_pmove_rampcontact)
+		*csqc_pmove_rampcontact = csqc_isdarkplaces ? 0 : csqc_playerview->simrampcontact;
+	if (csqc_pmove_topspeed)
+		*csqc_pmove_topspeed = csqc_isdarkplaces ? 0 : csqc_playerview->simtopspeed;
 	if (csqcg.view_angles)
 	{
 		csqcg.view_angles[0] = csqc_playerview->viewangles[0];
@@ -190,6 +222,33 @@ static void CSQC_ChangeLocalPlayer(int seat)
 	}
 }
 
+// Optional read-only exports must be float scalars.
+static float *CSQC_FindFloatGlobal(const char *name)
+{
+	etype_t type = ev_void;
+	float *value = (float *)PR_FindGlobal(csqcprogs, name, 0, &type);
+	if (!value || (type & 0xfff) != ev_float)
+		return NULL;
+	*value = 0;
+	return value;
+}
+
+/*FTESurf Patch 1938: the csprogs' `float latewarp_runack;` -- set by its .view writer once the run's header declares the
+  latched r_latewarp, cleared by the engine at every run edge (r_latewarp.c LateWarp_RunLatch). Only QC writes a QC
+  global, and an older csprogs has none, so a recorded run is warped only when its own header said so.*/
+static float *csqc_latewarpack;
+static func_t csqc_consolekeytext;
+float *CSQC_LateWarpAck(void)
+{
+	return csqcprogs ? csqc_latewarpack : NULL;
+}
+/*FTESurf Patch 2518: the csprogs' `float input_lookheld;`, nonzero while it pins the view (a held save-load key,
+  the resume count-in). It eats the mouse there, but r_latewarp reads the raw counts, so it stands aside too.*/
+static float *csqc_lookheld;
+qboolean CSQC_LookHeld(void)
+{
+	return csqcprogs && csqc_lookheld && *csqc_lookheld;
+}
 static void CSQC_FindGlobals(qboolean nofuncs)
 {
 	static eval_t junk;
@@ -217,6 +276,17 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 #undef globalstring
 #undef globalfunction
 
+	csqc_pmove_rampcontact = CSQC_FindFloatGlobal("pmove_rampcontact");
+	csqc_pmove_topspeed = CSQC_FindFloatGlobal("pmove_topspeed");
+	csqcg.predinput_sequence_lo = CSQC_FindFloatGlobal("predinput_sequence_lo");
+	csqcg.predinput_sequence_hi = CSQC_FindFloatGlobal("predinput_sequence_hi");
+	csqcg.portal_exitclip_normal = (float *)PR_FindGlobal(csqcprogs, "portal_exitclip_normal", 0, &typ);
+	if (csqcg.portal_exitclip_normal && (typ & 0xfff) != ev_vector)
+		csqcg.portal_exitclip_normal = NULL;
+	csqcg.portal_exitclip_dist = (float *)PR_FindGlobal(csqcprogs, "portal_exitclip_dist", 0, &typ);
+	if (csqcg.portal_exitclip_dist && (typ & 0xfff) != ev_float)
+		csqcg.portal_exitclip_dist = NULL;
+
 #define ensurefloat(name)	do{if (!csqcg.name) csqcg.name = &junk._float;}while(0)
 #define ensureint(name)		do{if (!csqcg.name) csqcg.name = &junk._int;  }while(0)
 #define ensurevector(name)	do{if (!csqcg.name) csqcg.name = junk._vector;}while(0)
@@ -240,7 +310,22 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 		csqcg.physics_mode = NULL;	//no thinks stuff
 		csqcg.pmove_org = NULL;	//can't make aimbots if you don't know where you're aiming from.
 		csqcg.pmove_vel = NULL;	//no dead reckoning please
+		csqc_pmove_rampcontact = csqc_pmove_topspeed = NULL;
 		csqcg.pmove_mins = csqcg.pmove_maxs = csqcg.pmove_jump_held = csqcg.pmove_waterjumptime = csqcg.pmove_onground = NULL; //I just want to kill theses
+		csqcg.CSQC_PredictPlayerPreMove = 0;
+		csqcg.predinput_apply = csqcg.predinput_origin = csqcg.predinput_velocity = NULL;
+		csqcg.predinput_onground = csqcg.predinput_pmtype = csqcg.predinput_forceduck = NULL;
+		csqcg.predinput_sequence_lo = csqcg.predinput_sequence_hi = csqcg.predinput_held = NULL;
+		csqcg.predinput_entgravity = csqcg.predinput_version = csqcg.predinput_noclipspeed = csqcg.predinput_carry = NULL;
+		csqcg.CSQC_PredictGroundVelocity = 0;
+		csqcg.predground_active = NULL;
+		csqcg.CSQC_PredictPlayerMove = 0;	//FTESurf P335: an untrusted module must not rewrite predicted movement
+		csqcg.predmove_org0 = csqcg.predmove_org = csqcg.predmove_vel = csqcg.predmove_basevel = NULL;
+		csqcg.predmove_bvfired = csqcg.predmove_offset = NULL;
+		csqcg.predmove_bvset = csqcg.predmove_bvsetflag = csqcg.predmove_wasground = NULL;
+		csqcg.predmove_onground = csqcg.predmove_pmtype = csqcg.predmove_buttons = csqcg.predmove_fixangle = NULL;
+		csqcg.predmove_ticks = csqcg.predmove_viewheight = NULL;
+		csqcg.predmove_mins = csqcg.predmove_maxs = csqcg.predmove_anglesnap = csqcg.predmove_cmdangles = NULL;
 		csqcg.input_sequence = NULL;
 		csqcg.input_angles = csqcg.input_movevalues = csqcg.input_buttons = csqcg.input_impulse = csqcg.input_lightlevel = csqcg.input_servertime = NULL;
 		csqcg.input_weapon = NULL;
@@ -336,6 +421,9 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 	csqc_world.g.defaultgravitydir = csqcg.global_gravitydir;
 	csqc_world.g.drawfont = (float*)PR_FindGlobal(csqcprogs, "drawfont", 0, NULL);
 	csqc_world.g.drawfontscale = (float*)PR_FindGlobal(csqcprogs, "drawfontscale", 0, NULL);
+	csqc_latewarpack = (float*)PR_FindGlobal(csqcprogs, "latewarp_runack", 0, NULL);	//FTESurf Patch 1938
+	csqc_lookheld = (float*)PR_FindGlobal(csqcprogs, "input_lookheld", 0, NULL);	//FTESurf Patch 2518
+	csqc_consolekeytext = nofuncs ? 0 : PR_FindFunction(csqcprogs, "CSQC_ConsoleKeyText", PR_ANY);
 
 	if (!csqc_world.g.physics_mode)
 	{
@@ -399,6 +487,7 @@ static int maxcsqcentities;
 static int csqcentsize;
 
 static const char *csqcmapentitydata;
+static void CSQC_EntText_Free(void);
 static qboolean csqcmapentitydataloaded;
 
 static unsigned int csqc_deprecated_warned;
@@ -499,6 +588,14 @@ static void cs_getframestate(csqcedict_t *in, unsigned int rflags, framestate_t 
 #endif
 	}
 
+	//nettest Patch 155: same reasoning as the SSQC builder in pr_cmds.c - this
+	//function fills the struct member by member and several of its callers keep
+	//a framestate_t on the stack, so an unwritten member is garbage.  CSQC drives
+	//its own animation clock, so the cross-fade gets exactly the value it read
+	//before this member existed.
+	out->g[FS_REG].seqtime   = out->g[FS_REG].frametime[0];
+	out->g[FST_BASE].seqtime = out->g[FST_BASE].frametime[0];
+
 
 #if defined(SKELETALOBJECTS) || defined(RAGDOLL)
 	out->bonecount = 0;
@@ -575,7 +672,12 @@ static void QCBUILTIN PF_cvar (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 
 	str = PR_GetStringOfs(prinst, OFS_PARM0);
 
-	if (!strcmp(str, "vid_conwidth"))
+	if (str[0] != 'v' || strncmp(str, "vid_con", 7))
+	{	//nearly every call: a thousand a frame
+		var = PF_Cvar_FindOrGet (str);
+		G_FLOAT(OFS_RETURN) = (var && !(var->flags & CVAR_NOUNSAFEEXPAND)) ? var->value : 0;
+	}
+	else if (!strcmp(str, "vid_conwidth"))
 	{
 		if (!csqc_isdarkplaces)	//don't warn when its unfixable...
 			csqc_deprecated("vid_conwidth - use (vector)getviewprop(VF_SCREENVSIZE)");
@@ -684,7 +786,8 @@ static int CS_FindModel(const char *name, int *free)
 	if (!name || !*name)
 		return 0;
 
-	fixedname = Mod_FixName(name, csqc_world.worldmodel->publicname);
+	//FTESurf Patch 2723: a vid_restart while the map is changing leaves no world until the new one arrives
+	fixedname = Mod_FixName(name, csqc_world.worldmodel?csqc_world.worldmodel->publicname:NULL);
 
 	for (i = 1; i < MAX_CSMODELS; i++)
 	{
@@ -770,6 +873,39 @@ static qboolean CopyCSQCEdictToEntity(csqcedict_t *fte_restrict in, entity_t *ft
 	memset(out, 0, sizeof(*out));
 	out->model = model;
 	out->pvscache = in->pvsinfo;
+	{	//FTESurf Patch 1698: the record where it is drawn this frame, for any rotation and scale: CSQC moves
+		//entities by field writes (no relink) and links ignore .scale, so pvsinfo can be stale or too small
+		extern qboolean R_EntPVSSource(void);
+		if (R_EntPVSSource())
+		{
+			float sc = in->xv->scale ? fabs(in->xv->scale) : 1;
+			float r = (model->radius > 0 ? model->radius : RadiusFromBounds(model->mins, model->maxs)) * sc;
+			vec3_t amin, amax;
+			int i;
+			// A displaced sheet's IQM covers the largest possible tile. Opt in only
+			// when the caller supplies a complete, world-aligned render box.
+			if (((int)in->xv->renderflags & CSQCRF_PVSBOX) &&
+				in->v->mins[0] < in->v->maxs[0] && in->v->mins[1] < in->v->maxs[1] && in->v->mins[2] < in->v->maxs[2])
+			{
+				VectorAdd(in->v->origin, in->v->mins, amin);
+				VectorAdd(in->v->origin, in->v->maxs, amax);
+			}
+			else for (i = 0; i < 3; i++)
+			{
+				amin[i] = in->v->origin[i] - r;
+				amax[i] = in->v->origin[i] + r;
+				if (in->v->absmin[i] <= in->v->absmax[i])
+				{	//its link may be bigger (a RF_USEAXIS portal door sized by setsize); stale links only widen it
+					amin[i] = min(amin[i], in->v->absmin[i]);
+					amax[i] = max(amax[i], in->v->absmax[i]);
+				}
+			}
+			{	//FTESurf Patch 1823 (Patch 1911: kept while its box stays, cl_ents.c)
+				extern void CL_FindEntLeafsMemo(int table, unsigned int num, pvscache_t *pc, const vec3_t mins, const vec3_t maxs);
+				CL_FindEntLeafsMemo(1, in->entnum, &out->pvscache, amin, amax);
+			}
+		}
+	}
 
 	rflags = in->xv->renderflags;
 	if (csqc_isdarkplaces)
@@ -872,6 +1008,13 @@ static qboolean CopyCSQCEdictToEntity(csqcedict_t *fte_restrict in, entity_t *ft
 		out->playerindex = ival - 1;
 		out->topcolour = cl.players[ival-1].dtopcolor;
 		out->bottomcolour = cl.players[ival-1].dbottomcolor;
+		if (rflags & CSQCRF_SWAPCOLORS)
+		{
+			// Some models (notably the Quake remaster player vs. the
+			// surf avatar) put the same two ramps on opposite regions.
+			out->topcolour = cl.players[ival-1].dbottomcolor;
+			out->bottomcolour = cl.players[ival-1].dtopcolor;
+		}
 	}
 	else if (ival /*>= 1024*/)
 	{
@@ -910,6 +1053,7 @@ static qboolean CopyCSQCEdictToEntity(csqcedict_t *fte_restrict in, entity_t *ft
 	out->abslight = in->xv->abslight;
 #endif
 	out->skinnum = in->v->skin;
+	out->body = in->xv->body;	//nettest Patch 131: HL bodygroup, CSQC side
 	out->fatness = in->xv->fatness;
 	ival = in->xv->forceshader;
 	if (ival >= 1 && ival <= r_numshaders)
@@ -1035,6 +1179,47 @@ static void QCBUILTIN PF_R_AddEntity(pubprogfuncs_t *prinst, struct globalvars_s
 	}
 }
 
+// One posed entity, two complementary half spaces. Compute the cut in
+// model space once, so both sides interpolate exactly the same vertices.
+static void QCBUILTIN PF_R_AddEntityPortal(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	csqcedict_t *in = (void*)G_EDICT(prinst, OFS_PARM0);
+	entity_t ent;
+	vec3_t delta, axes[3];
+	int i, j;
+	G_FLOAT(OFS_RETURN) = false;
+	if (prinst->callargc != 7 || ED_ISFREE(in) || !in->entnum || cl_maxvisedicts - cl_numvisedicts < 2)
+		return;
+	for (i = 1; i <= 6; i++)
+		for (j = 0; j < 3; j++)
+			if (!isfinite(G_VECTOR(OFS_PARM0 + i*3)[j]))
+				return;
+	if (!CopyCSQCEdictToEntity(in, &ent) || !ent.model || ent.model->type != mod_alias)
+		return;
+	VectorSubtract(ent.origin, G_VECTOR(OFS_PARM1), delta);
+	ent.flags |= RF_PORTALSLICE;
+	for (i = 0; i < 3; i++)
+	{
+		ent.portalplane[i] = DotProduct(ent.axis[i], G_VECTOR(OFS_PARM2)) * ent.scale;
+		VectorCopy(ent.axis[i], axes[i]);
+	}
+	ent.portalplane[3] = DotProduct(delta, G_VECTOR(OFS_PARM2));
+	V_AddAxisEntity(&ent);
+	// The remaining three arguments are the images of world X,Y,Z.
+	for (j = 0; j < 3; j++)
+	{
+		vec3_t row = {G_VECTOR(OFS_PARM4)[j], G_VECTOR(OFS_PARM5)[j], G_VECTOR(OFS_PARM6)[j]};
+		ent.origin[j] = G_VECTOR(OFS_PARM3)[j] + DotProduct(delta, row);
+		for (i = 0; i < 3; i++)
+			ent.axis[i][j] = DotProduct(axes[i], row);
+	}
+	for (i = 0; i < 4; i++)
+		ent.portalplane[i] = -ent.portalplane[i];
+	ent.pvscache.num_leafs = -1;
+	V_AddAxisEntity(&ent);
+	G_FLOAT(OFS_RETURN) = true;
+}
+
 static void QCBUILTIN PF_R_AddEntityLighting(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	csqcedict_t *in = (void*)G_EDICT(prinst, OFS_PARM0);
@@ -1055,6 +1240,63 @@ static void QCBUILTIN PF_R_AddEntityLighting(pubprogfuncs_t *prinst, struct glob
 		CLQ1_AddShadow(&ent);
 		V_AddAxisEntity(&ent);
 	}
+}
+
+/*Lighting-only draw API for ordinary models. The affine columns transform the engine's
+  existing origin+24Z sample, not the entity. This does not specify Source's closed
+  renderer consumer point, origin/offset precedence, or dynamic-light policy. QC owns
+  helper matrices/references and chooses ONE builtin; weapons return 0 for fallback.*/
+static void PF_R_AddEntityLightingPoint(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals, qboolean relative)
+{
+	csqcedict_t *in = (void*)G_EDICT(prinst, OFS_PARM0);
+	entity_t ent;
+	vec3_t point, base;
+	int i, j;
+	G_FLOAT(OFS_RETURN) = 0;
+	if (ED_ISFREE(in) || in->entnum == 0)
+	{
+		csqc_deprecated("Tried drawing a free/removed/world entity\n");
+		return;
+	}
+	for (i = 0; i < (relative ? 4 : 1); i++)
+		for (j = 0; j < 3; j++)
+			if (!isfinite(G_VECTOR(OFS_PARM1 + i*3)[j]))
+				return;
+	//V_AddAxisEntity silently drops a full list; success must mean actually submitted.
+	if (cl_numvisedicts == cl_maxvisedicts)
+		return;
+	if (!CopyCSQCEdictToEntity(in, &ent) || (ent.flags & RF_WEAPONMODEL))
+		return;
+	if (relative)
+	{
+		VectorCopy(ent.origin, base);
+		base[2] += 24;
+		for (i = 0; i < 3; i++)
+			point[i] = G_VECTOR(OFS_PARM1)[i] +
+				G_VECTOR(OFS_PARM2)[i]*base[0] +
+				G_VECTOR(OFS_PARM3)[i]*base[1] +
+				G_VECTOR(OFS_PARM4)[i]*base[2];
+	}
+	else
+		VectorCopy(G_VECTOR(OFS_PARM1), point);
+	for (i = 0; i < 3; i++)
+		if (!isfinite(point[i]))
+			return;
+	VectorCopy(point, ent.light_samplepoint);
+	ent.light_known = MODEL_LIGHT_PENDING_POINT;
+	CLQ1_AddShadow(&ent);
+	V_AddAxisEntity(&ent);
+	G_FLOAT(OFS_RETURN) = 1;
+}
+
+static void QCBUILTIN PF_R_AddEntityLightingOrigin(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	PF_R_AddEntityLightingPoint(prinst, pr_globals, false);
+}
+
+static void QCBUILTIN PF_R_AddEntityLightingOffset(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	PF_R_AddEntityLightingPoint(prinst, pr_globals, true);
 }
 
 static void QCBUILTIN PF_R_RemoveEntity(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
@@ -1108,19 +1350,64 @@ static void QCBUILTIN PF_R_AddDecal(pubprogfuncs_t *prinst, struct globalvars_s 
 		CL_AddDecal(shader, org, up, side, rgb, alpha, aspect);
 }
 
+static void QCBUILTIN PF_R_PrecacheDecal(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const char *name = PR_GetStringOfs(prinst, OFS_PARM0);
+	// Match CL_ClipPersistDecal's shader registration (not the 2D pic path).
+	// Wait on the texture here, at feature setup, not on the first impact.
+	shader_t *shader = *name ? R_RegisterShader(name, SUF_NONE, NULL) : NULL;
+	G_FLOAT(OFS_RETURN) = R_GetShaderSizes(shader, NULL, NULL, true) > 0;
+}
+
 //nettest: persistent lit decals — clip once + cache (with lightmap), re-render cheaply each frame.
 //adddecal_static returns a handle for removedecal/updatedecal; -1 = failed (QC falls back to adddecal).
 static void QCBUILTIN PF_R_AddDecalStatic(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
-{	//float(string shader, vector org, vector up, vector side, vector rgb, float alpha, optional float aspect, optional float lifetime)
+{	//float(string shader, vector org, vector up, vector side, vector rgb,
+	//      optional vector alpha_aspect_life, optional vector srange, optional vector trange)
+	//
+	//nettest: alpha, aspect and lifetime share ONE vector, and that is not tidiness -- it is the
+	//parameter budget. A builtin can be handed at most 8 arguments: the call opcodes stop at OP_CALL8
+	//(engine/qclib/pr_comp.h:119), so a ninth is neither passed nor counted -- prinst->callargc reads
+	//8 no matter how many the QC wrote, and reading past OFS_PARM7 returns whatever globals happen to
+	//sit there. Measured, not assumed: a 10-argument call built without a warning and arrived as
+	//"argc 8" with both extra vectors missing. So the texture range, which needs four floats, can only
+	//exist if three scalars give up two slots between them.
 	const char *shadername = PR_GetStringOfs(prinst, OFS_PARM0);
 	float *org = G_VECTOR(OFS_PARM1);
 	float *up = G_VECTOR(OFS_PARM2);
 	float *side = G_VECTOR(OFS_PARM3);
 	float *rgb = G_VECTOR(OFS_PARM4);
-	float alpha = G_FLOAT(OFS_PARM5);
-	float aspect = (prinst->callargc > 6) ? G_FLOAT(OFS_PARM6) : 1;
-	float lifetime = (prinst->callargc > 7) ? G_FLOAT(OFS_PARM7) : 0;
-	G_FLOAT(OFS_RETURN) = CL_AddPersistentDecal(shadername, org, up, side, rgb, alpha, aspect, lifetime);
+	float *aal = (prinst->callargc > 5) ? G_VECTOR(OFS_PARM5) : NULL;
+	float alpha    = aal ? aal[0] : 1;
+	float aspect   = (aal && aal[1]) ? aal[1] : 1;
+	float lifetime = aal ? aal[2] : 0;
+	//The texture range mapped across the footprint, as (s0,s1,_) and (t0,t1,_). Omitted means 0..1 on
+	//both axes, which is what the footprint always mapped before this existed. It is the only way to
+	//express a mirrored image (s1 < s0) -- the projection frame is a fixed proper rotation, so no
+	//choice of up/side can reflect -- or a texture that repeats or shows only a sub-rectangle.
+	vec4_t texrange;
+	unsigned int clipflags = 0;
+	if (prinst->callargc > 7)
+	{
+		float *sr = G_VECTOR(OFS_PARM6), *tr = G_VECTOR(OFS_PARM7);
+		Vector4Set(texrange, sr[0], sr[1], tr[0], tr[1]);
+		clipflags = (unsigned int)sr[2];	//FTESurf Patch 772: PDC_*; older engines ignore srange's third figure
+	}
+	else
+		Vector4Set(texrange, 0, 1, 0, 1);
+	if (developer.ival >= 2)
+		Con_DPrintf("adddecal_static \"%s\": argc %i alpha %g aspect %g life %g texrange s %g..%g t %g..%g\n",
+					shadername, prinst->callargc, alpha, aspect, lifetime,
+					texrange[0], texrange[1], texrange[2], texrange[3]);
+	G_FLOAT(OFS_RETURN) = CL_AddPersistentDecal(shadername, org, up, side, rgb, alpha, aspect, lifetime, texrange, clipflags);
+}
+static void QCBUILTIN PF_R_DecalAlive(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = CL_PersistentDecalAlive((int)G_FLOAT(OFS_PARM0));
+}
+static void QCBUILTIN PF_R_KeepDecal(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	CL_KeepPersistentDecal((int)G_FLOAT(OFS_PARM0));
 }
 static void QCBUILTIN PF_R_RemoveDecal(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {	//void(float handle)
@@ -1422,16 +1709,33 @@ void QCBUILTIN PF_cs_addwaterripple(pubprogfuncs_t *prinst, struct globalvars_s 
 	R_AddWaterRipple(org, amplitude, size, speed, lifetime);
 }
 
+//P1345: loaded geometry only; never late-load a decorative CSQC model to classify it.
+static qboolean CSQC_OverviewBrush(csqcedict_t *ent)
+{
+	int index = ent->v->modelindex;
+	model_t *model = NULL;
+	if (index > 0 && index < MAX_PRECACHE_MODELS)
+		model = cl.model_precache[index];
+	else if (index < 0 && index > -MAX_CSMODELS)
+		model = cl.model_csqcprecache[-index];
+	return model && model->loadstate == MLS_LOADED && model->type == mod_brush;
+}
+
 static void QCBUILTIN PF_R_AddEntityMask(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	int mask = G_FLOAT(OFS_PARM0);
+	qboolean worldonly = Surf_WorldOnlyView(csqc_playerview);
 	csqcedict_t *ent;
 	entity_t rent;
 	int e;
 	int maxe;
 
 	int oldself = *csqcg.self;
+	r_refdef.flags &= ~RDF_WORLDONLY;
+	if (worldonly)
+		r_refdef.flags |= RDF_WORLDONLY;
 	RSpeedMark();
+	prinst->ProfileExclude(prinst, true);	//FTESurf Patch 800: "entity setup" is World's; predraw QC still counts
 
 	if (cl.worldmodel)
 	{
@@ -1443,7 +1747,8 @@ static void QCBUILTIN PF_R_AddEntityMask(pubprogfuncs_t *prinst, struct globalva
 			else
 #endif
 			{
-				CL_LinkPlayers ();
+				if (!worldonly)
+					CL_LinkPlayers ();
 				CL_LinkPacketEntities ();
 			}
 		}
@@ -1464,7 +1769,9 @@ static void QCBUILTIN PF_R_AddEntityMask(pubprogfuncs_t *prinst, struct globalva
 				if (ED_ISFREE(ent))
 					continue;
 			}
-			if (ent->xv->predraw)
+			if (worldonly && !CSQC_OverviewBrush(ent))
+				continue;
+			if (!worldonly && ent->xv->predraw)
 			{
 				*csqcg.self = EDICT_TO_PROG(prinst, (void*)ent);
 				PR_ExecuteProgram(prinst, ent->xv->predraw);
@@ -1489,10 +1796,12 @@ static void QCBUILTIN PF_R_AddEntityMask(pubprogfuncs_t *prinst, struct globalva
 			ent = (void*)EDICT_NUM_PB(prinst, e);
 			if (ED_ISFREE(ent))
 				continue;
+			if (worldonly && !CSQC_OverviewBrush(ent))
+				continue;
 
 			if ((int)ent->xv->drawmask & mask)
 			{
-				if (ent->xv->predraw)
+				if (!worldonly && ent->xv->predraw)
 				{
 					*csqcg.self = EDICT_TO_PROG(prinst, (void*)ent);
 					PR_ExecuteProgram(prinst, ent->xv->predraw);
@@ -1512,17 +1821,18 @@ static void QCBUILTIN PF_R_AddEntityMask(pubprogfuncs_t *prinst, struct globalva
 
 	if (cl.worldmodel)
 	{
-		if (mask & MASK_STDVIEWMODEL)
+		if (!worldonly && (mask & MASK_STDVIEWMODEL))
 		{
 			CL_LinkViewModel ();
 		}
-		if (mask & MASK_DELTA)
+		if (!worldonly && (mask & MASK_DELTA))
 		{
 			CL_LinkProjectiles ();
 			CL_UpdateTEnts ();
 		}
 	}
 
+	prinst->ProfileExclude(prinst, false);
 	RSpeedEnd(RSPEED_LINKENTITIES);
 }
 
@@ -1581,7 +1891,7 @@ static void CSQC_PolyFlush(void)
 		mesh.numvertexes = cl_numstrisvert-csqc_poly_origvert;
 		/*undo the positions so we don't draw the same verts more than once*/
 		cl_numstrisvert = csqc_poly_origvert;
-		cl_numstrisidx = csqc_poly_origvert;
+		cl_numstrisidx = csqc_poly_origidx;	//FTESurf Patch 2521: was origvert, so 3D polygons queued after a 2D one overwrote earlier batches' indices (triangles joining two objects)
 
 		BE_DrawMesh_Single(csqc_poly_shader, &mesh, NULL, csqc_poly_flags);
 	}
@@ -1630,6 +1940,12 @@ void QCBUILTIN PF_R_PolygonBegin(pubprogfuncs_t *prinst, struct globalvars_s *pr
 		beflags = BEF_NOSHADOWS;
 	if (csqc_isdarkplaces || (qcflags & DRAWFLAG_TWOSIDED))
 		beflags |= BEF_FORCETWOSIDED;
+	if (qcflags & DRAWFLAG_NODEPTHTEST)
+		beflags |= BEF_FORCENODEPTH;	//FTESurf Patch 274, see pr_common.h
+	if (qcflags & DRAWFLAG_UNDERBLEND)
+		beflags |= BEF_UNDERBLEND;	//FTESurf Patch 847
+	if ((qcflags & DRAWFLAG_VIEWMODEL) && !twod)
+		beflags |= BEF_VIEWMODEL;	//FTESurf Patch 2471, see BE_GenPolyBatches
 
 	shader = PR_R_PolygonShader(shadername, twod);
 
@@ -1683,8 +1999,10 @@ void QCBUILTIN PF_R_PolygonEnd(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	if (flags != csqc_poly_flags || (cl_numstrisvert-csqc_poly_origvert) >= 32768)
 	{
 		int sv = cl_numstrisvert - nv;
+		shader_t *shader = csqc_poly_shader;	//FTESurf Patch 645: the flush clears it, and this polygon is still to draw
 		cl_numstrisvert -= nv;
 		CSQC_PolyFlush();
+		csqc_poly_shader = shader;
 
 		csqc_poly_origvert = cl_numstrisvert;
 		csqc_poly_origidx = cl_numstrisidx;
@@ -1740,6 +2058,299 @@ void QCBUILTIN PF_R_PolygonEnd(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	csqc_poly_startidx = cl_numstrisidx;
 }
 
+// FTESurf P2601: cl_ropes.qc's parabolic span, after R_BeginPolygon.
+// shape = (4 * sag, half width, V per subdivision). Keep the same four
+// vertices per fan: EndPolygon handles material batching and the 32k split.
+static void QCBUILTIN PF_R_RopeSpan(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	VM_VECTORARG(eye, OFS_PARM0);
+	VM_VECTORARG(p0, OFS_PARM1);
+	VM_VECTORARG(dp, OFS_PARM2);
+	VM_VECTORARG(shape, OFS_PARM3);
+	VM_VECTORARG(rgb, OFS_PARM4);
+	float count = G_FLOAT(OFS_PARM5), step = G_FLOAT(OFS_PARM6);
+	vec3_t pos, tangent, dir, side, minus = {0}, plus = {0};
+	float v = 0;
+	int prev, k;
+
+	G_FLOAT(OFS_RETURN) = 0;
+	if (prinst->callargc != 7 || !csqc_poly_shader || csqc_poly_2d || R2D_Flush != CSQC_PolyFlush ||
+		cl_numstrisvert != csqc_poly_startvert || !(count >= 4 && count <= 16) || count != (int)count ||
+		(step != 1 && step != 2))
+		return;
+
+	for (prev = k = 0; ; prev = k, k = min(k + (int)step, (int)count))
+	{
+		float f = k / count;
+		VectorMA(p0, f, dp, pos);
+		pos[2] -= shape[0] * f * (1 - f);
+		VectorCopy(dp, tangent);
+		tangent[2] -= shape[0] * (1 - 2*f);
+		VectorSubtract(eye, pos, dir);
+		CrossProduct(tangent, dir, side);
+		VectorNormalize(side);
+		VectorScale(side, shape[1], side);
+		if (k)
+		{
+			unsigned int i, first = cl_numstrisvert;
+			if (first + 4 > cl_maxstrisvert)
+				cl_stris_ExpandVerts(first + 64);
+			VectorCopy(minus, cl_strisvertv[first]);
+			VectorCopy(plus, cl_strisvertv[first+1]);
+			Vector2Set(cl_strisvertt[first], 0, v);
+			Vector2Set(cl_strisvertt[first+1], 1, v);
+			v += shape[2] * (k - prev);	// an odd final segment can be shorter
+			Vector2Set(cl_strisvertt[first+2], 1, v);
+			Vector2Set(cl_strisvertt[first+3], 0, v);
+			VectorAdd(pos, side, cl_strisvertv[first+2]);
+			VectorSubtract(pos, side, cl_strisvertv[first+3]);
+			for (i = first; i < first + 4; i++)
+			{
+				VectorCopy(rgb, cl_strisvertc[i]);
+				cl_strisvertc[i][3] = 1;
+			}
+			cl_numstrisvert += 4;
+			PF_R_PolygonEnd(prinst, pr_globals);
+		}
+		if (k == count)
+			break;
+		VectorSubtract(pos, side, minus);
+		VectorAdd(pos, side, plus);
+	}
+	G_FLOAT(OFS_RETURN) = 1;
+}
+
+/*FTESurf Patch 2759: cl_fx.qc's electric arc, after R_BeginPolygon: ten jittered quads facing the eye, the same float steps
+  as the script's. shape: the jitter's size, half the width, 1 to taper to one unit. Four vertices a fan as R_RopeSpan's.*/
+static void QCVectorNormalize(float *v)
+{	//PF_normalize's
+	float len = sqrt((float)(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]));
+	if (len == 0)
+		VectorClear(v);
+	else
+	{
+		len = 1 / len;
+		VectorScale(v, len, v);
+	}
+}
+static void QCBUILTIN PF_R_ArcSpan(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	VM_VECTORARG(eye, OFS_PARM0);
+	VM_VECTORARG(p, OFS_PARM1);
+	VM_VECTORARG(q, OFS_PARM2);
+	VM_VECTORARG(shape, OFS_PARM3);
+	VM_VECTORARG(rgb, OFS_PARM4);
+	float seed = G_FLOAT(OFS_PARM5), len, inv, dot, ha, hb, half = shape[1];
+	const vec3_t zaxis = {0, 0, 1};
+	vec3_t dir, side, up, pa, pb, along, away, sp;
+	int k, j, v;
+
+	G_FLOAT(OFS_RETURN) = 0;
+	if (!csqc_poly_shader || csqc_poly_2d || R2D_Flush != CSQC_PolyFlush || cl_numstrisvert != csqc_poly_startvert)
+		return;
+	VectorSubtract(q, p, dir);
+	len = sqrt(DotProduct(dir, dir));
+	inv = 1 / len;
+	VectorScale(dir, inv, dir);
+	CrossProduct(dir, zaxis, side);
+	QCVectorNormalize(side);
+	dot = DotProduct(side, side);
+	if (dot < 0.5f)
+		VectorSet(side, 1, 0, 0);
+	CrossProduct(side, dir, up);
+	VectorCopy(p, pb);
+	for (k = 1; k <= 10; k++)
+	{
+		float at = len * k / 10;
+		VectorCopy(pb, pa);
+		VectorMA(p, at, dir, pb);
+		if (k < 10)
+		{	//the arc's own shape, the same every frame: hashed from its seed and the segment
+			float a = sin((float)(seed + k * 12.9898f)), b = sin((float)(seed + k * 78.233f));
+			a *= 43758.5453f;
+			b *= 43758.5453f;
+			a = (a - (float)floor(a)) * 2 - 1;
+			b = (b - (float)floor(b)) * 2 - 1;
+			for (j = 0; j < 3; j++)
+				pb[j] += (side[j] * a + up[j] * b) * shape[0];
+		}
+		VectorSubtract(pb, pa, along);
+		VectorSubtract(pa, eye, away);
+		CrossProduct(along, away, sp);
+		dot = DotProduct(sp, sp);
+		if (!(dot > 0.0001f))
+			continue;
+		QCVectorNormalize(sp);
+		ha = hb = half;
+		if (shape[2])
+		{
+			ha = half + (0.5f - half) * (k - 1) / 10;
+			hb = half + (0.5f - half) * k / 10;
+		}
+		v = cl_numstrisvert;
+		if (v + 4 > cl_maxstrisvert)
+			cl_stris_ExpandVerts(v + 64);
+		for (j = 0; j < 3; j++)
+		{
+			float sa = sp[j] * ha, sb = sp[j] * hb;
+			cl_strisvertv[v][j] = pa[j] - sa;
+			cl_strisvertv[v+1][j] = pa[j] + sa;
+			cl_strisvertv[v+2][j] = pb[j] + sb;
+			cl_strisvertv[v+3][j] = pb[j] - sb;
+		}
+		Vector2Set(cl_strisvertt[v], 0, (k - 1) / 10.0f);
+		Vector2Set(cl_strisvertt[v+1], 1, (k - 1) / 10.0f);
+		Vector2Set(cl_strisvertt[v+2], 1, k / 10.0f);
+		Vector2Set(cl_strisvertt[v+3], 0, k / 10.0f);
+		for (j = v; j < v + 4; j++)
+		{
+			VectorCopy(rgb, cl_strisvertc[j]);
+			cl_strisvertc[j][3] = 1;
+		}
+		cl_numstrisvert += 4;
+		PF_R_PolygonEnd(prinst, pr_globals);
+	}
+	G_FLOAT(OFS_RETURN) = 1;
+}
+
+/*FTESurf Patch 2758: float(int *set, vector eye, vector fwd, vector right, vector up, float time, vector counts, float mode)
+  smokevol_draw: cl_emit.qc's SmokeVol_Draw from its sort on, up to 1024 turning billboards a frame, blended and so far to
+  near. The same float steps as the script's, so the same order and the same corners. set: org col (vectors) ang rot
+  alpha half mat vol vis perm dist ord dist2 (floats) mats (strings); counts: particles, last frame's drawn list, materials;
+  mode 1 sort (the eye moved), 2 filter (it moved or turned, or a volume's visibility changed). Returns the list's length.*/
+static void QCBUILTIN PF_cs_smokevol_draw(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const int *set = PR_GetReadQCPtr(prinst, G_INT(OFS_PARM0), 14*sizeof(int));
+	VM_VECTORARG(eye, OFS_PARM1);
+	VM_VECTORARG(fwd, OFS_PARM2);
+	VM_VECTORARG(right, OFS_PARM3);
+	VM_VECTORARG(up, OFS_PARM4);
+	float now = G_FLOAT(OFS_PARM5);
+	unsigned int n = G_VECTOR(OFS_PARM6)[0], drawn = G_VECTOR(OFS_PARM6)[1], mats = G_VECTOR(OFS_PARM6)[2];
+	unsigned int mode = G_FLOAT(OFS_PARM7), i, j, k, v;
+	const vec3_t *org, *col;
+	const float *ang, *rot, *alpha, *half, *mat, *vol, *vis;
+	const string_t *matname;
+	float *perm, *dist, *ord, *dist2;
+	float *f[11];
+	int last = -1;
+
+	G_FLOAT(OFS_RETURN) = 0;
+	if (!set || !n || n > 65536 || drawn > n || !mats || mats > 256)
+		return;
+	org = PR_GetReadQCPtr(prinst, set[0], sizeof(*org)*n);
+	col = PR_GetReadQCPtr(prinst, set[1], sizeof(*col)*n);
+	matname = PR_GetReadQCPtr(prinst, set[13], sizeof(*matname)*mats);
+	for (i = 0, k = !!org && !!col && !!matname; i < countof(f); i++)
+	{	//vol and vis are per volume, never more of them than particles
+		f[i] = PR_GetWriteQCPtr(prinst, set[2+i], sizeof(float)*n);
+		k &= !!f[i];
+	}
+	if (!k)
+	{
+		PR_BIError(prinst, "smokevol_draw: invalid array\n");
+		return;
+	}
+	ang = f[0], rot = f[1], alpha = f[2], half = f[3], mat = f[4], vol = f[5], vis = f[6], perm = f[7], dist = f[8], ord = f[9], dist2 = f[10];
+
+	if (mode & 1)
+	{	//last frame's order is nearly this one's: an insertion sort
+		for (k = 0; k < n; k++)
+		{
+			vec3_t d;
+			float p = perm[k], len;
+			i = p;
+			if (i >= n)
+				return;
+			VectorSubtract(org[i], eye, d);
+			len = sqrt(DotProduct(d, d));
+			for (j = k; j > 0 && dist[j-1] < len; j--)
+			{
+				perm[j] = perm[j-1];
+				dist[j] = dist[j-1];
+			}
+			perm[j] = p;
+			dist[j] = len;
+		}
+	}
+	if (mode & 2)
+	{
+		for (drawn = k = 0; k < n; k++)
+		{
+			vec3_t d;
+			i = perm[k];
+			if (i >= n || (unsigned int)vol[i] >= n || !vis[(unsigned int)vol[i]])
+				continue;
+			VectorSubtract(org[i], eye, d);
+			if (DotProduct(d, fwd) < -half[i])
+				continue;	//wholly behind the eye
+			ord[drawn] = perm[k];
+			dist2[drawn++] = dist[k];
+		}
+	}
+	for (j = 0; j < drawn; j++)
+	{
+		float h, al, an, c, s;
+		vec3_t rr, uu;
+		i = ord[j];
+		if (i >= n || (unsigned int)mat[i] >= mats)
+			continue;
+		h = half[i];
+		al = dist2[j] / h - 0.5f;
+		al = alpha[i] * (al < 0 ? 0 : al > 1 ? 1 : al);	//fades out inside its own radius
+		if (al <= 0.004f)
+			continue;
+		an = (ang[i] + rot[i] * now) * (3.14159f / 180.0f);	//the scripts' M_PI
+		c = cos(an);
+		s = sin(an);
+		for (k = 0; k < 3; k++)
+		{
+			rr[k] = (right[k] * c + up[k] * s) * h;
+			uu[k] = (up[k] * c - right[k] * s) * h;
+		}
+		if ((int)mat[i] != last)
+		{	//R_BeginPolygon
+			shader_t *shader = PR_R_PolygonShader(PR_GetString(prinst, matname[(unsigned int)mat[i]]), false);
+			last = mat[i];
+			if (R2D_Flush && (R2D_Flush != CSQC_PolyFlush || csqc_poly_shader != shader || csqc_poly_flags != BEF_NOSHADOWS || csqc_poly_2d))
+				R2D_Flush();
+			if (!R2D_Flush)
+			{
+				csqc_poly_origvert = cl_numstrisvert;
+				csqc_poly_origidx = cl_numstrisidx;
+			}
+			R2D_Flush = CSQC_PolyFlush;
+			csqc_poly_shader = shader;
+			csqc_poly_flags = BEF_NOSHADOWS;
+			csqc_poly_2d = false;
+			csqc_poly_startvert = cl_numstrisvert;
+			csqc_poly_startidx = cl_numstrisidx;
+		}
+		v = cl_numstrisvert;
+		if (v + 4 > cl_maxstrisvert)
+			cl_stris_ExpandVerts(v + 64);
+		for (k = 0; k < 3; k++)
+		{
+			cl_strisvertv[v][k] = org[i][k] - rr[k] + uu[k];
+			cl_strisvertv[v+1][k] = org[i][k] + rr[k] + uu[k];
+			cl_strisvertv[v+2][k] = org[i][k] + rr[k] - uu[k];
+			cl_strisvertv[v+3][k] = org[i][k] - rr[k] - uu[k];
+		}
+		Vector2Set(cl_strisvertt[v], 0, 0);
+		Vector2Set(cl_strisvertt[v+1], 1, 0);
+		Vector2Set(cl_strisvertt[v+2], 1, 1);
+		Vector2Set(cl_strisvertt[v+3], 0, 1);
+		for (k = v; k < v + 4; k++)
+		{
+			VectorCopy(col[i], cl_strisvertc[k]);
+			cl_strisvertc[k][3] = al;
+		}
+		cl_numstrisvert += 4;
+		PF_R_PolygonEnd(prinst, pr_globals);
+	}
+	G_FLOAT(OFS_RETURN) = drawn;
+}
+
 //input is a line of verts, output is a quad strip
 void QCBUILTIN PF_R_PolygonEndRibbon(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
@@ -1771,8 +2382,10 @@ void QCBUILTIN PF_R_PolygonEndRibbon(pubprogfuncs_t *prinst, struct globalvars_s
 	if (flags != csqc_poly_flags || (cl_numstrisvert-csqc_poly_origvert) >= 32768)
 	{
 		int sv = cl_numstrisvert - nv;
+		shader_t *shader = csqc_poly_shader;	//FTESurf Patch 645: the flush clears it, and this polygon is still to draw
 		cl_numstrisvert -= nv;
 		CSQC_PolyFlush();
+		csqc_poly_shader = shader;
 
 		csqc_poly_origvert = cl_numstrisvert;
 		csqc_poly_origidx = cl_numstrisidx;
@@ -1789,8 +2402,19 @@ void QCBUILTIN PF_R_PolygonEndRibbon(pubprogfuncs_t *prinst, struct globalvars_s
 
 	nv = cl_numstrisvert-csqc_poly_startvert;
 	//dupe the verts
-	if (cl_numstrisvert+nv < cl_maxstrisvert)
-		cl_stris_ExpandVerts(cl_numstrisvert+nv);
+	//nettest: this test was inverted - it grew the arrays only when the copy
+	//ALREADY fitted, and skipped the growth in exactly the case that needed it,
+	//so the memcpys below ran off the end of the heap block.  cl_stris_ExpandVerts
+	//also *assigns* cl_maxstrisvert rather than taking a max, so the old test
+	//additionally shrank the buffer to a perfect fit whenever it did fire - which
+	//left zero slack and made the NEXT ribbon in the same frame overflow for
+	//certain.  PF_R_PolygonVertex only ever grows in 64-vert chunks, so any ribbon
+	//longer than 64 verts overflowed on its own.  Compare the two index-array
+	//tests below, which both use the correct sense.
+	//+64 of headroom, so a frame with many ribbons (They Hunger's rain is 129
+	//env_beams) doesn't realloc four parallel arrays once per beam.
+	if (cl_numstrisvert+nv > cl_maxstrisvert)
+		cl_stris_ExpandVerts(cl_numstrisvert+nv+64);
 	memcpy(&cl_strisvertv[cl_numstrisvert], &cl_strisvertv[csqc_poly_startvert], sizeof(*cl_strisvertv)*nv);
 	memcpy(&cl_strisvertt[cl_numstrisvert], &cl_strisvertt[csqc_poly_startvert], sizeof(*cl_strisvertt)*nv);
 	memcpy(&cl_strisvertc[cl_numstrisvert], &cl_strisvertc[csqc_poly_startvert], sizeof(*cl_strisvertc)*nv);
@@ -1885,6 +2509,12 @@ void QCBUILTIN PF_R_AddTrisoup_Simple(pubprogfuncs_t *prinst, struct globalvars_
 		beflags |= BEF_FORCETWOSIDED;
 	if (qcflags & DRAWFLAG_LINES)
 		beflags |= BEF_LINES;
+	if (qcflags & DRAWFLAG_NODEPTHTEST)
+		beflags |= BEF_FORCENODEPTH;	//FTESurf Patch 274, as PF_R_PolygonBegin
+	if (qcflags & DRAWFLAG_UNDERBLEND)
+		beflags |= BEF_UNDERBLEND;	//FTESurf Patch 847
+	if ((qcflags & DRAWFLAG_VIEWMODEL) && !twod)
+		beflags |= BEF_VIEWMODEL;	//FTESurf Patch 2471, see BE_GenPolyBatches
 
 	shader = PR_R_PolygonShader(shadername, twod);
 
@@ -2008,51 +2638,53 @@ static void cs_buildmatricies(void)
 	r_refdef.fovv_x = ofovvx,
 	r_refdef.fovv_y = ofovvy;
 }
+//FTESurf Patch 836: project()'s arithmetic, shared with lines_label, which must land where QC's
+//own project() would. The caller rebuilds the matrices first.
+static void CS_ProjectPoint(const float *in, float *out)
+{
+	float v[4], tempv[4];
+
+	v[0] = in[0];
+	v[1] = in[1];
+	v[2] = in[2];
+	v[3] = 1;
+
+	Matrix4x4_CM_Transform4(csqc_proj_matrix, v, tempv);
+
+	tempv[0] /= tempv[3];
+	tempv[1] /= tempv[3];
+	tempv[2] /= tempv[3];
+	if (r_xflip.ival)	//Patch 982: the view is drawn mirrored (gl_rmain.c swaps fov_l/fov_r); this matrix is not
+		tempv[0] = -tempv[0];
+
+	if (csqc_isdarkplaces)
+	{	/*sigh*/
+		tempv[0] = -tempv[0]/tempv[2]/csqc_proj_frustum[0];
+		tempv[1] = tempv[1]/tempv[2]/csqc_proj_frustum[1];
+		out[0] = (1+tempv[0])/2;
+		out[1] = (1+tempv[1])/2;
+		out[2] = -tempv[2];
+
+		out[0] = out[0]*vid.width;
+		out[1] = out[1]*vid.height;
+	}
+	else
+	{
+		out[0] = (1+tempv[0])/2;
+		out[1] = 1-(1+tempv[1])/2;
+		out[2] = tempv[2];
+
+		out[0] = out[0]*r_refdef.vrect.width + r_refdef.vrect.x;
+		out[1] = out[1]*r_refdef.vrect.height + r_refdef.vrect.y;
+	}
+	if (tempv[3] < 0)
+		out[2] *= -1;
+}
 static void QCBUILTIN PF_cs_project (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	if (csqc_rebuildmatricies)
 		cs_buildmatricies();
-
-
-	{
-		float *in = G_VECTOR(OFS_PARM0);
-		float *out = G_VECTOR(OFS_RETURN);
-		float v[4], tempv[4];
-
-		v[0] = in[0];
-		v[1] = in[1];
-		v[2] = in[2];
-		v[3] = 1;
-
-		Matrix4x4_CM_Transform4(csqc_proj_matrix, v, tempv);
-
-		tempv[0] /= tempv[3];
-		tempv[1] /= tempv[3];
-		tempv[2] /= tempv[3];
-
-		if (csqc_isdarkplaces)
-		{	/*sigh*/
-			tempv[0] = -tempv[0]/tempv[2]/csqc_proj_frustum[0];
-			tempv[1] = tempv[1]/tempv[2]/csqc_proj_frustum[1];
-			out[0] = (1+tempv[0])/2;
-			out[1] = (1+tempv[1])/2;
-			out[2] = -tempv[2];
-
-			out[0] = out[0]*vid.width;
-			out[1] = out[1]*vid.height;
-		}
-		else
-		{
-			out[0] = (1+tempv[0])/2;
-			out[1] = 1-(1+tempv[1])/2;
-			out[2] = tempv[2];
-
-			out[0] = out[0]*r_refdef.vrect.width + r_refdef.vrect.x;
-			out[1] = out[1]*r_refdef.vrect.height + r_refdef.vrect.y;
-		}
-		if (tempv[3] < 0)
-			out[2] *= -1;
-	}
+	CS_ProjectPoint(G_VECTOR(OFS_PARM0), G_VECTOR(OFS_RETURN));
 }
 static void QCBUILTIN PF_cs_unproject (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
@@ -2082,6 +2714,8 @@ static void QCBUILTIN PF_cs_unproject (pubprogfuncs_t *prinst, struct globalvars
 			ty = ((ty-r_refdef.vrect.y)/r_refdef.vrect.height);
 			ty = 1-ty;
 			v[0] = tx*2-1;
+			if (r_xflip.ival)	//Patch 982: undo the mirrored view, as CS_ProjectPoint applies it
+				v[0] = -v[0];
 			v[1] = ty*2-1;
 			v[2] = in[2]*2-1;	//gl projection matrix scales -1 to 1 (unlike d3d, which is 0 to 1)
 
@@ -2097,6 +2731,366 @@ static void QCBUILTIN PF_cs_unproject (pubprogfuncs_t *prinst, struct globalvars
 		out[1] = tempv[1]/tempv[3];
 		out[2] = tempv[2]/tempv[3];
 	}
+}
+
+#include "pr_csqc_lines.inc"	//FTESurf Patch 645: the run lines' strip, natively
+
+/*FTESurf Patch 1886: float(vector start, vector end) skysegment -- the game's sprite sky test (cl_sprites.qc
+  Sprite_SkyTest) asks whether the first thing a trace from the eye to a sprite hits is a sky/ face; on bhop_canals those
+  traces were 0.37 ms of csprogs a frame.  A trace's first hit can only be a sky face if the segment meets a brush that
+  has one, so this answers 0 (no world brush with a sky/ side has a box the segment meets: the trace's answer is "not
+  sky" without tracing), 1 (one might: trace), or -1 (no answer here: no brush collision tree, or too many sky-sided
+  brush entities).  The boxes are the brushes' own, in a small tree built when the world's collision tree changes; an
+  inline brush model with a sky/ side (bhop_canals' *12, a func_water_analog) moves with its entity, so each frame the
+  boxes of the csqc entities that are solid with one of those models are tested too.*/
+#if defined(Q2BSPS) || defined(Q3BSPS)
+typedef struct
+{
+	float mins[3], maxs[3];
+	int first, count;	//count > 0: a leaf of boxes [first, first+count); else children first, first+1
+} csskynode_t;
+static struct
+{
+	model_t *model;
+	void *cnodes;
+	int state;			//0 unbuilt, 1 usable, -1 refused
+	float (*box)[6];
+	const q2cbrush_t **brush;	//each box's brush: a box the segment meets is then tested on the brush's planes
+	int nboxes, maxboxes;
+	const q2cbrush_t **subbrush;	//the sky-sided inline models' sky-sided brushes, in model space
+	int nsubbrush, maxsubbrush, subfirst[33];
+	csskynode_t *node;
+	int nnodes;
+	unsigned int asked, clear;	//skysegment_info
+	const char *why;			//the reason it refused
+	model_t *sub[32];			//inline models with a sky/ side
+	int nsub;
+	float ent[64][6];			//this frame's solid csqc entities with one of them
+	float entorg[64][3];		//and where their model sits (unturned ones; entsub -1 = turned: box only)
+	int entsub[64];
+	int nent, entframe;
+} cs_sky;
+static qboolean CS_SkyBrushHasSky(const q2cbrush_t *b)
+{
+	int i;
+	for (i = 0; i < b->numsides; i++)
+		if (b->brushside[i].surface && !Q_strncasecmp(b->brushside[i].surface->c.name, "sky/", 4))
+			return true;
+	return false;
+}
+static void CS_SkyBrushCB(void *ctx, const q2cbrush_t *b)
+{
+	if (!CS_SkyBrushHasSky(b))
+		return;
+	if (cs_sky.nboxes == cs_sky.maxboxes)
+	{
+		cs_sky.maxboxes = cs_sky.maxboxes ? cs_sky.maxboxes * 2 : 256;
+		cs_sky.box = BZ_Realloc(cs_sky.box, sizeof(*cs_sky.box) * cs_sky.maxboxes);
+		cs_sky.brush = BZ_Realloc((void*)cs_sky.brush, sizeof(*cs_sky.brush) * cs_sky.maxboxes);
+	}
+	cs_sky.brush[cs_sky.nboxes] = b;
+	VectorCopy(b->absmins, cs_sky.box[cs_sky.nboxes]);
+	VectorCopy(b->absmaxs, cs_sky.box[cs_sky.nboxes]+3);
+	cs_sky.nboxes++;
+}
+static void CS_SkySubSkyCB(void *ctx, const q2cbrush_t *b)
+{
+	if (!CS_SkyBrushHasSky(b))
+		return;
+	*(qboolean*)ctx = true;
+	if (cs_sky.nsubbrush == cs_sky.maxsubbrush)
+	{
+		cs_sky.maxsubbrush = cs_sky.maxsubbrush ? cs_sky.maxsubbrush * 2 : 64;
+		cs_sky.subbrush = BZ_Realloc((void*)cs_sky.subbrush, sizeof(*cs_sky.subbrush) * cs_sky.maxsubbrush);
+	}
+	cs_sky.subbrush[cs_sky.nsubbrush++] = b;
+}
+//the segment start + t*dir, t in [0,1], against a brush's planes; only ever errs towards "meets" (a false "misses"
+//would skip a trace that hits sky)
+static qboolean CS_SkySegmentBrush(const q2cbrush_t *b, const vec3_t start, const vec3_t dir)
+{
+	float enter = 0, leave = 1, d1, d2, f;
+	int i;
+	for (i = 0; i < b->numsides; i++)
+	{
+		const mplane_t *pl = b->brushside[i].plane;
+		if (!pl)
+			return true;
+		d1 = DotProduct(start, pl->normal) - pl->dist;
+		d2 = d1 + DotProduct(dir, pl->normal);
+		if (d1 > 0.25f && d2 > 0.25f)
+			return false;	//wholly in front of one of its planes: outside the brush
+		if (d1 <= 0 && d2 <= 0)
+			continue;
+		f = d1 / (d1 - d2);
+		if (d1 > d2)
+		{	//entering through this plane
+			if (f - 0.001f > enter)
+				enter = f - 0.001f;
+		}
+		else if (f + 0.001f < leave)
+			leave = f + 0.001f;
+		if (enter > leave)
+			return false;
+	}
+	return true;
+}
+static int CS_SkyBoxCmpAxis;
+typedef struct {float box[6]; const q2cbrush_t *brush;} csskysort_t;
+static int CS_SkyBoxCmp(const void *a, const void *b)
+{
+	float ca = ((const csskysort_t*)a)->box[CS_SkyBoxCmpAxis] + ((const csskysort_t*)a)->box[CS_SkyBoxCmpAxis+3];
+	float cb = ((const csskysort_t*)b)->box[CS_SkyBoxCmpAxis] + ((const csskysort_t*)b)->box[CS_SkyBoxCmpAxis+3];
+	return (ca > cb) - (ca < cb);
+}
+static int CS_SkyBuild_r(int first, int count)
+{
+	int n = cs_sky.nnodes++, i, k, axis = 0;
+	csskynode_t *nd = &cs_sky.node[n];
+	VectorCopy(cs_sky.box[first], nd->mins);
+	VectorCopy(cs_sky.box[first]+3, nd->maxs);
+	for (i = first+1; i < first+count; i++)
+		for (k = 0; k < 3; k++)
+		{
+			nd->mins[k] = min(nd->mins[k], cs_sky.box[i][k]);
+			nd->maxs[k] = max(nd->maxs[k], cs_sky.box[i][k+3]);
+		}
+	if (count <= 4)
+	{
+		nd->first = first;
+		nd->count = count;
+		return n;
+	}
+	for (k = 1; k < 3; k++)
+		if (nd->maxs[k] - nd->mins[k] > nd->maxs[axis] - nd->mins[axis])
+			axis = k;
+	CS_SkyBoxCmpAxis = axis;
+	{	//sort boxes and their brushes together
+		csskysort_t *tmp = BZ_Malloc(sizeof(*tmp) * count);
+		for (i = 0; i < count; i++)
+		{
+			memcpy(tmp[i].box, cs_sky.box[first+i], sizeof(tmp[i].box));
+			tmp[i].brush = cs_sky.brush[first+i];
+		}
+		qsort(tmp, count, sizeof(*tmp), CS_SkyBoxCmp);
+		for (i = 0; i < count; i++)
+		{
+			memcpy(cs_sky.box[first+i], tmp[i].box, sizeof(tmp[i].box));
+			cs_sky.brush[first+i] = tmp[i].brush;
+		}
+		BZ_Free(tmp);
+	}
+	nd->count = 0;
+	nd->first = cs_sky.nnodes;	//the two children are made next, in order
+	cs_sky.nnodes += 2;
+	{
+		int l = cs_sky.nnodes - 2, half = count / 2;
+		int c0 = CS_SkyBuild_r(first, half), c1 = CS_SkyBuild_r(first + half, count - half);
+		//CS_SkyBuild_r returns its own index; keep the children adjacent by copying them into the reserved pair
+		cs_sky.node[l] = cs_sky.node[c0];
+		cs_sky.node[l+1] = cs_sky.node[c1];
+	}
+	return n;
+}
+static void CS_SkyRebuild(model_t *wm)
+{
+	int i;
+	qboolean subsky = false;
+	vec3_t mins, maxs;
+	cs_sky.model = wm;
+	cs_sky.cnodes = wm ? wm->cnodes : NULL;
+	cs_sky.nboxes = cs_sky.nnodes = 0;
+	cs_sky.state = -1;
+	cs_sky.why = "no world";
+	if (!wm || wm->loadstate != MLS_LOADED)
+		return;
+	cs_sky.why = "no brush collision tree";
+	if (!wm->cnodes)
+		return;
+	cs_sky.why = "not a brush world";
+	if (wm->fromgame != fg_quake2 && wm->fromgame != fg_quake3 && !(wm->engineflags & MDLF_SOURCEBSP))
+		return;
+	cs_sky.nsub = 0;
+	cs_sky.nsubbrush = 0;
+	cs_sky.entframe = -1;
+	for (i = 1; i < MAX_PRECACHE_MODELS; i++)
+	{	//an inline model's brushes move with its entity: those with a sky/ side are tested where their entities are
+		model_t *m = cl.model_precache[i];
+		int was = cs_sky.nsubbrush;
+		subsky = false;
+		if (m && *m->name == '*' && m->loadstate == MLS_LOADED && m->cnodes && m->cnodes != wm->cnodes)
+			BIH_EnumBrushes(m, m->mins, m->maxs, CS_SkySubSkyCB, &subsky);
+		if (!subsky)
+			continue;
+		cs_sky.why = "too many sky-sided brush entities";
+		if (cs_sky.nsub == countof(cs_sky.sub))
+			return;
+		cs_sky.subfirst[cs_sky.nsub] = was;
+		cs_sky.sub[cs_sky.nsub++] = m;
+	}
+	cs_sky.subfirst[cs_sky.nsub] = cs_sky.nsubbrush;
+	cs_sky.why = NULL;
+	VectorSet(mins, -1e9, -1e9, -1e9);
+	VectorSet(maxs, 1e9, 1e9, 1e9);
+	BIH_EnumBrushes(wm, mins, maxs, CS_SkyBrushCB, NULL);
+	cs_sky.state = 1;
+	if (!cs_sky.nboxes)
+		return;
+	cs_sky.node = BZ_Realloc(cs_sky.node, sizeof(*cs_sky.node) * cs_sky.nboxes * 3);	//a binary tree with leaves of 1-4
+	CS_SkyBuild_r(0, cs_sky.nboxes);
+}
+#define CS_SKYBOXSLACK 0.25f	//review: boxes grow by the brush-plane test's slack, so a graze the trace's own plane maths
+							//rounds to a touch is never a slab-maths miss (it may only err towards "meets")
+static qboolean CS_SkySegmentBox(const float *mins, const float *maxs, const vec3_t start, const vec3_t dir)
+{	//slab test on t in [0,1], touching counts
+	float t0 = 0, t1 = 1, a, b;
+	int k;
+	for (k = 0; k < 3; k++)
+	{
+		if (dir[k] == 0)
+		{
+			if (start[k] < mins[k] - CS_SKYBOXSLACK || start[k] > maxs[k] + CS_SKYBOXSLACK)
+				return false;
+			continue;
+		}
+		a = (mins[k] - CS_SKYBOXSLACK - start[k]) / dir[k];
+		b = (maxs[k] + CS_SKYBOXSLACK - start[k]) / dir[k];
+		if (a > b) { float t = a; a = b; b = t; }
+		if (a > t0) t0 = a;
+		if (b < t1) t1 = b;
+		if (t0 > t1)
+			return false;
+	}
+	return true;
+}
+static qboolean CS_SkySegment_r(int n, const vec3_t start, const vec3_t dir)
+{
+	const csskynode_t *nd = &cs_sky.node[n];
+	int i;
+	if (!CS_SkySegmentBox(nd->mins, nd->maxs, start, dir))
+		return false;
+	if (nd->count)
+	{
+		for (i = nd->first; i < nd->first + nd->count; i++)
+			if (CS_SkySegmentBox(cs_sky.box[i], cs_sky.box[i]+3, start, dir) && CS_SkySegmentBrush(cs_sky.brush[i], start, dir))
+				return true;
+		return false;
+	}
+	return CS_SkySegment_r(nd->first, start, dir) || CS_SkySegment_r(nd->first+1, start, dir);
+}
+#endif
+//review: a new world (Surf_NewMap) forgets the sky boxes -- a world reloaded into the same model_t, its tree at the
+//same address, would otherwise keep the old load's brush and inline-model pointers
+void CS_SkySegmentFlush(void)
+{
+#if defined(Q2BSPS) || defined(Q3BSPS)
+	cs_sky.model = NULL;
+	cs_sky.cnodes = NULL;
+	cs_sky.state = 0;
+	cs_sky.nsub = cs_sky.nent = 0;
+	cs_sky.entframe = -1;
+#endif
+}
+static void QCBUILTIN PF_cs_skysegment(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+#if defined(Q2BSPS) || defined(Q3BSPS)
+	float *start = G_VECTOR(OFS_PARM0), *end = G_VECTOR(OFS_PARM1);
+	vec3_t dir, s0;
+	model_t *wm = cl.worldmodel;
+	if (!wm || cs_sky.model != wm || cs_sky.cnodes != wm->cnodes)
+		CS_SkyRebuild(wm);
+	if (cs_sky.state < 0)
+	{
+		G_FLOAT(OFS_RETURN) = -1;
+		return;
+	}
+	cs_sky.asked++;
+	VectorCopy(start, s0);
+	VectorSubtract(end, start, dir);
+	if (cs_sky.nsub && cs_sky.entframe != host_framecount)
+	{	//this frame's solid csqc entities wearing a sky-sided inline model
+		int i, k;
+		cs_sky.nent = 0;
+		cs_sky.entframe = host_framecount;
+		for (i = 1; i < *prinst->parms->num_edicts; i++)
+		{
+			csqcedict_t *e = (csqcedict_t*)EDICT_NUM_PB(prinst, i);
+			model_t *m;
+			int mi;
+			if (ED_ISFREE(e) || e->v->solid == SOLID_NOT)
+				continue;
+			mi = e->v->modelindex;	//never CSQC_GetModelForIndex: that loads a csqc-precached model on first ask, mid-frame
+			if (mi > 0 && mi < MAX_PRECACHE_MODELS)
+				m = cl.model_precache[mi];
+			else if (mi < 0 && mi > -MAX_CSMODELS)
+				m = cl.model_csqcprecache[-mi];
+			else
+				continue;
+			for (k = 0; k < cs_sky.nsub && m != cs_sky.sub[k]; k++)
+				;
+			if (k == cs_sky.nsub && !m && mi < 0 && *cl.model_csqcname[-mi] == '*')
+				k = 0;	//a csqc-set inline model not loaded yet: its box counts, conservatively (a turned one's would too)
+			if (k == cs_sky.nsub)
+				continue;
+			if (!m)
+				k = -1;
+			if (cs_sky.nent == countof(cs_sky.ent))
+			{
+				cs_sky.nent = -1;	//too many to say this frame: trace
+				break;
+			}
+			VectorCopy(e->v->absmin, cs_sky.ent[cs_sky.nent]);
+			VectorCopy(e->v->absmax, cs_sky.ent[cs_sky.nent]+3);
+			VectorCopy(e->v->origin, cs_sky.entorg[cs_sky.nent]);
+			cs_sky.entsub[cs_sky.nent] = (k < 0 || e->v->angles[0] || e->v->angles[1] || e->v->angles[2]) ? -1 : k;
+			cs_sky.nent++;
+		}
+	}
+	if (cs_sky.nsub && cs_sky.nent)
+	{
+		int k;
+		qboolean hit = cs_sky.nent < 0;
+		for (k = 0; k < cs_sky.nent && !hit; k++)
+		{
+			if (!CS_SkySegmentBox(cs_sky.ent[k], cs_sky.ent[k]+3, s0, dir))
+				continue;
+			if (cs_sky.entsub[k] < 0)
+				hit = true;	//turned: its box is all this says
+			else
+			{	//unturned: the model's sky-sided brushes, in its space
+				int j, sm = cs_sky.entsub[k];
+				vec3_t ls;
+				VectorSubtract(s0, cs_sky.entorg[k], ls);
+				for (j = cs_sky.subfirst[sm]; j < cs_sky.subfirst[sm+1] && !hit; j++)
+					hit = CS_SkySegmentBrush(cs_sky.subbrush[j], ls, dir);
+			}
+		}
+		if (hit)
+		{
+			G_FLOAT(OFS_RETURN) = 1;
+			return;
+		}
+	}
+	if (!cs_sky.nboxes || !CS_SkySegment_r(0, s0, dir))
+	{
+		cs_sky.clear++;
+		G_FLOAT(OFS_RETURN) = 0;
+	}
+	else
+		G_FLOAT(OFS_RETURN) = 1;
+#else
+	G_FLOAT(OFS_RETURN) = -1;
+#endif
+}
+static void CS_SkySegmentInfo_f(void)
+{
+#if defined(Q2BSPS) || defined(Q3BSPS)
+	Con_Printf("skysegment_info: %s%s%s, %i sky-sided brush boxes, %i sky-sided brush models (%i solid entities last frame), %u asked, %u answered clear (%.1f%%)\n",
+		cs_sky.state > 0 ? "answering" : cs_sky.state < 0 ? "refused: " : "not built", cs_sky.state < 0 && cs_sky.why ? cs_sky.why : "",
+		cs_sky.state < 0 && cs_sky.why && *cs_sky.why == '*' ? " has a sky/ side" : "",
+		cs_sky.nboxes, cs_sky.nsub, cs_sky.nent, cs_sky.asked, cs_sky.clear, cs_sky.asked ? 100.0 * cs_sky.clear / cs_sky.asked : 0.0);
+	cs_sky.asked = cs_sky.clear = 0;
+#endif
 }
 
 //clear scene, and set up the default stuff.
@@ -2220,6 +3214,15 @@ nogameaccess:
 	case VF_AFOV:
 		*r = r_refdef.afov;
 		break;
+	case VF_VIEWMODEL_AFOV:
+		*r = r_refdef.viewmodel_afov;
+		break;
+	case VF_WORLDONLY:
+		*r = Surf_WorldOnlyView(csqc_playerview);
+		break;
+	case VF_MOTIONVEL:	//FTESurf P2276
+		VectorCopy(r_refdef.motionvel, r);
+		break;
 
 	case VF_SKYROOM_CAMERA:
 		if (r_refdef.skyroom_enabled)
@@ -2319,6 +3322,10 @@ nogameaccess:
 
 	case VF_DRAWWORLD:
 		*r = !(r_refdef.flags&RDF_NOWORLDMODEL);
+		break;
+	case VF_RT_COVERAGE:	//FTESurf Patch 871: -1 while any other target is bound (screenshot_mega, a capture,
+						//CSQC's own): switching back from a coverage target returns to the screen, not to it
+		*r = (vid.framebuffer || (*r_refdef.rt_destcolour[0].texname && !r2d_coverage)) ? -1 : r2d_coverage;
 		break;
 	case VF_ENGINESBAR:
 		*r = r_refdef.drawsbar;
@@ -2527,6 +3534,27 @@ void QCBUILTIN PF_R_SetViewFlag(pubprogfuncs_t *prinst, struct globalvars_s *pr_
 		r_refdef.dirty |= RDFD_FOV;
 		break;
 
+	case VF_VIEWMODEL_AFOV:
+		if (!isfinite(*p) || *p < -1 || *p >= 180 || (*p < 0 && *p != -1))
+		{
+			G_FLOAT(OFS_RETURN) = false;
+			break;
+		}
+		r_refdef.viewmodel_afov = *p;
+		r_refdef.fovv_x = r_refdef.fovv_y = 0;
+		r_refdef.dirty |= RDFD_FOV;
+		break;
+
+	case VF_MOTIONVEL:	//FTESurf P2276: r_speedblur's camera velocity for this view
+		if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2]))
+		{
+			G_FLOAT(OFS_RETURN) = false;
+			break;
+		}
+		VectorCopy(p, r_refdef.motionvel);
+		r_refdef.motionvel_known = true;
+		break;
+
 	case VF_SKYROOM_CAMERA:
 		r_refdef.skyroom_enabled = true;
 		VectorCopy(p, r_refdef.skyroom_pos);
@@ -2537,16 +3565,23 @@ void QCBUILTIN PF_R_SetViewFlag(pubprogfuncs_t *prinst, struct globalvars_s *pr_
 		}
 		else
 			Vector4Set(r_refdef.skyroom_spin, 0, 0, 0, 0);
+		// FTESurf Patch 758: an optional parallax scale. R_DrawSkyroom moves the
+		// camera by (that view's eye - this eye) / scale, so a view through a
+		// portal sees the sky from its own eye.
+		VectorCopy(r_refdef.vieworg, r_refdef.skyroom_eye);
+		r_refdef.skyroom_scale = (prinst->callargc >= 5) ? G_FLOAT(OFS_PARM4) : 0;
 		break;
 
 	case VF_ORIGIN:
 		VectorCopy(p, r_refdef.vieworg);
-		if (csqc_playerview)
+		//FTESurf Patch 1230: a view into a render target (the aura's mask) is not the player's
+		//view, and zeroing its stair smoothing every frame stopped the smoothing. screenshot_mega's is.
+		if (csqc_playerview && (!*r_refdef.rt_destcolour[0].texname || !strcmp(r_refdef.rt_destcolour[0].texname, "megascreeny")))
 			csqc_playerview->crouch = 0;
 		break;
 
 	case VF_ORIGIN_Z:
-		if (csqc_playerview)
+		if (csqc_playerview && (!*r_refdef.rt_destcolour[0].texname || !strcmp(r_refdef.rt_destcolour[0].texname, "megascreeny")))
 			csqc_playerview->crouch = 0;
 	case VF_ORIGIN_X:
 	case VF_ORIGIN_Y:
@@ -2619,6 +3654,7 @@ void QCBUILTIN PF_R_SetViewFlag(pubprogfuncs_t *prinst, struct globalvars_s *pr_
 		break;
 	case VF_MINDIST:
 		r_refdef.mindist = *p;
+		r_refdef.flags |= RDF_EXPLICITMINDIST;
 		break;
 	case VF_MAXDIST:
 		r_refdef.maxdist = *p;
@@ -2626,6 +3662,11 @@ void QCBUILTIN PF_R_SetViewFlag(pubprogfuncs_t *prinst, struct globalvars_s *pr_
 
 	case VF_DRAWWORLD:
 		r_refdef.flags = (r_refdef.flags&~RDF_NOWORLDMODEL) | (*p?0:RDF_NOWORLDMODEL);
+		break;
+	case VF_RT_COVERAGE:	//FTESurf Patch 871: the 2D drawn before the switch keeps the blends it was queued with
+		if (R2D_Flush)
+			R2D_Flush();
+		r2d_coverage = !!*p;
 		break;
 	case VF_ENGINESBAR:
 		r_refdef.drawsbar = !!*p;
@@ -2728,6 +3769,8 @@ void QCBUILTIN PF_R_SetViewFlag(pubprogfuncs_t *prinst, struct globalvars_s *pr_
 			}
 			ptr = (prinst->stringtable + qcptr);
 			memcpy(r_refdef.userdata, ptr, size);
+			if (qrenderer == QR_VULKAN)
+				BE_RenderToTextureUpdate2d(false);	//its w_user is in the entity block; GL sets the uniform per draw
 		}
 		break;
 
@@ -2740,9 +3783,172 @@ void QCBUILTIN PF_R_SetViewFlag(pubprogfuncs_t *prinst, struct globalvars_s *pr_
 
 void R2D_PolyBlend (void);
 void R_DrawNameTags(void);
+//FTESurf Patch 1698: checkpvs for CSQC, on a Source map under r_entpvs_source, with the entity cull's rules
+//(gl_alias.c BE_GenModelBatches): no record is visible, an eye in solid judges from the last good cluster (Patch
+//138) with no area unless the void overview draws everything, area 0 tests no area, r_novis nothing, an unvised map
+//areas only. Rows are kept for the last few clusters asked (portal eyes take turns with the main one).
+#define CS_PVSROWS 40	//FTESurf Patch 1907: was 8; the main eye, the 3D sky's and up to LPD_MAXEYES (32) portal eyes take turns per probe
+//the cluster PF_cs_checkpvs judges an eye from
+static int CS_PVSCluster(model_t *w, const vec3_t org, int *area)
+{
+	extern int Surf_LastGoodCluster(model_t *w);
+	extern qboolean Surf_MainVoidView(void);
+	int cluster = w->funcs.ClusterForPoint(w, org, area);
+	if (cluster < 0)
+	{
+		cluster = Surf_MainVoidView() ? -1 : Surf_LastGoodCluster(w);
+		*area = 0;
+	}
+	return cluster;
+}
+//FTESurf Patch 2717: float(string shader, void *verts, int *tris, int surfs) worldmesh_set: cl_ents.c's static mesh on the
+//world, in place of the last one. verts: xyz, st, rgba (addtrisoup_simple's), three to a triangle, surface after surface;
+//tris: the triangles of each surface. 0: not taken. No surfaces: just drops it.
+static void QCBUILTIN PF_cs_worldmesh_set(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const char *shadername = PR_GetStringOfs(prinst, OFS_PARM0);
+	unsigned int vertsptr = G_INT(OFS_PARM1), trisptr = G_INT(OFS_PARM2), surfs = G_INT(OFS_PARM3), s;
+	unsigned int size = prinst->stringtablesize;
+	size_t verts = 0;
+	const int *tris;
+	G_FLOAT(OFS_RETURN) = 0;
+	if (!surfs)
+	{
+		CL_WorldMesh_Free();
+		return;
+	}
+	if (!trisptr || (trisptr & 3) || trisptr >= size || surfs > (size-trisptr)/sizeof(int))
+	{
+		PR_BIError(prinst, "worldmesh_set: invalid surface pointer\n");
+		return;
+	}
+	tris = (const int*)(prinst->stringtable + trisptr);
+	for (s = 0; s < surfs; s++)
+	{
+		if (tris[s] < 0 || tris[s] > 0x1000000)
+		{
+			PR_BIError(prinst, "worldmesh_set: invalid triangle count\n");
+			return;
+		}
+		verts += (size_t)tris[s]*3;
+	}
+	if (!vertsptr || (vertsptr & 3) || vertsptr >= size || verts > (size-vertsptr)/(sizeof(float)*9))
+	{
+		PR_BIError(prinst, "worldmesh_set: invalid vertex pointer\n");
+		return;
+	}
+	G_FLOAT(OFS_RETURN) = CL_WorldMesh_Set(shadername, (const float*)(prinst->stringtable + vertsptr), tris, surfs, verts);
+}
+//float(float reach) worldmesh_draw: it joins this scene (clearscene takes it out), up to reach units from each view's eye.
+static void QCBUILTIN PF_cs_worldmesh_draw(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = CL_WorldMesh_Draw(G_FLOAT(OFS_PARM0));
+}
+//vector() worldmesh_stats: surfaces the last main view drew, and how many its reach and frustum offered
+static void QCBUILTIN PF_cs_worldmesh_stats(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	unsigned int drawn, offered;
+	CL_WorldMesh_Report(&drawn, &offered);
+	VectorSet(G_VECTOR(OFS_RETURN), drawn, offered, 0);
+}
+//FTESurf Patch 1907: float(vector eye) pvscluster: that cluster, so QC can renew checkpvs answers it caches the frame the
+//eye changes cluster; -2 when checkpvs is not judging by clusters (not a Source map under r_entpvs_source).
+static void QCBUILTIN PF_cs_pvscluster(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	extern qboolean R_EntPVSSource(void);
+	int area;
+	if (!R_EntPVSSource() || !cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED)
+		G_FLOAT(OFS_RETURN) = -2;
+	else
+		G_FLOAT(OFS_RETURN) = CS_PVSCluster(cl.worldmodel, G_VECTOR(OFS_PARM0), &area);
+}
+static void QCBUILTIN PF_cs_checkpvs(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	extern qboolean R_EntPVSSource(void);
+	extern qbyte *Surf_AllVis(model_t *w);
+	static struct { pvsbuffer_t buf; model_t *w; void *vis; int cluster; unsigned int used; } rows[CS_PVSROWS];
+	static unsigned int rowclock;
+	model_t *w = cl.worldmodel;
+	wedict_t *ent;
+	int cluster, area, areas[2], i, pick;
+	qbyte *pvs;
+	if (!R_EntPVSSource())
+	{
+		PF_checkpvs(prinst, pr_globals);
+		return;
+	}
+	ent = G_WEDICT(prinst, OFS_PARM1);
+	if (!ent->pvsinfo.num_leafs)
+	{
+		G_FLOAT(OFS_RETURN) = true;
+		return;
+	}
+	cluster = CS_PVSCluster(w, G_VECTOR(OFS_PARM0), &area);
+	if (r_novis.ival)
+		pvs = NULL;
+	else if (!w->vis)
+		pvs = Surf_AllVis(w);
+	else if (cluster < 0)
+		pvs = NULL;
+	else
+	{
+		for (i = 0, pick = 0; i < CS_PVSROWS; i++)
+		{
+			if (rows[i].w == w && rows[i].vis == w->vis && rows[i].cluster == cluster && rows[i].buf.buffersize >= w->pvsbytes)
+				break;
+			if (rows[i].used < rows[pick].used)
+				pick = i;
+		}
+		if (i == CS_PVSROWS)
+		{
+			i = pick;
+			w->funcs.ClusterPVS(w, cluster, &rows[i].buf, PVM_REPLACE);
+			rows[i].w = w;
+			rows[i].vis = w->vis;
+			rows[i].cluster = cluster;
+		}
+		rows[i].used = ++rowclock;
+		pvs = rows[i].buf.buffer;
+	}
+	if (!pvs)
+	{
+		G_FLOAT(OFS_RETURN) = true;	//nothing to judge from
+		return;
+	}
+	areas[0] = 1;
+	areas[1] = area;
+	G_FLOAT(OFS_RETURN) = w->funcs.EdictInFatPVS(w, &ent->pvsinfo, pvs, area > 0 ? areas : NULL);
+	{	//FTESurf Patch 1823: an overflowed record answers by the leaves its link box touches, as the entity cull does
+		extern cvar_t r_entpvs_exact;
+		if (G_FLOAT(OFS_RETURN) && ent->pvsinfo.num_leafs == -1 && r_entpvs_exact.ival && ent->v->absmin[0] <= ent->v->absmax[0])
+		{	//the box the cull judges it by (CopyCSQCEdictToEntity): links ignore .scale and can be stale
+			model_t *m = CSQC_GetModelForIndex(ent->v->modelindex);
+			vec3_t amin, amax;
+			VectorCopy(ent->v->absmin, amin);
+			VectorCopy(ent->v->absmax, amax);
+			if (m && m->loadstate == MLS_LOADED)
+			{
+				float r = (m->radius > 0 ? m->radius : RadiusFromBounds(m->mins, m->maxs)) * (ent->xv->scale ? fabs(ent->xv->scale) : 1);
+				for (i = 0; i < 3; i++)
+				{
+					amin[i] = min(amin[i], ent->v->origin[i] - r);
+					amax[i] = max(amax[i], ent->v->origin[i] + r);
+				}
+			}
+			G_FLOAT(OFS_RETURN) = R_EntPVSSplit(w, amin, amax, pvs, 0);
+		}
+	}
+}
+
 static void QCBUILTIN PF_R_RenderScene(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	qboolean scissored;
+	qboolean worldonly = Surf_WorldOnlyView(csqc_playerview);
+	static qboolean lastworldonly;
+	//FTESurf Patch 1230: not screenshot_mega's target, which is the screen view at another size
+	qboolean rtview = *r_refdef.rt_destcolour[0].texname && strcmp(r_refdef.rt_destcolour[0].texname, "megascreeny");
+	vrect_t oldvrect = r_refdef.vrect;
+	pxrect_t oldpxrect = r_refdef.pxrect;
 
 	if (R2D_Flush)
 		R2D_Flush();
@@ -2760,9 +3966,32 @@ static void QCBUILTIN PF_R_RenderScene(pubprogfuncs_t *prinst, struct globalvars
 		World_RBE_Shutdown(&csqc_world);
 		World_RBE_Start(&csqc_world);
 	}
+#if defined(USERBE) && defined(RAGDOLL)
+	CSQC_RagKick();	//FTESurf Patch 2281: the frame's QC has read the bodies; drawing does not
+#endif
 
 	R2D_ImageColours(1,1,1,1);	//apparently does matter.
 
+	r_refdef.flags &= ~RDF_WORLDONLY;
+	if (worldonly)
+		r_refdef.flags |= RDF_WORLDONLY;
+	if (!r_refdef.recurse && (!*r_refdef.rt_destcolour[0].texname || !strcmp(r_refdef.rt_destcolour[0].texname, "megascreeny")))
+	{
+		//P1345: discard hidden transient state at either edge, never replay it on reentry.
+		if (worldonly != lastworldonly && cl.splitclients <= 1 && pe)
+		{	//FTESurf Patch 1701: particles only, not every type's shader (p_script.c)
+#ifdef PSET_SCRIPT
+			extern qboolean pscript_clearkeeplooks;
+			pscript_clearkeeplooks = true;
+			P_ClearParticles();
+			pscript_clearkeeplooks = false;
+#else
+			P_ClearParticles();
+#endif
+		}
+		lastworldonly = worldonly;
+	}
+	//P1348: suppressed scenes must still retire the previous light epoch.
 	if (cl.worldmodel)
 		R_PushDlights ();
 
@@ -2771,8 +4000,11 @@ static void QCBUILTIN PF_R_RenderScene(pubprogfuncs_t *prinst, struct globalvars
 	V_ApplyRefdef();
 	V_CalcGunPositionAngle(csqc_playerview, V_CalcBob(csqc_playerview, true));
 
+	prinst->ProfileExclude(prinst, true);	//FTESurf Patch 800: the 3D view has its own r_budget groups
 	R_RenderView();
-	R2D_PolyBlend ();
+	prinst->ProfileExclude(prinst, false);
+	if (!worldonly)
+		R2D_PolyBlend ();
 
 	if (r_refdef.grect.x || r_refdef.grect.y || r_refdef.grect.width != vid.fbvwidth || r_refdef.grect.height != vid.fbvheight)
 	{
@@ -2792,7 +4024,8 @@ static void QCBUILTIN PF_R_RenderScene(pubprogfuncs_t *prinst, struct globalvars
 
 	if (!vrui.enabled)	//when we're using the vrui, this stuff needs to be part of the scene, drawn seperately for each eye
 	{
-		R_DrawNameTags();
+		if (!worldonly)
+			R_DrawNameTags();
 #ifdef RTLIGHTS
 		R_EditLights_DrawInfo();
 #endif
@@ -2838,6 +4071,12 @@ static void QCBUILTIN PF_R_RenderScene(pubprogfuncs_t *prinst, struct globalvars
 
 		BE_Scissor(NULL);
 	}
+	if (rtview)
+	{	//FTESurf Patch 1230: project() before the next screen view reads vrect; leave it the screen's.
+		r_refdef.vrect = oldvrect;
+		r_refdef.pxrect = oldpxrect;
+		csqc_rebuildmatricies = true;
+	}
 }
 
 static void QCBUILTIN PF_cs_getstat_int(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
@@ -2856,6 +4095,17 @@ static void QCBUILTIN PF_cs_getstat_int(pubprogfuncs_t *prinst, struct globalvar
 	else
 		G_INT(OFS_RETURN) = csqc_playerview->stats[stnum];
 }
+// float(float request, float seedframe) sourcepractice_predictreset
+static void QCBUILTIN PF_cs_sourcepractice_predictreset(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = 0;
+	if (prinst != csqcprogs || prinst->callargc != 2 || csqc_playerseat != 0 ||
+		csqc_playerview != &cl.playerview[0])
+		return;
+	G_FLOAT(OFS_RETURN) = CL_SourcePracticePredictReset(csqc_playerseat,
+		G_FLOAT(OFS_PARM0), G_FLOAT(OFS_PARM1));
+}
+
 static void QCBUILTIN PF_cs_getstat_float(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {	//read a numeric stat into a qc float.
 	//if bits offsets are specified, reads explicitly the integer version of the stat, allowing high bits to be read for items2/serverflags. the float stat should have the same value, just with lower precision as a float can't hold a 32bit value. maybe we should just use doubles.
@@ -3138,6 +4388,106 @@ static void QCBUILTIN PF_cs_pointcontentsmask(pubprogfuncs_t *prinst, struct glo
 	G_UINT(OFS_RETURN) = cont;
 }
 
+#if defined(Q2BSPS) || defined(Q3BSPS)
+typedef struct
+{
+	model_t *world;
+	int servercount, frame, count;
+	vec3_t point, normal;
+	float distance;
+	vecV_t verts[64];
+} csqcbrushface_t;
+
+static void CSQC_BrushFace(void *ctx, const q2cbrush_t *brush)
+{
+	csqcbrushface_t *face = ctx;
+	vec4_t planes[512];
+	vecV_t verts[64];
+	vec3_t p, edge, side, delta;
+	float d, v, tolerance;
+	qboolean positive, negative;
+	int i, j;
+	size_t n;
+
+	if (!(brush->contents & MASK_PLAYERSOLID) || brush->numsides < 4 || brush->numsides > countof(planes))
+		return;
+	for (i = 0; i < brush->numsides; i++)
+	{
+		VectorCopy(brush->brushside[i].plane->normal, planes[i]);
+		planes[i][3] = brush->brushside[i].plane->dist;
+	}
+	for (i = 0; i < brush->numsides; i++)
+	{
+		if (DotProduct(face->normal, planes[i]) < 0.9999f)
+			continue;
+		d = DotProduct(face->point, planes[i]) - planes[i][3];
+		if (fabs(d) > face->distance)
+			continue;
+		n = Fragment_ClipPlaneToBrush(verts, countof(verts), planes, sizeof(planes[0]), brush->numsides, planes[i]);
+		if (n < 3)
+			continue; // supporting bevels have no winding
+		VectorMA(face->point, -d, planes[i], p);
+		positive = negative = false;
+		for (j = 0; j < n; j++)
+		{
+			VectorSubtract(verts[(j+1)%n], verts[j], edge);
+			CrossProduct(edge, planes[i], side);
+			VectorSubtract(p, verts[j], delta);
+			v = DotProduct(delta, side);
+			tolerance = 0.01f * VectorLength(edge);
+			positive |= v > tolerance;
+			negative |= v < -tolerance;
+		}
+		if (positive && negative)
+			continue;
+		face->distance = fabs(d);
+		face->count = (int)n;
+		memcpy(face->verts, verts, n * sizeof(*verts));
+	}
+}
+#endif
+
+// World collision-brush winding at an actual trace hit. Index -1 returns [count,0,0].
+// This uses the same brush-plane cutter as surf_view; no render surface or ABI alias.
+static void QCBUILTIN PF_cs_getworldbrushfacepoint(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	VectorClear(G_VECTOR(OFS_RETURN));
+#if defined(Q2BSPS) || defined(Q3BSPS)
+	world_t *w = prinst->parms->user;
+	static csqcbrushface_t face;
+	vec3_t mins, maxs, normal;
+	const float *point = G_VECTOR(OFS_PARM0), *nrm = G_VECTOR(OFS_PARM1);
+	float vertex = G_FLOAT(OFS_PARM2);
+	int i;
+
+	if (!w->worldmodel || w->worldmodel->loadstate != MLS_LOADED || !isfinite(vertex))
+		return;
+	for (i = 0; i < 3; i++)
+		if (!isfinite(point[i]) || !isfinite(nrm[i]))
+			return;
+	VectorCopy(nrm, normal);
+	if (VectorNormalize(normal) < 0.5f)
+		return;
+	if (face.world != w->worldmodel || face.servercount != cl.servercount || face.frame != host_framecount
+		|| !VectorCompare(face.point, point) || !VectorCompare(face.normal, normal))
+	{
+		face.world = w->worldmodel;
+		face.servercount = cl.servercount;
+		face.frame = host_framecount;
+		VectorCopy(point, face.point);
+		VectorCopy(normal, face.normal);
+		face.count = 0;
+		face.distance = 0.5f; // includes the native trace's 1/32-unit surface bias
+		for (i = 0; i < 3; i++) { mins[i] = point[i]-2; maxs[i] = point[i]+2; }
+		BIH_EnumBrushes(w->worldmodel, mins, maxs, CSQC_BrushFace, &face);
+	}
+	if (vertex == -1)
+		G_VECTOR(OFS_RETURN)[0] = face.count;
+	else if (vertex >= 0 && vertex < face.count && vertex == floor(vertex))
+		VectorCopy(face.verts[(int)vertex], G_VECTOR(OFS_RETURN));
+#endif
+}
+
 static model_t *csqc_setmodel(pubprogfuncs_t *prinst, csqcedict_t *ent, int modelindex)
 {
 	model_t *model;
@@ -3155,7 +4505,7 @@ static model_t *csqc_setmodel(pubprogfuncs_t *prinst, csqcedict_t *ent, int mode
 			return NULL;
 		prinst->SetStringField(prinst, (void*)ent, &ent->v->model, cl.model_csqcname[-modelindex], true);
 		if (!cl.model_csqcprecache[-modelindex])
-			cl.model_csqcprecache[-modelindex] = Mod_ForName(Mod_FixName(cl.model_csqcname[-modelindex], csqc_world.worldmodel->publicname), MLV_WARN);
+			cl.model_csqcprecache[-modelindex] = Mod_ForName(Mod_FixName(cl.model_csqcname[-modelindex], csqc_world.worldmodel?csqc_world.worldmodel->publicname:NULL), MLV_WARN);
 		model = cl.model_csqcprecache[-modelindex];
 	}
 	else
@@ -3245,7 +4595,7 @@ static int PF_cs_PrecacheModel_Internal(pubprogfuncs_t *prinst, const char *mode
 		if (!strcmp(cl.model_name[i], modelname))
 		{
 			if (!cl.model_precache[i])
-				cl.model_precache[i] = Mod_ForName(Mod_FixName(modelname, csqc_world.worldmodel->publicname), MLV_WARN);
+				cl.model_precache[i] = Mod_ForName(Mod_FixName(modelname, csqc_world.worldmodel?csqc_world.worldmodel->publicname:NULL), MLV_WARN);
 			break;
 		}
 	}
@@ -3256,7 +4606,7 @@ static int PF_cs_PrecacheModel_Internal(pubprogfuncs_t *prinst, const char *mode
 	{
 		if (!freei)
 			Host_EndGame("CSQC ran out of model slots\n");
-		fixedname = Mod_FixName(modelname, csqc_world.worldmodel->publicname);
+		fixedname = Mod_FixName(modelname, csqc_world.worldmodel?csqc_world.worldmodel->publicname:NULL);
 		Q_strncpyz(cl.model_csqcname[-freei], fixedname, sizeof(cl.model_csqcname[-freei]));	//allocate a slot now
 		modelindex = freei;
 
@@ -3824,7 +5174,7 @@ static void QCBUILTIN PF_cs_particleeffectquery (pubprogfuncs_t *prinst, struct 
 {
 	int id = G_FLOAT(OFS_PARM0);
 	qboolean body = G_FLOAT(OFS_PARM1);
-	char retstr[8192];
+	char retstr[65536]; /* includes the bounded particle texframe table */
 
 	id = CL_TranslateParticleFromServer(id);
 
@@ -4230,6 +5580,7 @@ static void QCBUILTIN PF_cs_getinputstate (pubprogfuncs_t *prinst, struct global
 static void QCBUILTIN PF_cs_runplayerphysics (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	float msecs;
+	r_spikes_qcpmoves++;	//FTESurf Patch 1446
 	float oldtime = *csqcg.time;
 
 	csqcedict_t *ent = (void*)G_EDICT(prinst, OFS_PARM0);
@@ -4273,6 +5624,7 @@ static void QCBUILTIN PF_cs_runplayerphysics (pubprogfuncs_t *prinst, struct glo
 
 	movevars.bunnyspeedcap = cl.bunnyspeedcap;
 	movevars.coordtype = cls.netchan.message.prim.coordtype;
+	movevars.noclipsmoothtau = CL_NoclipSmoothTau();	//FTESurf Patch 2301
 	if (csqc_playerseat >= 0 && cl.playerview[csqc_playerseat].playernum+1 == ent->xv->entnum)
 	{
 		movevars.entgravity = cl.playerview[csqc_playerseat].entgravity;
@@ -4315,6 +5667,7 @@ static void QCBUILTIN PF_cs_runplayerphysics (pubprogfuncs_t *prinst, struct glo
 	VectorCopy(ent->xv->gravitydir, pmove.gravitydir);
 
 	CL_SetSolidEntities();
+	pmove.momlimit = pmove.momslide = 0;	pmove.momcool = 0;	//FTESurf Patch 882: no trigger state here
 
 	while(msecs > 0)	//break up longer commands
 	{
@@ -4343,6 +5696,177 @@ static void QCBUILTIN PF_cs_runplayerphysics (pubprogfuncs_t *prinst, struct glo
 	*csqcg.time = oldtime;
 }
 
+/*FTESurf Patch 2720: getentitytoken("", "class1 class2* @named"): a walk of the map's text that meets only those
+  entities.  Three dozen scripts each read the whole text at map start for the few entities they want, a string made
+  and compared for every key of every entity.  Here the text is split once, with the parser and the pairing the scripts
+  use, and a walk goes from one wanted entity to the next.  What a walk gets is never less than asked for: the first
+  entity always comes (a script takes any at all to mean the text was there), and so does one with two classnames.*/
+enum
+{
+	ENTTEXT_NAMED	= 1,	//"@named": a targetname
+	ENTTEXT_BRUSH	= 2,	//"@brush": a model of the map's own, "*n"
+	ENTTEXT_IO		= 4,	//"@io": a key starting "on", which is every output
+	ENTTEXT_ALWAYS	= 8
+};
+typedef struct
+{
+	const char *start, *end;	//its "{", and past its "}"
+	unsigned int cls;			//index into enttext.cls, ~0u if none
+	unsigned int flags;
+} enttextent_t;
+typedef struct
+{
+	bucket_t buck;
+	unsigned int idx;
+	qboolean wanted;
+	char name[1];
+} enttextcls_t;
+static struct
+{
+	const char *text;	//Mod_GetEntitiesString's, not ours
+	unsigned int gen;	//mod_entitiesgen when it was split
+	enttextent_t *ent;
+	size_t num, max;
+	enttextcls_t **cls;
+	size_t numcls, maxcls;
+	qboolean odd;		//a key with no name: scripts take that for the entity's end, so only the text itself will do
+	qboolean filtering;
+	unsigned int wantflags;
+	size_t at;			//the entity csqcmapentitydata is in
+} enttext;
+char *QCC_COM_Parse (const char *data);
+extern char qcc_token[];
+static void CSQC_EntText_Free(void)
+{
+	size_t i;
+	for (i = 0; i < enttext.numcls; i++)
+		Z_Free(enttext.cls[i]);
+	Z_Free(enttext.cls);
+	Z_Free(enttext.ent);
+	memset(&enttext, 0, sizeof(enttext));
+}
+static void CSQC_EntText_Split(const char *text)
+{
+	const char *prev, *data = text;
+	enttextent_t *e;
+	enttextcls_t *c;
+	hashtable_t names;
+	bucket_t *buckets[256];
+	qboolean isclass, isname, ismodel;
+
+	CSQC_EntText_Free();
+	enttext.text = text;
+	enttext.gen = mod_entitiesgen;
+	memset(buckets, 0, sizeof(buckets));
+	Hash_InitTable(&names, countof(buckets), buckets);
+	for (;;)
+	{
+		prev = data;
+		data = QCC_COM_Parse(data);
+		if (!data || !*qcc_token)
+			return;		//the text's end, or what a script takes for it
+		if (strcmp(qcc_token, "{"))
+			continue;
+		if (enttext.num == enttext.max)
+			Z_ReallocElements((void**)&enttext.ent, &enttext.max, enttext.max?enttext.max*2:1024, sizeof(*enttext.ent));
+		e = &enttext.ent[enttext.num];
+		e->start = prev;
+		e->cls = ~0u;
+		e->flags = enttext.num?0:ENTTEXT_ALWAYS;
+		enttext.num++;
+		for (;;)
+		{
+			prev = data;
+			data = QCC_COM_Parse(data);
+			if (!data)
+			{
+				e->end = prev;
+				return;
+			}
+			if (!*qcc_token)
+			{
+				enttext.odd = true;
+				return;
+			}
+			if (!strcmp(qcc_token, "}"))
+				break;
+			isclass = !Q_strcasecmp(qcc_token, "classname");
+			isname = !Q_strcasecmp(qcc_token, "targetname");
+			ismodel = !Q_strcasecmp(qcc_token, "model");
+			if (!Q_strncasecmp(qcc_token, "on", 2))
+				e->flags |= ENTTEXT_IO;
+			prev = data;
+			data = QCC_COM_Parse(data);
+			if (!data)
+			{
+				e->end = prev;
+				return;
+			}
+			if (isname && *qcc_token)
+				e->flags |= ENTTEXT_NAMED;
+			else if (ismodel && *qcc_token == '*')
+				e->flags |= ENTTEXT_BRUSH;
+			else if (isclass && e->cls != ~0u)
+				e->flags |= ENTTEXT_ALWAYS;
+			else if (isclass)
+			{
+				c = Hash_GetInsensitive(&names, qcc_token);
+				if (!c)
+				{
+					if (enttext.numcls == enttext.maxcls)
+						Z_ReallocElements((void**)&enttext.cls, &enttext.maxcls, enttext.maxcls?enttext.maxcls*2:128, sizeof(*enttext.cls));
+					c = Z_Malloc(sizeof(*c) + strlen(qcc_token));
+					strcpy(c->name, qcc_token);
+					c->idx = enttext.numcls;
+					enttext.cls[enttext.numcls++] = c;
+					Hash_AddInsensitive(&names, c->name, c, &c->buck);
+				}
+				e->cls = c->idx;
+			}
+		}
+		e->end = data;
+	}
+}
+//Sets a walk of text up to meet what want names and nothing else.
+static void CSQC_EntText_Want(const char *text, const char *want)
+{
+	size_t i, len;
+	char word[128];
+	enttext.filtering = false;
+	if (!text)
+		return;
+	if (enttext.text != text || enttext.gen != mod_entitiesgen)
+		CSQC_EntText_Split(text);
+	if (enttext.odd || !enttext.num)
+		return;
+	enttext.wantflags = ENTTEXT_ALWAYS;
+	for (i = 0; i < enttext.numcls; i++)
+		enttext.cls[i]->wanted = false;
+	while ((want = COM_ParseOut(want, word, sizeof(word))))
+	{
+		len = strlen(word);
+		if (!strcmp(word, "@named"))
+			enttext.wantflags |= ENTTEXT_NAMED;
+		else if (!strcmp(word, "@brush"))
+			enttext.wantflags |= ENTTEXT_BRUSH;
+		else if (!strcmp(word, "@io"))
+			enttext.wantflags |= ENTTEXT_IO;
+		else if (len && word[len-1] == '*')
+		{
+			for (i = 0; i < enttext.numcls; i++)
+				if (!Q_strncasecmp(enttext.cls[i]->name, word, len-1))
+					enttext.cls[i]->wanted = true;
+		}
+		else if (*word == '@')
+			return;		//a later engine's: everything, which is always right
+		else for (i = 0; i < enttext.numcls; i++)
+			if (!Q_strcasecmp(enttext.cls[i]->name, word))
+				enttext.cls[i]->wanted = true;
+	}
+	enttext.at = 0;		//always wanted
+	csqcmapentitydata = enttext.ent[0].start;
+	enttext.filtering = true;
+}
 static void QCBUILTIN PF_cs_getentitytoken (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	if (prinst->callargc)
@@ -4350,13 +5874,32 @@ static void QCBUILTIN PF_cs_getentitytoken (pubprogfuncs_t *prinst, struct globa
 		const char *s = PR_GetStringOfs(prinst, OFS_PARM0);
 		if (*s == 0 && csqc_world.worldmodel)
 		{
-			if (csqc_world.worldmodel->loadstate == MLS_LOADING)
+			if (csqc_world.worldmodel && csqc_world.worldmodel->loadstate == MLS_LOADING)
 				COM_WorkerPartialSync(csqc_world.worldmodel, &csqc_world.worldmodel->loadstate, MLS_LOADING);
 			s = Mod_GetEntitiesString(csqc_world.worldmodel);
 		}
 		csqcmapentitydata = s;
+		enttext.filtering = false;
+		if (prinst->callargc > 1 && !*PR_GetStringOfs(prinst, OFS_PARM0))
+			CSQC_EntText_Want(s, PR_GetStringOfs(prinst, OFS_PARM1));
 		G_INT(OFS_RETURN) = 0;
 		return;
+	}
+
+	if (enttext.filtering && csqcmapentitydata && csqcmapentitydata >= enttext.ent[enttext.at].end)
+	{
+		enttextent_t *e;
+		csqcmapentitydata = NULL;
+		if (enttext.gen == mod_entitiesgen)	//else the text may be gone
+		while (++enttext.at < enttext.num)
+		{
+			e = &enttext.ent[enttext.at];
+			if ((e->flags & enttext.wantflags) || (e->cls != ~0u && enttext.cls[e->cls]->wanted))
+			{
+				csqcmapentitydata = e->start;
+				break;
+			}
+		}
 	}
 
 	if (!csqcmapentitydata)
@@ -4366,8 +5909,6 @@ static void QCBUILTIN PF_cs_getentitytoken (pubprogfuncs_t *prinst, struct globa
 	}
 	else
 	{
-		char *QCC_COM_Parse (const char *data);
-		extern char qcc_token[];
 		csqcmapentitydata = QCC_COM_Parse(csqcmapentitydata);
 
 		if (!csqcmapentitydata)	//hit the end
@@ -4400,6 +5941,19 @@ static const char *PF_cs_getplayerkey_internal (unsigned int pnum, const char *k
 	}
 	else if (!*cl.players[pnum].name)
 		ret = "";	//player isn't on the server.
+	else if (!strcmp(keyname, "spectator_target"))
+	{
+		// Like viewentity, this is an edict number, but it also works in wallcam.
+		int seat, target = -1;
+		for (seat = 0; seat < cl.splitclients; ++seat)
+			if (cl.playerview[seat].playernum == pnum && cl.playerview[seat].spectator)
+			{
+				target = Cam_TrackNum(&cl.playerview[seat]);
+				break;
+			}
+		snprintf(buffer, sizeof(buffer), "%d", target + 1);
+		ret = buffer;
+	}
 	else if (!strcmp(keyname, "ping"))
 	{
 		CheckSendPings();
@@ -4624,14 +6178,19 @@ static int PR_CSQC_NamedBuiltinUnsupported(const char *name);
 static void QCBUILTIN PF_checkextension (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	const char *extname = PR_GetStringOfs(prinst, OFS_PARM0);
-	int i, ebi;
-	for (i = 0; i < QSG_Extensions_count; i++)
+	static unsigned short last[64];	//where the name at this address was found last time: tried first
+	unsigned short *l = &last[(((size_t)extname * 0x9E3779B1u) >> 16) & (countof(last)-1)];
+	int i = *l, ebi;
+	if (i >= QSG_Extensions_count || !QSG_Extensions[i].name || strcmp(QSG_Extensions[i].name, extname))
+		i = 0;
+	for (; i < QSG_Extensions_count; i++)
 	{
 		if (!QSG_Extensions[i].name)
 			continue;
 
 		if (!strcmp(QSG_Extensions[i].name, extname))
 		{
+			*l = i;
 			if (QSG_Extensions[i].extensioncheck)
 			{
 				extcheck_t ctx = {prinst->parms->user, cls.fteprotocolextensions, cls.fteprotocolextensions2};
@@ -5290,7 +6849,7 @@ static void QCBUILTIN PF_cs_OpenPortal (pubprogfuncs_t *prinst, struct globalvar
 	wedict_t *ent = G_WEDICT(prinst, OFS_PARM0);
 	int portal = ent->xv->style;
 	int area1 = ent->pvsinfo.areanum, area2 = ent->pvsinfo.areanum2;
-	if (csqc_world.worldmodel->funcs.SetAreaPortalState)
+	if (csqc_world.worldmodel && csqc_world.worldmodel->funcs.SetAreaPortalState)
 		csqc_world.worldmodel->funcs.SetAreaPortalState(csqc_world.worldmodel, portal, area1, area2, state);
 }
 
@@ -5321,14 +6880,148 @@ static void QCBUILTIN PF_cs_droptofloor (pubprogfuncs_t *prinst, struct globalva
 	}
 }
 
+// Session cache for static start floors. Never retain QC pointers, dynamic
+// stamps or image handles. Fixed footprint, no synchronous filesystem I/O.
+// The BSP checksum comes from the loaded model, not the server's map name.
+#define SNOW_TEXELS (128*128)
+static void QCBUILTIN PF_cl_snowtilecache(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	typedef struct {
+		unsigned int bsp, progs, used;
+		vec3_t origin, shape;
+		char lighting[65];
+		unsigned int floor[SNOW_TEXELS], light[SNOW_TEXELS];
+	} tile_t;
+	static tile_t tiles[16];
+	static unsigned int clock;
+	tile_t *t, *oldest = tiles;
+	model_t *w = csqc_world.worldmodel;
+	const char *lighting;
+	int i, floorofs, lightofs;
+	void *heightbuf, *lightbuf;
+	const int bytes = sizeof(tiles[0].floor);
+	G_FLOAT(OFS_RETURN) = 0;
+	if (prinst->callargc != 6 || !w || w->loadstate != MLS_LOADED || !(w->engineflags & MDLF_SOURCEBSP) || !w->checksum)
+		return;
+	lighting = PR_GetStringOfs(prinst, OFS_PARM3);
+	floorofs = G_INT(OFS_PARM4);
+	lightofs = G_INT(OFS_PARM5);
+	// Both arguments are mutable QC grid buffers (not VM string handles).
+	if (strlen(lighting) != 64 || floorofs <= 0 || lightofs <= 0 ||
+		prinst->stringtablesize < bytes || floorofs > prinst->stringtablesize - bytes ||
+		lightofs > prinst->stringtablesize - bytes ||
+		(floorofs < lightofs ? lightofs - floorofs : floorofs - lightofs) < bytes)
+		return;
+	heightbuf = PR_GetWriteQCPtr(prinst, floorofs, bytes);
+	lightbuf = PR_GetWriteQCPtr(prinst, lightofs, bytes);
+	if (!heightbuf || !lightbuf) return;
+	for (i = 0; i < countof(tiles); ++i)
+	{
+		t = &tiles[i];
+		if (t->used < oldest->used) oldest = t;
+		if (t->bsp != w->checksum || t->progs != csprogs_checksum || strcmp(t->lighting, lighting) ||
+			!VectorCompare(t->origin, G_VECTOR(OFS_PARM1)) || !VectorCompare(t->shape, G_VECTOR(OFS_PARM2)))
+			continue;
+		t->used = ++clock;
+		if (!G_FLOAT(OFS_PARM0))
+		{
+			memcpy(heightbuf, t->floor, bytes);
+			memcpy(lightbuf, t->light, bytes);
+		}
+		G_FLOAT(OFS_RETURN) = 1;
+		return;
+	}
+	if (!G_FLOAT(OFS_PARM0)) return;
+	t = oldest;
+	t->used = ++clock;
+	t->bsp = w->checksum;
+	t->progs = csprogs_checksum;
+	VectorCopy(G_VECTOR(OFS_PARM1), t->origin);
+	VectorCopy(G_VECTOR(OFS_PARM2), t->shape);
+	Q_strncpyz(t->lighting, lighting, sizeof(t->lighting));
+	memcpy(t->floor, heightbuf, bytes);
+	memcpy(t->light, lightbuf, bytes);
+	for (i = 0; i < SNOW_TEXELS; ++i) t->floor[i] &= ~255u;
+	G_FLOAT(OFS_RETURN) = 1;
+}
+
+/*FTESurf Patch 3055: the map's own particle effects. A map is a stranger's file, so its text never passes the
+  command buffer: the rows are strings for the game code, the looks go to the parser that takes only r_part blocks.*/
+static struct
+{
+	void *module;
+	plugmapeffectsfuncs_t *funcs;
+	const mapeffects_t *now;	//of this world:
+	model_t *world;
+	unsigned int checksum;
+} mapfx;
+qboolean CSQC_RegisterMapEffects(void *module, plugmapeffectsfuncs_t *funcs)
+{
+	if (!funcs && mapfx.module != module)
+		return false;
+	memset(&mapfx, 0, sizeof(mapfx));
+	mapfx.module = funcs?module:NULL;
+	mapfx.funcs = funcs;
+	return true;
+}
+qboolean CSQC_HasMapEffects(void)
+{
+	return !!mapfx.funcs;
+}
+static const mapeffects_t *MapEffects_Now(void)
+{
+	model_t *w = csqc_world.worldmodel;
+	return (w && w->loadstate == MLS_LOADED && w == mapfx.world && w->checksum == mapfx.checksum)?mapfx.now:NULL;
+}
+static void QCBUILTIN PF_cs_mapfx_load(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	model_t *w = csqc_world.worldmodel;
+	G_FLOAT(OFS_RETURN) = -1;
+	if (!mapfx.funcs || !w || w->loadstate != MLS_LOADED)
+		return;
+	mapfx.world = w;
+	mapfx.checksum = w->checksum;
+	mapfx.now = mapfx.funcs->Load(w);
+	G_FLOAT(OFS_RETURN) = mapfx.now?mapfx.now->numrows:0;
+}
+static void QCBUILTIN PF_cs_mapfx_row(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const mapeffects_t *fx = MapEffects_Now();
+	float i = G_FLOAT(OFS_PARM0);
+	RETURN_TSTRING((fx && i >= 0 && i < fx->numrows)?fx->row[(unsigned int)i]:"");
+}
+static void QCBUILTIN PF_cs_mapfx_looks(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const mapeffects_t *fx = MapEffects_Now();
+	G_FLOAT(OFS_RETURN) = 0;
+#ifdef PSET_SCRIPT
+	if (fx)	//a map of nothing but ropes has rows and no blocks
+		G_FLOAT(OFS_RETURN) = !fx->looks || PScript_QueueText(fx->looks, fx->lookslen, RESTRICT_INSECURE);
+#endif
+}
+
 static void QCBUILTIN PF_cl_getlight (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	vec3_t ambient, diffuse, dir;
 
-	if (csqc_world.worldmodel->lightmaps.maxstyle >= cl_max_lightstyles || !csqc_world.worldmodel || csqc_world.worldmodel->loadstate != MLS_LOADED || !csqc_world.worldmodel->funcs.LightPointValues)
+	if (!csqc_world.worldmodel || csqc_world.worldmodel->lightmaps.maxstyle >= cl_max_lightstyles || csqc_world.worldmodel->loadstate != MLS_LOADED || !csqc_world.worldmodel->funcs.LightPointValues)
 		VectorSet(G_VECTOR(OFS_RETURN), 0, 0, 0);
 	else
 	{
+		//FTESurf Patch 2293 (FTESURF_GETLIGHT_LIGHTMAP): lpflags 1 reads the lightmap of the floor up to 96 units below
+		if (prinst->callargc > 1 && ((int)G_FLOAT(OFS_PARM1) & 1) && csqc_world.worldmodel->LightPointLightmap)
+		{
+			vec3_t end;
+			VectorCopy(G_VECTOR(OFS_PARM0), end);
+			end[2] -= 96;
+			if (csqc_world.worldmodel->LightPointLightmap(csqc_world.worldmodel, G_VECTOR(OFS_PARM0), end, G_VECTOR(OFS_RETURN)))
+			{
+				// Scale actual lightmap hits, never the ambient fallback.
+				if (prinst->callargc == 3 && ((int)G_FLOAT(OFS_PARM1) & 2))
+					VectorScale(G_VECTOR(OFS_RETURN), G_FLOAT(OFS_PARM2), G_VECTOR(OFS_RETURN));
+				return;
+			}
+		}
 		csqc_world.worldmodel->funcs.LightPointValues(csqc_world.worldmodel, G_VECTOR(OFS_PARM0), ambient, diffuse, dir);
 		VectorMA(ambient, 0.5, diffuse, G_VECTOR(OFS_RETURN));
 	}
@@ -5461,12 +7154,24 @@ static void QCBUILTIN PF_cs_movetogoal (pubprogfuncs_t *prinst, struct globalvar
 	World_MoveToGoal (&csqc_world, ent, dist);
 }
 
+/*FTESurf P1598: the level of the console command csprogs is running, -1 outside one.  A builtin that must
+  answer only to the player (movementprofile_switch) reads it: a registered command runs for any source.*/
+static int csqc_cmdlevel = -1;
 static void CS_ConsoleCommand_f(void)
 {
 	char cmd[2048];
 	int seat = CL_TargettedSplit(false);
+	int was = csqc_cmdlevel;
 	Q_snprintfz(cmd, sizeof(cmd), "%s %s", Cmd_Argv(0), Cmd_Args());
+	csqc_cmdlevel = Cmd_ExecLevel;
 	CSQC_ConsoleCommand(seat, cmd);
+	csqc_cmdlevel = was;
+}
+/*FTESurf P1598: float() cmdlevel_local -- inside a console command the player ran (their console, their binds)?
+  The mode picker refuses `open` otherwise: a server's bind could open it under the player's digit.*/
+static void QCBUILTIN PF_cs_cmdlevel_local (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = csqc_cmdlevel == RESTRICT_LOCAL;
 }
 static void QCBUILTIN PF_cs_registercommand (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
@@ -5540,6 +7245,19 @@ static void CSQC_LerpStateToCSQC(lerpents_t *le, csqcedict_t *ent, qboolean nole
 	ent->xv->baselerpfrac = bound(0, 1-(ent->xv->baseframe1time) / le->framelerpdeltatime[FST_BASE], 1);
 	ent->xv->basebone = le->basebone;
 
+	//nettest Patch 155: hand CSQC the networked playback rate so a csqc-side
+	//re-render of an engine-networked entity agrees with what the engine's own
+	//renderer would have drawn.
+	//
+	//The frame*time fields above are deliberately left as raw wall-clock.  CSQC
+	//may set RF_FRAMETIMESARESTARTTIMES, under which the engine subtracts them
+	//from `time` itself (pr_csqc.c, CSQC_FrameStateToRenderState), so baking a
+	//rate into them here would apply it twice.  QC that wants rate-correct
+	//playback multiplies frame1time by .animrate itself - and for a negative
+	//rate counts down from frameduration() - which is the same arithmetic the
+	//engine does in CL_LerpNetFrameState and is now expressible from QC.
+	ent->xv->animrate = le->animrate ? le->animrate : 1;
+
 
 	if (nolerp)
 	{
@@ -5565,7 +7283,13 @@ void CSQC_EntStateToCSQC(unsigned int flags, float lerptime, entity_state_t *src
 {
 	model_t *model;
 	lerpents_t		*le;
+	vec3_t oorg, oang, omin, omax;	//FTESurf Patch 1363: collision fields before the update
+	float omodel = ent->v->modelindex, osolid = ent->v->solid;
 
+	VectorCopy(ent->v->origin, oorg);
+	VectorCopy(ent->v->angles, oang);
+	VectorCopy(ent->v->mins, omin);
+	VectorCopy(ent->v->maxs, omax);
 	le = &cl.lerpents[src->number];
 
 	CSQC_LerpStateToCSQC(le, ent, flags & RSES_NOLERP);
@@ -5635,11 +7359,16 @@ void CSQC_EntStateToCSQC(unsigned int flags, float lerptime, entity_state_t *src
 	}
 	else
 		ent->v->solid = SOLID_NOT;
+	if (((wedict_t*)ent)->gridareas[0].l.prev && (ent->v->solid == SOLID_BSP || ent->v->solid == SOLID_PORTAL) &&
+		(osolid != ent->v->solid || omodel != ent->v->modelindex || !VectorCompare(oorg, ent->v->origin) ||
+		 !VectorCompare(oang, ent->v->angles) || !VectorCompare(omin, ent->v->mins) || !VectorCompare(omax, ent->v->maxs)))
+	{	//linked, solid, and moved without a relink: csqc_linewalk stands aside until it is relinked
+		extern void CSQC_LineWalkStale(unsigned int entnum, qboolean stale);
+		CSQC_LineWalkStale(((wedict_t*)ent)->entnum, true);
+	}
 
 	ent->v->movetype = src->u.q1.pmovetype;
-	ent->v->velocity[0] = src->u.q1.velocity[0] * (1/8.0);
-	ent->v->velocity[1] = src->u.q1.velocity[1] * (1/8.0);
-	ent->v->velocity[2] = src->u.q1.velocity[2] * (1/8.0);
+	VectorCopy(src->u.q1.exactvelocity, ent->v->velocity);	//P2970
 
 	if (model)
 	{
@@ -5826,6 +7555,11 @@ qboolean CSQC_DeltaUpdate(entity_state_t *src)
 		pr_globals = PR_globals(csqcprogs, PR_CURRENT);
 		G_FLOAT(OFS_PARM0) = !oldent;
 		PR_ExecuteProgram(csqcprogs, func);
+		if (ent->v->solid != SOLID_BSP && ent->v->solid != SOLID_PORTAL)
+		{	//FTESurf Patch 1363: the listener left it non-solid (cl_proximity.qc), so no eligible trace can reach it
+			extern void CSQC_LineWalkStale(unsigned int entnum, qboolean stale);
+			CSQC_LineWalkStale(((wedict_t*)ent)->entnum, false);
+		}
 
 
 		if (csqcdelta_pack_new.maxents <= csqcdelta_pack_new.numents)
@@ -5894,6 +7628,46 @@ static void QCBUILTIN PF_DeltaListen(pubprogfuncs_t *prinst, struct globalvars_s
 			}
 		}
 	}
+}
+
+/*
+FTESurf Patch 270 -- float(float modelindex) getdeltacount
+
+Returns the running total of entity deltas RECEIVED for that modelindex since
+the last map load.  Free-running and monotonic on purpose: the caller samples
+it twice and divides by the elapsed time, which is the only shape that cannot
+be fooled by the sampler's own framerate.
+
+It sits next to PF_DeltaListen because that is the builtin everyone reaches for
+first, and it is the wrong one.  deltalisten's callback is driven from
+CL_LinkPacketEntities (cl_ents.c:5352), once per rendered frame per matching
+entity -- so it measures the framerate, not the network.  This counter is
+incremented in CLFTE_ReadDelta, which is entered exactly once per delta
+actually parsed out of a packet.
+
+Two things the caller has to get right, neither of them obvious:
+  - The count is per MODEL, not per entity, so N bodies sharing one model
+    advance it N times as fast.  Divide.
+  - A model index is only valid for the map that precached it, and
+    CL_ClearState zeroes the counters on every map change (cl_main.c) -- so
+    resolve the index per map, not once at startup.
+*/
+static void QCBUILTIN PF_cs_netcapture (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float action = G_FLOAT(OFS_PARM0);
+	RETURN_TSTRING(CL_NetCapture_Query(action == 1 ? 1 : action == 2 ? 2 : 0));
+}
+
+static void QCBUILTIN PF_cs_getdeltacount (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float mi = G_FLOAT(OFS_PARM0);
+
+	//G_FLOAT is a float and QC has no unsigned type, so a negative argument
+	//would otherwise wrap to a huge index inside CL_GetDeltaCount's bound test.
+	if (mi < 0)
+		G_FLOAT(OFS_RETURN) = 0;
+	else
+		G_FLOAT(OFS_RETURN) = CL_GetDeltaCount((unsigned int)mi);
 }
 
 static void AngleVectorsIndex (const vec3_t angles, int modelindex, vec3_t forward, vec3_t right, vec3_t up)
@@ -6596,7 +8370,7 @@ static void QCBUILTIN PF_resourcestatus(pubprogfuncs_t *prinst, struct globalvar
 */
 	case RESTYPE_TEXTURE:
 		G_FLOAT(OFS_RETURN) = RESSTATE_NOTKNOWN;
-		img = Image_FindTexture(resname, NULL, 0);
+		img = Image_FindTexture(resname, NULL, IF_TEXTYPE_ANY);
 		if (!img)
 			G_FLOAT(OFS_RETURN) = RESSTATE_NOTKNOWN;
 		else
@@ -6624,45 +8398,20 @@ static void QCBUILTIN PF_resourcestatus(pubprogfuncs_t *prinst, struct globalvar
 	}
 }
 
-/*static void PF_cs_clipboard_got(void *ctx, const char *utf8)
-{
-	void *pr_globals;
-	unsigned int unicode;
-	int error;
-
-	while (*utf8)
-	{
-		unicode = utf8_decode(&error, utf8, &utf8);
-		if (error)
-			unicode = 0xfffdu;
-
-		if (!csqcprogs || !csqcg.input_event || CSIE_PASTE >= dpcompat_csqcinputeventtypes.ival)
-			return;
-	#ifdef TEXTEDITOR
-		if (editormodal)
-			return;
-	#endif
-
-		pr_globals = PR_globals(csqcprogs, PR_CURRENT);
-		G_FLOAT(OFS_PARM0) = CSIE_PASTE;
-		G_FLOAT(OFS_PARM1) = 0;
-		G_FLOAT(OFS_PARM2) = unicode;
-		G_FLOAT(OFS_PARM3) = 0;
-
-		qcinput_scan = G_FLOAT(OFS_PARM1);
-		qcinput_unicode = G_FLOAT(OFS_PARM2);
-		PR_ExecuteProgram (csqcprogs, csqcg.input_event);
-		qcinput_scan = 0;	//and stop replay attacks
-		qcinput_unicode = 0;
-	}
-}
-static void QCBUILTIN PF_cs_clipboard_get(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
-{
-	clipboardtype_t cliptype = G_FLOAT(OFS_PARM0);
-	Sys_Clipboard_PasteText(cliptype, PF_cs_clipboard_got, prinst);
-}*/
+//FTESurf Patch 667: clipboard_get is below, beside csqc_realkey: it asks the player.
 
 void QCBUILTIN PF_CL_DrawTextField (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+
+/*P1712: float() cl_windowactive: the window has focus (vid.activeapp); the TAS upload offer's countdown waits for it*/
+static void QCBUILTIN PF_cl_windowactive(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = vid.activeapp ? 1 : 0;
+}
+static void QCBUILTIN PF_ui_native_gamefocus(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	//The engine owns console/menu/prompt precedence; QC cannot infer it from cursor mode.
+	G_FLOAT(OFS_RETURN) = Key_Dest_Has(kdm_game) && !Key_Dest_Has_Higher(kdm_game);
+}
 
 //prefixes:
 //PF_ - common, works on any vm
@@ -6670,6 +8419,163 @@ void QCBUILTIN PF_CL_DrawTextField (pubprogfuncs_t *prinst, struct globalvars_s 
 //PF_cl_ - works in csqc and menu (if needed...)
 
 //warning: functions that depend on globals are bad, mkay?
+/*FTESurf Patch 625: defined beside CSQC_KeyPress, below.*/
+static void QCBUILTIN PF_cl_acct_sign (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+static void QCBUILTIN PF_cl_acct_random (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+static void QCBUILTIN PF_cl_acct_browse (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+static void QCBUILTIN PF_cl_sys_openfolder (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+static void QCBUILTIN PF_cl_tasrev_sign (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+static void QCBUILTIN PF_cs_movementprofile_switch (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+static void QCBUILTIN PF_cs_video_renderer(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+static void QCBUILTIN PF_cs_latewarp_set (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+static void QCBUILTIN PF_cs_latewarp_target (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_cl_textfield_active (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void CL_Receipt_VM(qboolean made);
+void CL_Receipt_VMCode(const void *data, size_t len);
+static qboolean csqc_realkey;	/*and its two budgets: see CSQC_KeyPress*/
+static int csqc_realkey_signs, csqc_realkey_browses;
+
+/*
+  FTESurf Patch 667: PASTE FOR GAME CODE.  Upstream leaves clipboard_get out of
+  this VM ("too risky"): the code is the server's, and a clipboard holds
+  passwords.  Here the builtin exists and hands nothing over: under a device's
+  press of a paste chord (Ctrl+V or Shift+Ins, once a press: CSQC_RealKey) the
+  engine asks the player (pr_clcmd.c, CL_PasteAsk), and a yes comes back as
+  CSIE_PASTE events for the VM that asked.
+*/
+static unsigned int csqc_pastevm;	/*moves whenever a VM is shut*/
+static int csqc_realkey_pastes;	/*a third budget of a press*/
+static int csqc_realkey_code;	/*...and the key that press was of*/
+static qboolean CSQC_RealKey(void);
+void CL_PasteAsk(void (*give)(const unsigned int *text, int chars, unsigned int vm), unsigned int vm);
+void CL_PasteDrop(void (*give)(const unsigned int *text, int chars, unsigned int vm));
+
+static void CSQC_PasteGive(const unsigned int *text, int chars, unsigned int vm)
+{
+	void *pr_globals;
+	int i;
+
+	if (vm != csqc_pastevm)
+		return;
+	for (i = 0; i < chars; i++)
+	{
+		if (!csqcprogs || !csqcg.CSQC_InputEvent || CSIE_PASTE >= dpcompat_csqcinputeventtypes.ival)
+			break;
+		pr_globals = PR_globals(csqcprogs, PR_CURRENT);
+		G_FLOAT(OFS_PARM0) = CSIE_PASTE;
+		G_FLOAT(OFS_PARM1) = 0;
+		G_FLOAT(OFS_PARM2) = text[i];
+		G_FLOAT(OFS_PARM3) = 0;
+		PR_ExecuteProgram (csqcprogs, csqcg.CSQC_InputEvent);
+	}
+}
+/*float(float cliptype) clipboard_get: `cliptype` is not read, it is the clipboard.
+  -> the key being handled is a device's paste chord (so it is not text).*/
+static void QCBUILTIN PF_cs_clipboard_get(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	qboolean chord = false;
+	if (csqc_realkey_code == 'v' || csqc_realkey_code == 'V')	/*not AltGr's Ctrl+Alt*/
+		chord = (keydown[K_LCTRL] || keydown[K_RCTRL]) && !(keydown[K_LALT] || keydown[K_RALT]);
+	else if (csqc_realkey_code == K_INS)
+		chord = (keydown[K_LSHIFT] || keydown[K_RSHIFT]);
+	G_FLOAT(OFS_RETURN) = 0;
+	if (!chord || !CSQC_RealKey())
+		return;
+	G_FLOAT(OFS_RETURN) = 1;
+	if (csqc_realkey_pastes < 1)
+		return;
+	csqc_realkey_pastes--;
+	CL_PasteAsk(CSQC_PasteGive, csqc_pastevm);
+}
+
+#if defined(USERBE) && defined(RAGDOLL)
+static qboolean csqc_quake_physics;
+static double csqc_quake_remainder;
+#endif
+
+static qboolean csqc_quake_mute;
+static int csqc_quake_audioseat;
+
+qboolean CSQC_QuakeMutesSound(int entnum, const char *name, const float *origin)
+{
+	playerview_t *pv;
+	vec3_t delta;
+	qboolean teleport;
+	if (!csqc_quake_mute || cls.state != ca_active || csqc_quake_audioseat >= cl.splitclients)
+		return false;
+	pv = &cl.playerview[csqc_quake_audioseat];
+	if (*name == '*') name++;
+	teleport = !strnicmp(name, "misc/r_tele", 11) || !strnicmp(name, "misc/tele", 9) ||
+		!strnicmp(name, "player/teleport", 15) || !strnicmp(name, "ambient/machines/teleport", 25);
+	if (entnum > 0 && entnum == pv->playernum+1)
+		return teleport || !strnicmp(name, "player/footsteps/", 17) || !strnicmp(name, "player/land", 11) ||
+			!strnicmp(name, "player/pl_land", 14) || !strnicmp(name, "player/pl_step", 14) ||
+			!strnicmp(name, "player/damage", 13) || !strnicmp(name, "player/pl_fall", 14) ||
+			!strnicmp(name, "player/plyrland", 15) || !strnicmp(name, "player/jump", 11) ||
+			!strnicmp(name, "player/portal_exit", 18);
+	// The stock teleport particle can emit a point sound instead of using
+	// the owner's entity. Do not mute map ambience or other players by name.
+	if (entnum != 0 || !teleport || !origin)
+		return false;
+	VectorSubtract(origin, pv->simorg, delta);
+	return DotProduct(delta, delta) < 56*56;
+}
+
+static void QCBUILTIN PF_quake_camera_audio(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	csqc_quake_audioseat = csqc_playerview ? csqc_playerview - cl.playerview : 0;
+	csqc_quake_mute = csqc_quake_audioseat >= 0 && G_FLOAT(OFS_PARM0) != 0;
+}
+
+static void QCBUILTIN PF_quake_player_physics(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = 0;
+#if defined(USERBE) && defined(RAGDOLL)
+	// A plugin loaded at the console did not exist at CSQC_WorldLoaded.
+	// Start the missing client world only; never reset an existing solver.
+	if (cls.state == ca_active && !cls.demoplayback && csqc_world.worldmodel && csqcmapentitydataloaded)
+	{
+#ifdef STATIC_BOX3D
+		extern cvar_t cl_quake_player;
+		// The preference and mount persist across restarts, not the physics plugin.
+		// FTESurf Patch 2309: a nonzero argument (Source ragdolls) needs no Quake preference.
+		if ((!cl_quake_player.ival && !(prinst->callargc > 0 && G_FLOAT(OFS_PARM0))) || (!csqc_world.rbe && !Plug_EnsureQuakeBox3D()))
+			return;
+#endif
+		if (!csqc_world.rbe)
+			World_RBE_Start(&csqc_world);
+		if (csqc_world.rbe && !csqc_quake_physics)
+		{
+			csqc_quake_physics = true;
+			csqc_quake_remainder = 0;
+		}
+		G_FLOAT(OFS_RETURN) = csqc_world.rbe != NULL;
+	}
+#endif
+}
+
+static void QCBUILTIN PF_quake_player_chase(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	// Older gamecode does not have the new clipped view path.
+	G_FLOAT(OFS_RETURN) = V_SurfCameraAllowed(csqc_playerview) &&
+		(cls.netchan.remote_address.type == NA_LOOPBACK || cls.allow_cheats);
+}
+
+static void QCBUILTIN PF_surf_camera_view(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	qboolean allowed = V_SurfCameraAllowed(csqc_playerview);
+	G_FLOAT(OFS_RETURN) = allowed;
+	if (!allowed || !prinst->callargc)
+		return; // with no arguments, just query permission
+
+	// Keep visibility at the sweep's start, not at the displaced camera.
+	// For a crash that is the ragdoll near the impact, even after respawn.
+	VectorCopy(G_VECTOR(OFS_PARM0), r_refdef.pvsorigin);
+	r_refdef.flags |= RDF_SURF_EYEPVS;
+	r_refdef.externalview = true;
+	r_refdef.drawcrosshair = false;
+}
+
 static struct {
 	char *name;
 	builtin_t bifunc;
@@ -6784,6 +8690,10 @@ static struct {
 //90
 	{"tracebox",				PF_cs_tracebox,	90},
 	{"randomvec",				PF_randomvector,	91},		// #91 vector() randomvec (DP_QC_RANDOMVEC)
+	{"snowtilecache",			PF_cl_snowtilecache,	0},
+	{"mapfx_load",				PF_cs_mapfx_load,		0},	//FTESurf Patch 3055
+	{"mapfx_row",				PF_cs_mapfx_row,		0},
+	{"mapfx_looks",				PF_cs_mapfx_looks,		0},
 	{"getlight",				PF_cl_getlight,	92},			// #92 vector(vector org) getlight (DP_QC_GETLIGHT)
 	{"registercvar",			PF_registercvar,	93},		// #93 void(string cvarname, string defaultvalue) registercvar (DP_QC_REGISTERCVAR)
 	{"min",						PF_min,	94},				// #94 float(float a, floats) min (DP_QC_MINMAXBOUND)
@@ -6804,6 +8714,7 @@ static struct {
 	{"fclose",					PF_fclose,	111},				// #111 void(float fnum) fclose (FRIK_FILE)
 	{"fgets",					PF_fgets,	112},				// #112 string(float fnum) fgets (FRIK_FILE)
 	{"fputs",					PF_fputs,	113},				// #113 void(float fnum, string str) fputs (FRIK_FILE)
+	{"file_sha256_step",		PF_file_sha256_step, 0},
 	{"fread",					PF_fread,	0},
 	{"fwrite",					PF_fwrite,	0},
 	{"fseek",					PF_fseek32,	0},
@@ -6883,7 +8794,7 @@ static struct {
 	{"remapshader",				PF_remapshader,		0},
 	{"te_bloodqw",				PF_cl_te_bloodqw,	239},	// #239 void te_bloodqw(vector org[, float count]) (FTE_TE_STANDARDEFFECTBUILTINS)
 
-	{"checkpvs",				PF_checkpvs,		240},
+	{"checkpvs",				PF_cs_checkpvs,		240},	//FTESurf Patch 1698
 //	{"matchclientname",			PF_matchclient,		241},
 	{"sendpacket",				PF_cl_SendPacket,	242},	//void(string dest, string content) sendpacket = #242; (FTE_QC_SENDPACKET)
 
@@ -6971,6 +8882,9 @@ static struct {
 
 	{"touchtriggers",			PF_touchtriggers,		279},//void() touchtriggers = #279;
 	{"skel_ragupdate",			PF_skel_ragedit,		281},// (FTE_QC_RAGDOLL)
+#if defined(SKELETALOBJECTS) && defined(RAGDOLL)
+	{"skel_ragupdate_scaled",	PF_skel_ragedit_scaled,	0},
+#endif
 	{"skel_mmap",				PF_skel_mmap,			282},// (FTE_QC_RAGDOLL)
 	{"skel_set_bone_world",		PF_skel_set_bone_world,	283},
 	{"frametoname",				PF_frametoname,			284},//string(float modidx, float framenum) frametoname
@@ -6994,7 +8908,10 @@ static struct {
 	{"clearscene",				PF_R_ClearScene,	300},				// #300 void() clearscene (EXT_CSQC)
 	{"addentities",				PF_R_AddEntityMask,	301},				// #301 void(float mask) addentities (EXT_CSQC)
 	{"addentity",				PF_R_AddEntity,		302},					// #302 void(entity ent) addentity (EXT_CSQC)
+	{"addentity_portal",		PF_R_AddEntityPortal,		0},
 	{"addentity_lighting",		PF_R_AddEntityLighting,		0},
+	{"addentity_lightingorigin",	PF_R_AddEntityLightingOrigin,	0},
+	{"addentity_lightingoffset",	PF_R_AddEntityLightingOffset,	0},
 
 	{"removeentity",			PF_R_RemoveEntity,	0},
 	{"setproperty",				PF_R_SetViewFlag,	303},				// #303 float(float property, ...) setproperty (EXT_CSQC)
@@ -7006,7 +8923,10 @@ static struct {
 	{"R_PolygonVertex",			PF_R_PolygonVertex,	307},				// #307 void(vector org, vector texcoords, vector rgb, float alpha) R_PolygonVertex (EXT_CSQC_???)
 	{"R_EndPolygon",			PF_R_PolygonEnd,	308},				// #308 void() R_EndPolygon (EXT_CSQC_???)
 	{"R_EndPolygonRibbon",		PF_R_PolygonEndRibbon, 0},
+	{"R_RopeSpan",				PF_R_RopeSpan,			0},
 	{"addtrisoup_simple",		PF_R_AddTrisoup_Simple,	0},
+	{"R_ArcSpan",			PF_R_ArcSpan,			0},	//FTESurf Patch 2759
+	{"smokevol_draw",		PF_cs_smokevol_draw,	0},	//FTESurf Patch 2758
 
 	{"getproperty",				PF_R_GetViewFlag,	309},				// #309 vector/float(float property) getproperty (EXT_CSQC_1)
 
@@ -7026,6 +8946,7 @@ static struct {
 	{"r_uploadimage",			PF_CL_uploadimage,				0},
 	{"r_readimage",				PF_CL_readimage,				0},
 	{"drawgetimagesize",		PF_CL_drawgetimagesize,			318},		// #318 vector(string picname) draw_getimagesize (EXT_CSQC)
+	{"drawgetimagesize_async",	PF_CL_drawgetimagesize_async,	0},			//FTESurf Patch 2746: '0 0 0' while the picture loads, as menu QC has it
 	{"freepic",					PF_CL_free_pic,					319},		// #319 void(string name) freepic (EXT_CSQC)
 	{"spriteframe",				PF_cs_spriteframe,				0},
 //320
@@ -7036,17 +8957,61 @@ static struct {
 	{"drawfill",				PF_CL_drawfill,					323},		// #323 float(vector position, vector size, vector rgb, float alpha [, float flag]) drawfill (EXT_CSQC, [EXT_CSQC_???])
 	{"drawsetcliparea",			PF_CL_drawsetcliparea,			324},	// #324 void(float x, float y, float width, float height) drawsetcliparea (EXT_CSQC_???)
 	{"drawresetcliparea",		PF_CL_drawresetcliparea,		325},		// #325 void(void) drawresetcliparea (EXT_CSQC_???)
+	{"ui_native_gamefocus",	PF_ui_native_gamefocus,	0},
+	{"cl_windowactive",		PF_cl_windowactive,		0},	//FTESurf P1712
+	{"ui_native_status",		PF_ui_native_status,		0},
+	{"ui_native_open",		PF_ui_native_open,		0},
+	{"ui_native_draw",		PF_ui_native_draw,		0},
+	{"ui_native_close",		PF_ui_native_close,		0},
+	{"ui_native_input_status",	PF_ui_native_input_status,	0},
+	{"ui_native_input",		PF_ui_native_input,		0},
+	{"ui_native_poll",		PF_ui_native_poll,		0},
+	{"ui_native_model_status",	PF_ui_native_model_status,	0},
+	{"ui_native_model_limit",	PF_ui_native_model_limit,	0},
+	{"ui_native_model_begin",	PF_ui_native_model_begin,	0},
+	{"ui_native_model_widget",	PF_ui_native_model_widget,	0},
+	{"ui_native_model_commit",	PF_ui_native_model_commit,	0},
+	{"ui_native_model_poll",	PF_ui_native_model_poll,		0},
+	{"ui_native_plot_status",	PF_ui_native_plot_status,	0},
+	{"ui_native_plot_begin",	PF_ui_native_plot_begin,	0},
+	{"ui_native_plot_series",	PF_ui_native_plot_series,	0},
+	{"ui_native_plot_rows",	PF_ui_native_plot_rows,		0},
+	{"ui_native_plot_commit",	PF_ui_native_plot_commit,	0},
+	{"ui_native_plot_view",	PF_ui_native_plot_view,		0},
+	{"skysegment",			PF_cs_skysegment,		0},	//FTESurf Patch 1886
+	{"pvscluster",			PF_cs_pvscluster,		0},	//FTESurf Patch 1907
+	{"worldmesh_set",		PF_cs_worldmesh_set,	0},	//FTESurf Patch 2717
+	{"worldmesh_draw",		PF_cs_worldmesh_draw,	0},
+	{"worldmesh_stats",		PF_cs_worldmesh_stats,	0},
+#ifdef AVAIL_GZDEC
+	{"file_pack",			PF_file_pack,			0},	//FTESurf Patch 2727
+	{"buf_readlines",		PF_buf_readlines,		0},	//FTESurf Patch 2749
+	{"buf_matchfile",		PF_buf_matchfile,		0},
+	{"buf_digestchain",		PF_buf_digestchain,		0},
+	{"buf_tally",			PF_buf_tally,			0},
+	{"buf_diffcols",		PF_buf_diffcols,		0},
+#endif
+	{"lines_width",			PF_cs_lines_width,		0},	//FTESurf Patch 645, pr_csqc_lines.inc
+	{"lines_segment",		PF_cs_lines_segment,	0},
+	{"lines_strip2d",		PF_cs_lines_strip2d,	0},
+	{"lines_arrays",		PF_cs_lines_arrays,		0},
+	{"lines_lod",			PF_cs_lines_lod,		0},
+	{"lines_draw",			PF_cs_lines_draw,		0},
+	{"lines_label",			PF_cs_lines_label,		0},	//FTESurf Patch 836
+	{"memnostrings",		PF_memnostrings,		0},	//FTESurf Patch 763
 
 	{"drawstring",				PF_CL_drawcolouredstring,		326},	// #326
 	{"stringwidth",				PF_CL_stringwidth,				327},	// #327 EXT_CSQC_'DARKPLACES'
 	{"drawsubpic",				PF_CL_drawsubpic,				328},	// #328 EXT_CSQC_'DARKPLACES'
 	{"drawrotsubpic",			PF_CL_drawrotsubpic,			0},
+	{"drawroundbox",			PF_CL_drawroundbox,				0},	//FTESurf Patch 2734
 #ifdef HAVE_LEGACY
 	{"drawrotpic_dp",			PF_CL_drawrotpic_dp,			329},
 #endif
 
 //330
 	{"getstati",				PF_cs_getstat_int,				330},	// #330 int(float stnum) getstati (EXT_CSQC)
+	{"sourcepractice_predictreset", PF_cs_sourcepractice_predictreset, 0},
 	{"getstatf",				PF_cs_getstat_float,			331},	// #331 float(float stnum) getstatf (EXT_CSQC)
 	{"getstats",				PF_cs_getstat_string,			332},	// #332 string(float firststnum) getstats (EXT_CSQC)
 	{"getplayerstat",			PF_cs_getplayerstat,			0},		// #0 __variant(float playernum, float statnum, float stattype) getplayerstat
@@ -7073,8 +9038,20 @@ static struct {
 	{"setmousepos",				PF_cl_setmousepos,				0},		//
 	{"getmousepos",				PF_cl_getmousepos,				344},	// #344 This is a DP extension
 
-//	{"clipboard_get",			PF_cs_clipboard_get,			0},		//don't let csqc read the clipboard right now. its too risky.
+	{"clipboard_get",			PF_cs_clipboard_get,			0},		//FTESurf Patch 667: it asks the player first (upstream: "too risky", and left out).
 	{"clipboard_set",			PF_cl_clipboard_set,			0},		//it can change it though, no real problem there. just kill the program if its filling it with crap.
+	{"acct_sign",				PF_cl_acct_sign,				0},		//FTESurf Patch 625: string(string nonce, float kind)
+	{"acct_random",				PF_cl_acct_random,			0},		//FTESurf Patch 625: string(float bytes)
+	{"acct_browse",				PF_cl_acct_browse,			0},		//FTESurf Patch 625: float(string opener)
+	{"sys_openfolder",			PF_cl_sys_openfolder,		0},		//FTESurf Patch 1797: float(string gamepath)
+	{"tasrev_sign",				PF_cl_tasrev_sign,			0},		//FTESurf P1090: string(string sha, string parent, string mapcrc, float from, float to)
+	{"textfield_active",	PF_cl_textfield_active,	0},	// P2687: pr_menu.c
+	{"latewarp_target",	PF_cs_latewarp_target,	0},	// P2368: -1 without presenter, 0 without auto cap
+	{"video_renderer",	PF_cs_video_renderer,	0},
+	{"latewarp_set",	PF_cs_latewarp_set,	0},	// P2368: old 0/1 selectors
+	{"latewarp_option",	PF_cs_latewarp_set,	0},	// P2375: extended tab (old engines treat every nonzero selector as cap)
+	{"movementprofile_switch",	PF_cs_movementprofile_switch,	0},		//FTESurf P1598: float(string mode)
+	{"cmdlevel_local",		PF_cs_cmdlevel_local,		0},		//FTESurf P1598: float()
 
 	{"getinputstate",			PF_cs_getinputstate,			345},	// #345 float(float framenum) getinputstate (EXT_CSQC)
 	{"setsensitivityscaler",	PF_cs_setsensitivityscaler, 	346},	// #346 void(float sens) setsensitivityscaler (EXT_CSQC)
@@ -7102,6 +9079,10 @@ static struct {
 
 	{"serverkey",				PF_cl_serverkey,				354},	// #354 string(string key) serverkey;
 	{"serverkeyfloat",			PF_cl_serverkeyfloat,			0},		// #0 float(string key) serverkeyfloat;
+	{"quake_player_chase",		PF_quake_player_chase,			0},
+	{"surf_camera_view",		PF_surf_camera_view,			0},
+	{"quake_player_physics",	PF_quake_player_physics,		0},
+	{"quake_camera_audio",		PF_quake_camera_audio,			0},
 	{"serverkeyblob",			PF_cl_serverkeyblob,			0},
 	{"getentitytoken",			PF_cs_getentitytoken,			355},	// #355 string() getentitytoken;
 	{"findfont",				PF_CL_findfont,					356},
@@ -7129,6 +9110,8 @@ static struct {
 //	{"readserverentitystate",	PF_ReadServerEntityState,		369},	// #369 void(float flags, float simtime) readserverentitystate (EXT_CSQC_1)
 //	{"readsingleentitystate",	PF_ReadSingleEntityState,		370},
 	{"deltalisten",				PF_DeltaListen,					371},		// #371 float(string modelname, float flags) deltalisten  (EXT_CSQC_1)
+	{"getdeltacount",			PF_cs_getdeltacount,			0},		//FTESurf Patch 270
+	{"netcapture",				PF_cs_netcapture,			0},		// P2108: string(float action)
 
 	{"dynamiclight_spawnstatic",PF_R_DynamicLight_AddStatic,0},
 	{"dynamiclight_get",		PF_R_DynamicLight_Get,		372},
@@ -7136,7 +9119,10 @@ static struct {
 	{"particleeffectquery",		PF_cs_particleeffectquery,	374},
 	{"adddecal",				PF_R_AddDecal,				375},
 	{"adddecal_static",			PF_R_AddDecalStatic,		0},		//nettest: persistent lit decals
+	{"precache_decal",			PF_R_PrecacheDecal,		0},
 	{"removedecal",				PF_R_RemoveDecal,			0},		//nettest
+	{"decal_alive",				PF_R_DecalAlive,				0},
+	{"keepdecal",				PF_R_KeepDecal,				0},
 	{"updatedecal",				PF_R_UpdateDecal,			0},		//nettest
 	{"setcustomskin",			PF_cs_setcustomskin,		376},
 	{"loadcustomskin",			PF_cs_loadcustomskin,		377},
@@ -7211,6 +9197,8 @@ static struct {
 	{"getsurfacepoint",			PF_getsurfacepoint,					435},		// #435 vector(entity e, float s, float n) getsurfacepoint (DP_QC_GETSURFACE)
 	{"getsurfacenormal",		PF_getsurfacenormal,				436},		// #436 vector(entity e, float s) getsurfacenormal (DP_QC_GETSURFACE)
 	{"getsurfacetexture",		PF_getsurfacetexture,				437},			// #437 string(entity e, float s) getsurfacetexture (DP_QC_GETSURFACE)
+	{"getworldbrushfacepoint", PF_cs_getworldbrushfacepoint, 0},
+	{"getsurfacecontact",		PF_getsurfacecontact,				0},		// P2452: candidate for a two-unit contact; verify with #439
 	{"getsurfacenearpoint",		PF_getsurfacenearpoint,				438},		// #438 float(entity e, vector p) getsurfacenearpoint (DP_QC_GETSURFACE)
 	{"getsurfaceclippedpoint",	PF_getsurfaceclippedpoint,			439},			// #439 vector(entity e, float s, vector p) getsurfaceclippedpoint (DP_QC_GETSURFACE)
 
@@ -7359,6 +9347,7 @@ static struct {
 	{"argv_end_index",			PF_argv_end_index,			516},
 	{"buf_cvarlist",			PF_buf_cvarlist,			517},
 	{"cvar_description",		PF_cvar_description,		518},
+	{"cvar_setdescription",		PF_cvar_setdescription,		0},	//FTESurf Patch 2302
 
 	{"gettimef",				PF_gettimef,				519},
 	{"gettimed",				PF_gettimed,				0},
@@ -7376,6 +9365,8 @@ static struct {
 	{"soundupdate",				PF_soundupdate,				0},
 	{"getsoundtime",			PF_getsoundtime,			533},
 	{"getchannellevel",			PF_getchannellevel,			0},
+	{"snd_getvis",				PF_snd_getvis,				0},	//FTESurf: snd_vis.c
+	{"snd_visimage",			PF_snd_visimage,			0},
 	{"soundlength",				PF_soundlength,				534},
 	{"buf_loadfile",			PF_buf_loadfile,			535},
 	{"buf_writefile",			PF_buf_writefile,			536},
@@ -7449,6 +9440,7 @@ static struct {
 //	{NULL,						PF_Fixme,					649},
 	{"fcopy",					PF_fcopy,					650},
 	{"frename",					PF_frename,					651},
+	{"fwritepathstatus",		PF_fwritepathstatus,			0}, // P1568: uncached own write-path metadata, same sandbox
 	{"fremove",					PF_fremove,					652},
 	{"fexists",					PF_fexists,					653},
 	{"rmtree",					PF_rmtree,					654},
@@ -7585,6 +9577,8 @@ static void PDECL CSQC_EntSpawn (struct edict_s *e, int loading)
 static pbool QDECL CSQC_EntFree (struct edict_s *e)
 {
 	struct csqcedict_s *ent = (csqcedict_t*)e;
+	extern void CSQC_LineWalkStale(unsigned int entnum, qboolean stale);
+	CSQC_LineWalkStale(((wedict_t*)ent)->entnum, false);	//FTESurf Patch 1363: freed, so nothing of it is linked
 	ent->v->solid = SOLID_NOT;
 	ent->v->movetype = 0;
 	ent->v->modelindex = 0;
@@ -7601,6 +9595,10 @@ static pbool QDECL CSQC_EntFree (struct edict_s *e)
 #ifdef USERBE
 	if (csqc_world.rbe)
 	{
+#ifdef RAGDOLL
+		if (ent->rbe.physics || ent->rbe.joint.joint)
+			CSQC_RagJoin();	//FTESurf Patch 2281
+#endif
 		csqc_world.rbe->RemoveFromEntity(&csqc_world, (wedict_t*)ent);
 		csqc_world.rbe->RemoveJointFromEntity(&csqc_world, (wedict_t*)ent);
 	}
@@ -7719,7 +9717,18 @@ static plugmaterialloaderfuncs_t csqcmaterialloader = {"csqc", CSQC_GenerateMate
 
 void CSQC_Shutdown(void)
 {
+	csqc_quake_mute = false;
 	int i;
+#if defined(USERBE) && defined(RAGDOLL)
+	CSQC_RagJoin();	//FTESurf Patch 2281
+#endif
+	r2d_coverage = 0;	/*Patch 871: an aborted VM can leave it set inside its target*/
+	csqc_realkey = false;	/*Patch 625: no VM inherits a key press*/
+	csqc_cmdlevel = -1;
+	csqc_pastevm++;	/*Patch 667: nor a question about the clipboard*/
+	CL_PasteDrop(CSQC_PasteGive);
+	csqc_realkey_signs = csqc_realkey_browses = csqc_realkey_pastes = 0;
+	CL_Receipt_VM(false);
 	if (csqcprogs)
 	{
 		if (csqcg.CSQC_Shutdown)
@@ -7729,10 +9738,15 @@ void CSQC_Shutdown(void)
 
 		key_dest_absolutemouse &= ~kdm_game;
 		PR_ReleaseFonts(kdm_game);
+		Plug_NativeUI_Release(csqcprogs);
 		PR_Common_Shutdown(csqcprogs, false);
 		World_Destroy(&csqc_world);
 		csqcprogs->Shutdown(csqcprogs);
 		csqc_world.progs = csqcprogs = NULL;
+		csqc_latewarpack = NULL;	//FTESurf Patch 1938
+		csqc_lookheld = NULL;	//FTESurf Patch 2518
+		csqc_consolekeytext = 0;
+		CL_PortalFieldsReset();	//FTESurf Patch 1905: its field cache points into the freed table
 	}
 	else
 	{
@@ -7740,6 +9754,7 @@ void CSQC_Shutdown(void)
 		World_Destroy(&csqc_world);
 	}
 
+	CSQC_Lines_Reset();	/*Patch 645: no later VM inherits this one's sample arrays*/
 	Cmd_RemoveCommands(CS_ConsoleCommand_f);
 
 
@@ -7763,6 +9778,7 @@ void CSQC_Shutdown(void)
 
 	csqcmapentitydata = NULL;
 	csqcmapentitydataloaded = false;
+	CSQC_EntText_Free();
 
 	in_sensitivityscale = 1;
 	csqc_world.num_edicts = 0;
@@ -7879,9 +9895,22 @@ void *PDECL CSQC_PRLoadFile (const char *path, unsigned char *(PDECL *buf_get)(v
 	qbyte *file;
 
 	if (!strcmp(path, csprogs_checkname))
+	{
 		file = CSQC_FindMainProgs(sz, csprogs_checkname, csprogs_checksum, csprogs_checksize);
+		if (file)
+			CL_Receipt_VMCode(file, *sz);	/*Patch 625: the code an account proof will name*/
+	}
 	else
+	{
+		size_t l = strlen(path);
 		file = COM_LoadTempFile (path, 0, sz);
+		/*Any other file handed to the VM leaves it with no one name (line
+		  numbers are not code).  BESIDE the count at signing, not instead of
+		  it: the hash above is taken when the main file is READ, and a main
+		  file the loader then refuses leaves slot 0 to a fallback.*/
+		if (file && !(l > 4 && !Q_strcasecmp(path + l - 4, ".lno")))
+			CL_Receipt_VMCode(NULL, 0);
+	}
 
 	if (file)
 	{
@@ -7902,6 +9931,23 @@ qboolean CSQC_Inited(void)
 	if (csqcprogs)
 		return true;
 	return false;
+}
+//FTESurf Patch 800: r_budget_csqc's profiler. pr_enable_profiling keeps it on regardless.
+qboolean CSQC_SetProfiling(qboolean on)
+{
+	if (!csqcprogs || !csqcprogs->SetProfiling)
+		return false;
+	return csqcprogs->SetProfiling(csqcprogs, on || pr_enable_profiling.ival);
+}
+void CSQC_PrewarmGC(void)
+{	//FTESurf Patch 1451
+	if (csqcprogs && csqcprogs->PrewarmGC)
+		csqcprogs->PrewarmGC(csqcprogs);
+}
+void CSQC_EnumProfile(void (*cb)(void *ctx, const char *func, const char *file, double selfus, double totalus), void *ctx)
+{
+	if (csqcprogs && csqcprogs->EnumProfile)
+		csqcprogs->EnumProfile(csqcprogs, cb, ctx, true);
 }
 
 qboolean CSQC_UnconnectedOkay(qboolean inprinciple)
@@ -8060,6 +10106,44 @@ pbool PDECL CSQC_CheckHeaderCrc(pubprogfuncs_t *progs, progsnum_t num, int crc, 
 	return true;
 }
 
+/*
+=================================================================
+ftesurf (P282): why CSQC did not start
+=================================================================
+CSQC_Init has SIX ways to fail and, before this, five of them were reachable
+without printing anything a player would ever see.  The worst is not even an
+error path: when the server advertises no *csprogs at all, csqc_nogameaccess is
+set below and the load block at :8329 is SKIPPED ENTIRELY -- the client's own
+csprogs.dat is never even attempted, progs.dat is tried and missing, and the
+function returns false having printed exactly nothing, at any developer level.
+
+For FTESurf that is not a cosmetic gap.  The entire HUD is CSQC (HUD_Draw is
+called only from CSQC_UpdateView, cl_main.qc:871) and cl_main.qc:768 sets
+VF_DRAWENGINESBAR 0 -- so with no CSQC the engine falls through to Sbar_Draw and
+the player gets Quake's 1996 health-and-armour bar. That is a bug report we
+received, twice, and it cost a full investigation to answer a question the
+engine could have answered in one line.
+
+WHY THE REASON IS RECORDED HERE AND PRINTED AT THE CALL SITE.  CSQC_Init is also
+called for demo playback, for csaddon/editor mode, and on a listen server, where
+"no csprogs" is perfectly legitimate; an unconditional print here would be noise
+in three places to fix one.  cl_parse.c's CSQC stage is exactly "we are joining
+a server and there is no client game", which for this game is never fine.  So
+the reason is latched and the consequence is announced.
+*/
+static char csqc_failreason[256];
+static void CSQC_SetFailReason(const char *fmt, ...)
+{
+	va_list argptr;
+	va_start(argptr, fmt);
+	Q_vsnprintfz(csqc_failreason, sizeof(csqc_failreason), fmt, argptr);
+	va_end(argptr);
+}
+const char *CSQC_FailReason(void)
+{
+	return *csqc_failreason ? csqc_failreason : "no reason recorded";
+}
+
 double  csqctime;
 qboolean CSQC_Init (qboolean anycsqc, const char *csprogsname, unsigned int checksum, size_t progssize)
 {
@@ -8068,6 +10152,8 @@ qboolean CSQC_Init (qboolean anycsqc, const char *csprogsname, unsigned int chec
 	csqcedict_t *worldent;
 	char *cheats;
 	qboolean csdatenabled = true;
+	//ftesurf (P282): a stale reason from a previous connect is worse than none.
+	CSQC_SetFailReason("no reason recorded");
 	if (!csprogsname)
 	{
 		csdatenabled = false;
@@ -8104,11 +10190,13 @@ qboolean CSQC_Init (qboolean anycsqc, const char *csprogsname, unsigned int chec
 
 	if (qrenderer == QR_NONE)
 	{
+		CSQC_SetFailReason("no renderer");	//ftesurf (P282); normal on a dedicated server
 		return false;
 	}
 
 	if (cl_nocsqc.value)
 	{
+		CSQC_SetFailReason("disabled by %s", cl_nocsqc.name);	//ftesurf (P282)
 		if (checksum || progssize)
 			Con_Printf(CON_WARNING"Server is using csqc, but its disabled via %s\n", cl_nocsqc.name);
 		return false;
@@ -8180,13 +10268,19 @@ qboolean CSQC_Init (qboolean anycsqc, const char *csprogsname, unsigned int chec
 	csqcprogparms.autocompile = PR_COMPILEIGNORE;//enum {PR_NOCOMPILE, PR_COMPILENEXIST, PR_COMPILECHANGED, PR_COMPILEALWAYS} autocompile;
 
 	csqcprogparms.gametime = &csqctime;
+	csqcprogparms.jit = &pr_csqc_jit.ival;
 #ifdef MULTITHREAD
 	csqcprogparms.usethreadedgc = pr_gc_threaded.ival;
+	csqcprogparms.gcwritewatch = pr_gc_writewatch.ival;
 #endif
 
 	csqcprogparms.edicts = (struct edict_s **)&csqc_world.edicts;
 	csqcprogparms.num_edicts = &csqc_world.num_edicts;
 
+	{
+		extern int (*qclib_debugwriteblocked)(void *ppf);
+		qclib_debugwriteblocked = CSQC_DebugWriteBlocked;	//FTESurf Patch 1576: every evaluator write path
+	}
 	csqcprogparms.useeditor = QCEditor;//void (*useeditor) (char *filename, int line, int nump, char **parms);
 	csqcprogparms.user = &csqc_world;
 	csqc_world.keydestmask = kdm_game;
@@ -8200,6 +10294,7 @@ qboolean CSQC_Init (qboolean anycsqc, const char *csprogsname, unsigned int chec
 		csqcmapentitydataloaded = true;
 		cl.mapstarttime = realtime;
 		csqcprogs = InitProgs(&csqcprogparms);
+		CL_Receipt_VM(true);	/*Patch 625: whose game code this is*/
 		csqc_world.progs = csqcprogs;
 		csqc_world.usesolidcorpse = true;
 		PR_Configure(csqcprogs, PR_ReadBytesString(pr_csqc_memsize.string), MAX_PROGS, pr_enable_profiling.ival);
@@ -8216,6 +10311,11 @@ qboolean CSQC_Init (qboolean anycsqc, const char *csprogsname, unsigned int chec
 
 		if (setjmp(csqc_abort))
 		{
+			//ftesurf (P282): a QC error during init longjmps here. Do NOT overwrite
+			//a reason that was already set -- PR_LoadProgs' own error is more
+			//specific than anything we could say from the landing pad.
+			if (!strcmp(csqc_failreason, "no reason recorded"))
+				CSQC_SetFailReason("the client game aborted while starting up");
 			CSQC_Shutdown();
 			return false;
 		}
@@ -8234,7 +10334,39 @@ qboolean CSQC_Init (qboolean anycsqc, const char *csprogsname, unsigned int chec
 			if (csprogsnum >= 0)
 				Con_DPrintf("Loaded csprogs.dat\n");
 			else if (csprogs_checksum || csprogs_checksize)
+			{
+				//ftesurf (P282): the server named a checksum and we could not
+				//produce a matching file. Either the download has not happened
+				//yet or the cached copy is wrong -- and the QW arm has no
+				//self-heal, so a wrong cached copy is permanent for the session.
+				//cl_parse.c's self-heal is what turns this from fatal to a retry.
+				CSQC_SetFailReason("no csprogs matching the server's checksum %#x "
+								   "(%u bytes) -- csprogsvers/%x.dat is missing or wrong",
+								   csprogs_checksum, (unsigned)csprogs_checksize,
+								   csprogs_checksum);
 				Con_Printf(CON_WARNING"Unable to load \"csprogsvers/%x.dat\"\n", csprogs_checksum);
+			}
+			else
+				CSQC_SetFailReason("\"%s\" could not be loaded", csprogs_checkname);
+		}
+		else
+		{
+			/*
+			  ftesurf (P282): THE SILENT ONE.  csqc_nogameaccess is set because
+			  csdatenabled is false, which happens when the caller passed a NULL
+			  csprogsname -- which cl_parse.c does when the server's *csprogs
+			  serverinfo key is EMPTY.  The block above is skipped entirely, so
+			  the client's own perfectly good csprogs.dat is never even opened,
+			  and every remaining print on this path is a Con_DPrintf.
+
+			  The server publishes "" whenever it could not read csprogs.dat at
+			  SV_SpawnServer time (sv_init.c:1255-1261), and it re-reads on EVERY
+			  map load -- so a non-atomic deploy that lands mid-rotation produces
+			  exactly this, for one map, and then recovers. "Sometimes, depends
+			  on the map" is the shape of the bug this line explains.
+			*/
+			CSQC_SetFailReason("the server advertised no csprogs (empty *csprogs "
+							   "in serverinfo), so the client game was never loaded");
 		}
 		
 		if (csprogsnum >= 0 && !Q_strcasecmp(csprogs_checkname, "csaddon.dat"))
@@ -8264,6 +10396,10 @@ qboolean CSQC_Init (qboolean anycsqc, const char *csprogsname, unsigned int chec
 
 		if (csqc_nogameaccess && !PR_FindFunction (csqcprogs, "CSQC_DrawHud", PR_ANY) && !PR_FindFunction (csqcprogs, "CSQC_DrawScores", PR_ANY))
 		{	//simple csqc module is not csqc. abort now.
+			//ftesurf (P282): keep the reason set above -- "the server advertised
+			//no csprogs" is the useful half. This branch is only reached BECAUSE
+			//of that, and "progs.dat has no CSQC_DrawHud" describes the fallback
+			//rather than the cause.
 			CSQC_Shutdown();
 			Con_DPrintf("progs.dat is not suitable for SimpleCSQC - no CSQC_DrawHud\n");
 			return false;
@@ -8402,6 +10538,14 @@ void CSQC_RendererRestarted(qboolean initing)
 		{
 			cl.model_csqcprecache[i] = NULL;
 		}
+		/*FTESurf Patch 2515: the renderer's shutdown wiped the skin registry (R_GAliasFlushSkinCache) and new skins
+		  reuse its ids, so an entity's old id would wipe or wear another entity's new skin; setcustomskin makes it again.*/
+		for (i = 1; i < *csqcprogs->parms->num_edicts; i++)
+		{
+			csqcedict_t *e = (csqcedict_t*)EDICT_NUM_PB(csqcprogs, i);
+			if (!ED_ISFREE(e))
+				e->skinobject = 0;
+		}
 	}
 
 	//FIXME: registered shaders
@@ -8425,6 +10569,12 @@ void CSQC_RendererRestarted(qboolean initing)
 
 void CSQC_WorldLoaded(void)
 {
+	csqc_quake_mute = false;
+#if defined(USERBE) && defined(RAGDOLL)
+	CSQC_RagJoin();	//FTESurf Patch 2281
+	csqc_quake_physics = false;
+	csqc_quake_remainder = 0;
+#endif
 	csqcedict_t *worldent;
 	int tmp;
 	int wmodelindex;
@@ -8441,6 +10591,13 @@ void CSQC_WorldLoaded(void)
 
 	csqcmapentitydataloaded = true;
 	csqcmapentitydata = Mod_GetEntitiesString(csqc_world.worldmodel);
+
+	/*FTESurf Patch 335: a predicted angle snap belongs to the map it fired on.
+	  Patch 337: and so does every held basevelocity -- a new map must never
+	  inherit a cash-out.*/
+	for (tmp = 0; tmp < MAX_SPLITS; tmp++)
+		CSQC_PredictAngleFlush(tmp);
+	CSQC_PredictBaseVelFlush();
 
 	World_RBE_Start(&csqc_world);
 
@@ -8476,6 +10633,11 @@ void CSQC_WorldLoaded(void)
 
 void CSQC_CoreDump(void)
 {
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
 	if (!csqcprogs)
 	{
 		Con_Printf("Can't core dump, you need to be running the CSQC progs first.");
@@ -8653,6 +10815,11 @@ void CSQC_Breakpoint_f(void)
 		Con_Printf("CSQC not running\n");
 		return;
 	}
+	if (!CSQC_DebugAllowed())
+	{	//FTESurf Patch 1576
+		Con_Printf("%s is a cheat command\n", Cmd_Argv(0));
+		return;
+	}
 	wasset = csqcprogs->ToggleBreak(csqcprogs, filename, line, 3);
 	isset = csqcprogs->ToggleBreak(csqcprogs, filename, line, 2);
 
@@ -8665,6 +10832,7 @@ void CSQC_Breakpoint_f(void)
 
 //	Cvar_Set(Cvar_FindVar("pr_debugger"), "1");
 }
+
 
 static void CSQC_Poke_f(void)
 {
@@ -8682,7 +10850,10 @@ void CSQC_WatchPoint_f(void)
 		variable = NULL;
 
 	if (!csqc_singlecheats)
+	{
 		Con_Printf("%s is a cheat command\n", Cmd_Argv(0));
+		return;	//FTESurf Patch 1576: it used to say so and set the watchpoint anyway
+	}
 	else if (!csqcprogs)
 	{
 		Con_Printf("csqc not running\n");
@@ -8701,9 +10872,12 @@ void PR_CSProfile_f(void)
 }
 
 static void CSQC_GameCommand_f(void);
+static void CSQC_PredAngDump_f(void);
 void CSQC_RegisterCvarsAndThings(void)
 {
 	Cmd_AddCommand("coredump_csqc", CSQC_CoreDump);
+	Cmd_AddCommandD("predangle_dump", CSQC_PredAngDump_f, "Debug: print and clear the cl_predict_angledebug log.");
+	Cmd_AddCommandD("skysegment_info", CS_SkySegmentInfo_f, "Debug: show sky test statistics since the last call.");
 	Cmd_AddCommand ("extensionlist_csqc", PR_CSExtensionList_f);
 	Cmd_AddCommandD("cl_cmd", CSQC_GameCommand_f, "Calls the csqc's GameCommand function");
 	Cmd_AddCommand("breakpoint_csqc", CSQC_Breakpoint_f);
@@ -8711,8 +10885,17 @@ void CSQC_RegisterCvarsAndThings(void)
 	Cmd_AddCommandD("poke_csqc", CSQC_Poke_f, "Allows you to inspect/debug ");
 	Cmd_AddCommand ("profile_csqc", PR_CSProfile_f);
 
+#ifdef USEAREAGRID
+	{
+		extern cvar_t csqc_emptygrid;
+		extern void CSQC_LineWalk_Register(const char *group);
+		Cvar_Register(&csqc_emptygrid, CSQCPROGSGROUP);
+		CSQC_LineWalk_Register(CSQCPROGSGROUP);
+	}
+#endif
 	Cvar_Register(&pr_csqc_formenus, CSQCPROGSGROUP);
 	Cvar_Register(&pr_csqc_memsize, CSQCPROGSGROUP);
+	Cvar_Register(&pr_csqc_jit, CSQCPROGSGROUP);
 	Cvar_Register(&pr_csqc_maxedicts, CSQCPROGSGROUP);
 	Cvar_Register(&cl_csqcdebug, CSQCPROGSGROUP);
 	Cvar_Register(&cl_nocsqc, CSQCPROGSGROUP);
@@ -8735,7 +10918,7 @@ qboolean CSQC_UseGamecodeLoadingScreen(void)
 }
 
 //evil evil function. calling qc from inside the renderer is BAD.
-qboolean CSQC_SetupToRenderPortal(int entkeynum)
+qboolean CSQC_SetupToRenderPortal(int entkeynum, plane_t *exitclip)
 {
 #ifdef TEXTEDITOR
 	if (editormodal)
@@ -8749,6 +10932,7 @@ qboolean CSQC_SetupToRenderPortal(int entkeynum)
 		{
 			int oself = *csqcg.self;
 			void *pr_globals = PR_globals(csqcprogs, PR_CURRENT);
+			qboolean hasclip = csqcg.portal_exitclip_normal && csqcg.portal_exitclip_dist;
 
 			*csqcg.self = EDICT_TO_PROG(csqcprogs, e);
 			VectorCopy(r_refdef.vieworg, G_VECTOR(OFS_PARM0));
@@ -8757,9 +10941,22 @@ qboolean CSQC_SetupToRenderPortal(int entkeynum)
 			VectorCopy(vright, csqcg.v_right);
 			VectorCopy(vup, csqcg.v_up);
 			VectorCopy(r_refdef.vieworg/*r_refdef.pvsorigin*/, csqcg.trace_endpos);
+			// Optional explicit destination clip plane. A zero normal keeps
+			// the legacy transformed mesh plane for existing CSQC portals.
+			if (hasclip)
+			{
+				VectorClear(csqcg.portal_exitclip_normal);
+				*csqcg.portal_exitclip_dist = 0;
+			}
 
 			PR_ExecuteProgram (csqcprogs, e->xv->camera_transform);
 
+			memset(exitclip, 0, sizeof(*exitclip));
+			if (hasclip)
+			{
+				VectorCopy(csqcg.portal_exitclip_normal, exitclip->normal);
+				exitclip->dist = *csqcg.portal_exitclip_dist;
+			}
 			VectorCopy(csqcg.v_forward, vpn);
 			VectorCopy(csqcg.v_right, vright);
 			VectorCopy(csqcg.v_up, vup);
@@ -8772,6 +10969,227 @@ qboolean CSQC_SetupToRenderPortal(int entkeynum)
 	}
 	return false;
 }
+
+// The eye can cross before the upright hull's centre (or lag it after a turn).
+// Draw from its actual side of the opening until the body catches up.
+void CSQC_PortalView(playerview_t *pv)
+{
+	vec3_t body, a, b, f, r, u, p;
+	int i, oself;
+	void *pr_globals;
+	if (!csqcprogs || pmove.world != &csqc_world || movevars.physicsmode != PHYSMODE_SOURCE || movevars.sourceversion < 4 ||
+		pv->spectator || (pv->portalpmtype != PM_NORMAL && pv->portalpmtype != PM_DEAD))
+		return;
+	VectorAdd(pv->simorg, pv->portalcentre, body);
+	for (i = 1; i < pmove.numphysent; i++)
+	{
+		physent_t *pe = &pmove.physents[i];
+		csqcedict_t *e;
+		float da, db;
+		if (!pe->isportal || pe->portalhalf[0] <= 0)
+			continue;
+		AngleVectors(pe->angles, f, r, u);
+		VectorSubtract(body, pe->origin, a);
+		VectorSubtract(r_refdef.vieworg, pe->origin, b);
+		da = DotProduct(a, f);
+		db = DotProduct(b, f);
+		if (da < 0 || db >= 0)
+			continue;
+		VectorInterpolate(a, da / (da - db), b, p);
+		if (fabs(DotProduct(p, r)) > pe->portalhalf[0] || fabs(DotProduct(p, u)) > pe->portalhalf[1])
+			continue;
+		e = (void*)EDICT_NUM_UB(csqcprogs, pe->info);
+		if (!e->xv->camera_transform)
+			continue;
+		oself = *csqcg.self;
+		pr_globals = PR_globals(csqcprogs, PR_CURRENT);
+		*csqcg.self = EDICT_TO_PROG(csqcprogs, e);
+		VectorCopy(r_refdef.vieworg, G_VECTOR(OFS_PARM0));
+		VectorCopy(r_refdef.viewangles, G_VECTOR(OFS_PARM1));
+		AngleVectors(r_refdef.viewangles, csqcg.v_forward, csqcg.v_right, csqcg.v_up);
+		PR_ExecuteProgram(csqcprogs, e->xv->camera_transform);
+		VectorCopy(G_VECTOR(OFS_RETURN), r_refdef.vieworg);
+		VectorAngles(csqcg.v_forward, csqcg.v_up, r_refdef.viewangles, false);
+		VectorCopy(csqcg.trace_endpos, r_refdef.pvsorigin);
+		*csqcg.self = oself;
+		return;
+	}
+}
+
+#if defined(USERBE) && defined(RAGDOLL)
+float csqc_ragdoll_fraction = 1;
+extern void rag_captureinterpolation(world_t *world);
+extern void rag_capturelist(world_t *world);
+extern void rag_capturelisted(world_t *world);
+
+//FTESurf Patch 2281: the Quake-physics ragdoll steps run on a worker thread. A frame's batch starts once
+//its QC has read the bodies (the first renderscene, else the end of CSQC_DrawView) and is joined before
+//anything here touches the world again: the next frame, skel_ragupdate, a doll or entity body freed, the
+//world shut down (CSQC_RagJoin's callers). The bodies are drawn one frame later, blended as before: the
+//worker captures the poses before its last step (rag_capturelisted).
+static struct
+{
+#ifdef MULTITHREAD
+	void *thread, *cond;
+	int steps;			//guarded by cond: a handed-over batch, 0 once the worker has run it
+	double dt;
+	world_t *world;
+	double workms;		//guarded by cond
+#endif
+	qboolean busy;		//a batch was handed over and not yet joined
+	qboolean active;	//this frame steps through CSQC_RagKick
+	qboolean kick;		//this frame's batch may start
+	double kicktime, kicktic;
+	float fraction;		//csqc_ragdoll_fraction for the bodies as joined
+	double mainms, waitms, tracetime;	//r_ragdoll_async 2
+	int tracesteps;
+} ragjob = {0};
+
+#ifdef MULTITHREAD
+static int CSQC_RagWorker(void *arg)
+{
+	Sys_LockConditional(ragjob.cond);
+	for (;;)
+	{
+		int i, n;
+		double dt, t0;
+		world_t *w;
+		while (!ragjob.steps)
+			Sys_ConditionWait(ragjob.cond);
+		n = ragjob.steps;
+		dt = ragjob.dt;
+		w = ragjob.world;
+		Sys_UnlockConditional(ragjob.cond);
+		t0 = Sys_DoubleTime();
+		for (i = 0; i < n; i++)
+		{
+			if (i == n - 1)
+				rag_capturelisted(w);
+			w->rbe->RagStep(w, dt);
+		}
+		t0 = Sys_DoubleTime() - t0;
+		Sys_LockConditional(ragjob.cond);
+		ragjob.workms += t0 * 1000;
+		ragjob.steps = 0;
+		Sys_ConditionBroadcast(ragjob.cond);
+	}
+	return 0;	//never: one thread for the process, idle on cond
+}
+#endif
+
+static qboolean CSQC_RagCanAsync(world_t *w)
+{
+#ifdef MULTITHREAD
+	if ((r_ragdoll_async.ival != 1 && r_ragdoll_async.ival != 2) || !w->rbe->RagStepMode || !w->rbe->RagStepPrepare || !w->rbe->RagStep)
+		return false;
+	if (!w->rbe->RagStepMode(w))
+		return false;
+	if (!ragjob.cond)
+	{
+		ragjob.cond = Sys_CreateConditional();
+		if (!ragjob.cond)
+			return false;
+	}
+	if (!ragjob.thread)
+		ragjob.thread = Sys_CreateThread("ragdoll physics", CSQC_RagWorker, NULL, THREADP_NORMAL, 0);
+	return ragjob.thread != NULL;
+#else
+	return false;
+#endif
+}
+
+void CSQC_RagJoin(void)
+{
+#ifdef MULTITHREAD
+	if (ragjob.busy)
+	{
+		double t0 = Sys_DoubleTime();
+		Sys_LockConditional(ragjob.cond);
+		while (ragjob.steps)
+			Sys_ConditionWait(ragjob.cond);
+		Sys_UnlockConditional(ragjob.cond);
+		ragjob.busy = false;
+		ragjob.waitms += (Sys_DoubleTime() - t0) * 1000;
+	}
+#endif
+	if (ragjob.active)
+		csqc_ragdoll_fraction = ragjob.fraction;
+}
+
+static void CSQC_RagKick(void)
+{
+	world_t *w = &csqc_world;
+	double t0, dt;
+	int n = 0, i, mode;
+	if (!ragjob.kick)
+		return;
+	ragjob.kick = false;
+	if (!w->rbe || !csqc_quake_physics || !*w->g.physics_mode)
+		return;
+	t0 = Sys_DoubleTime();
+	CSQC_RagJoin();
+	csqc_quake_remainder += ragjob.kicktime;
+	while (csqc_quake_remainder >= ragjob.kicktic)
+	{
+		csqc_quake_remainder -= ragjob.kicktic;
+		n++;
+	}
+	if (n)
+	{
+		dt = ragjob.kicktic * max(0, r_ragdoll_timescale.value);
+		mode = w->rbe->RagStepMode ? w->rbe->RagStepMode(w) : 0;
+		if (mode == 1)
+		{	//Prepare runs the backend's entity pass (map collision, movers) here, once per batch
+			rag_doallanimations(w);	//once per batch: no WorldofSurf doll animates its bodies
+			rag_capturelist(w);
+			w->rbe->RagStepPrepare(w, dt, n, 800);
+			//defensive: Prepare empties the queue, and a new entity physics body only sets
+			//rbe_hasphysicsents in the next World_Physics_Frame, so that frame falls back instead
+			mode = w->rbe->RagStepMode(w);
+		}
+#ifdef MULTITHREAD
+		if (mode == 1)
+		{
+			Sys_LockConditional(ragjob.cond);
+			ragjob.world = w;
+			ragjob.dt = dt;
+			ragjob.steps = n;
+			Sys_ConditionSignal(ragjob.cond);
+			Sys_UnlockConditional(ragjob.cond);
+			ragjob.busy = true;
+		}
+		else
+#endif
+		if (mode == 0)
+		{	//entity physics bodies or queued commands: step here, as before
+			for (i = 0; i < n; i++)
+			{
+				rag_doallanimations(w);
+				rag_captureinterpolation(w);
+				w->rbe->RunFrame(w, dt, 800);
+			}
+		}
+	}
+	ragjob.fraction = csqc_quake_remainder / ragjob.kicktic;
+	ragjob.mainms += (Sys_DoubleTime() - t0) * 1000;
+	ragjob.tracesteps += n;
+	ragjob.tracetime += ragjob.kicktime;
+	if (r_ragdoll_async.ival >= 2 && ragjob.tracetime >= 1)
+	{
+		double workms = 0;
+#ifdef MULTITHREAD
+		Sys_LockConditional(ragjob.cond);
+		workms = ragjob.workms;
+		ragjob.workms = 0;
+		Sys_UnlockConditional(ragjob.cond);
+#endif
+		Con_Printf("ragdoll physics: %i steps in %.2fs; main thread %.2f ms (waited %.2f), worker %.2f ms\n",
+			ragjob.tracesteps, ragjob.tracetime, ragjob.mainms, ragjob.waitms, workms);
+		ragjob.tracesteps = 0;
+		ragjob.tracetime = ragjob.mainms = ragjob.waitms = 0;
+	}
+}
+#endif
 
 qboolean CSQC_DrawView(void)
 {
@@ -8796,6 +11214,58 @@ qboolean CSQC_DrawView(void)
 		*csqcg.frametime = host_frametime;
 
 	csqc_dp_lastwas3d = false;
+#if defined(USERBE) && defined(RAGDOLL)
+	csqc_ragdoll_fraction = 1;
+	ragjob.kick = false;
+	if (csqc_quake_physics && csqc_world.rbe && *csqc_world.g.physics_mode)
+	{
+		// The server snapshot clock can stall (or move back when a packet lands).
+		// Local cosmetic rigid bodies advance on the presentation clock instead.
+		// Do not re-time StartFrame/EndFrame, QC thinks, or any network pose.
+		//FTESurf Patch 2279: r_ragdoll_rate steps per second (was a fixed 100). Drawing blends the
+		//last two steps by csqc_ragdoll_fraction, so a lower rate stays smooth at any frame rate.
+		float ragtic = 1.0f / bound(20, r_ragdoll_rate.value, 200);
+		double dt = cl.paused ? 0 : bound(0, clframetime, 0.09);
+		CSQC_RagJoin();
+		if (CSQC_RagCanAsync(&csqc_world))
+		{	//FTESurf Patch 2281: this frame's steps start in CSQC_RagKick
+			if (!ragjob.active)	//from the main-thread path: the same blend, no hitch
+				ragjob.fraction = csqc_quake_remainder / ragtic;
+			ragjob.active = ragjob.kick = true;
+			ragjob.kicktime = dt;
+			ragjob.kicktic = ragtic;
+			csqc_ragdoll_fraction = ragjob.fraction;
+		}
+		else
+		{
+			double t0 = Sys_DoubleTime();
+			int n = 0;
+			ragjob.active = false;
+			csqc_quake_remainder += dt;
+			while (csqc_quake_remainder >= ragtic)
+			{
+				rag_doallanimations(&csqc_world);
+				rag_captureinterpolation(&csqc_world);
+				csqc_world.rbe->RunFrame(&csqc_world, ragtic * max(0, r_ragdoll_timescale.value), 800);
+				csqc_quake_remainder -= ragtic;
+				n++;
+			}
+			csqc_ragdoll_fraction = csqc_quake_remainder / ragtic;
+			ragjob.mainms += (Sys_DoubleTime() - t0) * 1000;
+			ragjob.tracesteps += n;
+			ragjob.tracetime += dt;
+			if (r_ragdoll_async.ival >= 2 && ragjob.tracetime >= 1)
+			{	//r_ragdoll_async 2 also traces the main-thread path it falls back to
+				Con_Printf("ragdoll physics: %i steps in %.2fs; main thread %.2f ms (no worker)\n",
+					ragjob.tracesteps, ragjob.tracetime, ragjob.mainms);
+				ragjob.tracesteps = 0;
+				ragjob.tracetime = ragjob.mainms = ragjob.waitms = 0;
+			}
+		}
+	}
+	else
+		ragjob.active = false;
+#endif
 
 	RSpeedRemark();
 	if (*csqc_world.g.physics_mode == 0)
@@ -8831,6 +11301,10 @@ qboolean CSQC_DrawView(void)
 				break;
 			if (!--ticlimit)
 			{
+#if defined(USERBE) && defined(RAGDOLL)
+				if (!csqc_quake_physics && csqc_world.rbe)
+					rag_captureinterpolation(&csqc_world);
+#endif
 				csqc_world.physicstime = cl.servertime;
 				break;
 			}
@@ -8847,11 +11321,16 @@ qboolean CSQC_DrawView(void)
 			}
 
 #ifdef USERBE
-			if (csqc_world.rbe)
+			if (csqc_world.rbe
+#ifdef RAGDOLL
+				&& !csqc_quake_physics
+#endif
+			)
 			{
 				double ragdt;
 #ifdef RAGDOLL
 				rag_doallanimations(&csqc_world);
+				rag_captureinterpolation(&csqc_world);
 #endif
 				//nettest: scale the ragdoll sim dt for slow-mo/freeze inspection (r_ragdoll_timescale;
 				//physicstime below still advances by the full host_frametime so the accumulator stays synced).
@@ -8874,6 +11353,10 @@ qboolean CSQC_DrawView(void)
 				PR_ExecuteProgram (csqcprogs, csqcg.EndFrame);
 			}
 		}
+#if defined(USERBE) && defined(RAGDOLL)
+		if (!csqc_quake_physics && csqc_world.rbe && cl.servertime >= csqc_world.physicstime)
+			csqc_ragdoll_fraction = bound(0, (cl.servertime - csqc_world.physicstime) / mintic, 1);
+#endif
 	}
 	RSpeedEnd(RSPEED_CSQCPHYSICS);
 
@@ -8902,12 +11385,23 @@ qboolean CSQC_DrawView(void)
 	//path has no reject at all.  Bracketed to find out whether that is actually where the time is
 	//before writing a broadphase for it.
 	{
+	double t0, t1, t2;
 	RSpeedMark();
+	t0 = r_speeds_timing ? Sys_DoubleTime() : 0;
 	//work out which packet entities are solid
 	CL_SetSolidEntities ();
+	t1 = r_speeds_timing ? Sys_DoubleTime() : 0;
 	CL_TransitionEntities();
+	t2 = r_speeds_timing ? Sys_DoubleTime() : 0;
 	if (cl.worldmodel)
 		CL_PredictMove ();
+	if (r_speeds_timing)
+	{	//FTESurf Patch 1446: which of the three a slow frame spent its prediction bucket in
+		r_spikes_predus[0] += (t1 - t0) * 1e6;
+		r_spikes_predus[1] += (t2 - t1) * 1e6;
+		r_spikes_predus[2] += (Sys_DoubleTime() - t2) * 1e6;
+		r_spikes_physents = max(r_spikes_physents, pmove.numphysent);
+	}
 	RSpeedEnd(RSPEED_CSQC_PREDICT);
 	}
 
@@ -8982,14 +11476,23 @@ qboolean CSQC_DrawView(void)
 		//a fresh shadowing `rsp` scoped to the block, which is what nesting requires.
 		{
 		RSpeedMark();
+		Plug_NativeUI_Begin(csqcprogs, 2);
 		if (csqcg.CSQC_UpdateViewLoading && ((cls.state && cls.state < ca_active) || scr_drawloading || loading_stage))
 			PR_ExecuteProgram(csqcprogs, csqcg.CSQC_UpdateViewLoading);
 		else
 			PR_ExecuteProgram(csqcprogs, csqcg.CSQC_UpdateView);
+		Plug_NativeUI_End(csqcprogs);
 		RSpeedEnd(RSPEED_CSQC_QCVIEW);
 		}
 	}
 
+	//FTESurf Patch 871: a view that errored out inside its target must not leave coverage on
+	if (r2d_coverage)
+	{
+		if (R2D_Flush)
+			R2D_Flush();
+		r2d_coverage = 0;
+	}
 	if (*r_refdef.rt_destcolour[0].texname)
 	{
 		if (R2D_Flush)
@@ -9000,6 +11503,9 @@ qboolean CSQC_DrawView(void)
 
 	RSpeedEnd(RSPEED_CSQCREDRAW);
 
+#if defined(USERBE) && defined(RAGDOLL)
+	CSQC_RagKick();	//FTESurf Patch 2281: a view without renderscene
+#endif
 
 	return true;
 }
@@ -9033,7 +11539,9 @@ qboolean CSQC_DrawHud(playerview_t *pv)
 		G_FLOAT(OFS_PARM2+0) = 0;//r_refdef.grect.x;
 		G_FLOAT(OFS_PARM2+1) = 0;//r_refdef.grect.y;
 		G_FLOAT(OFS_PARM2+2) = 0;//pv-cl.playerview;
+		Plug_NativeUI_Begin(csqcprogs, 2);
 		PR_ExecuteProgram(csqcprogs, csqcg.CSQC_DrawHud);
+		Plug_NativeUI_End(csqcprogs);
 
 		if (*r_refdef.rt_destcolour[0].texname)
 		{
@@ -9077,7 +11585,9 @@ qboolean CSQC_DrawScores(playerview_t *pv)
 		G_FLOAT(OFS_PARM2+0) = 0;//r_refdef.grect.x;
 		G_FLOAT(OFS_PARM2+1) = 0;//r_refdef.grect.y;
 		G_FLOAT(OFS_PARM2+2) = 0;//pv-cl.playerview;
+		Plug_NativeUI_Begin(csqcprogs, 2);
 		PR_ExecuteProgram(csqcprogs, csqcg.CSQC_DrawScores);
+		Plug_NativeUI_End(csqcprogs);
 
 		if (*r_refdef.rt_destcolour[0].texname)
 		{
@@ -9091,6 +11601,173 @@ qboolean CSQC_DrawScores(playerview_t *pv)
 		return true;
 	}
 	return false;
+}
+
+/*
+  FTESurf Patch 625: ACCOUNT PROOFS, FOR GAME CODE AND NOBODY ELSE.  Until now
+  the account link was signed by the console command `rec_sign`, which game
+  code reached with localcmd -- and localcmd is text, built in fifty places
+  out of pieces a server can supply.  These three are the same signature as
+  builtins: nothing a console line says can reach them, and what they sign is
+  a statement of its own (cl_receipt.c), which no older engine can produce.
+
+  csqc_realkey is TRUE only while CSQC_InputEvent is running for a key that a
+  device pressed (IN_RealKeyDown, in_generic.c).  The kinds that make a link
+  are signed only then, and the browser is opened only then.
+*/
+qboolean IN_RealKeyDown(void);
+void IN_RealKeyAbort(void);
+qboolean CL_Receipt_AcctSign(const char *nonce, int kind, qboolean keyed, char *out, size_t outlen);
+qboolean CL_Receipt_Browse(const char *opener);
+qboolean CL_OpenRunFolder(const char *gamepath);
+/*
+  ONE PRESS BUYS ONE LINK SIGNATURE AND ONE BROWSER, and a held key's repeats
+  buy nothing: the review looped both builtins inside one handler call.  The
+  flags come down at every way out of the handler, the longjmp included
+  (CSQC_RealKeyAbort, from Host_Frame's landing), and a VM starts with none.
+*/
+static qboolean CSQC_RealKey(void)
+{
+	return csqc_realkey && IN_RealKeyDown();	/*both, so one stale flag is not enough*/
+}
+void CSQC_RealKeyAbort(void)
+{
+	csqc_realkey = false;
+	csqc_cmdlevel = -1;	/*P1598: a QC error inside a command*/
+	csqc_realkey_signs = csqc_realkey_browses = csqc_realkey_pastes = 0;
+	IN_RealKeyAbort();
+}
+
+/*string(string nonce, float kind) acct_sign: `<pub> <key> <sig> "<server>"`, or "".*/
+static void QCBUILTIN PF_cl_acct_sign (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	char out[512];
+	float f = G_FLOAT(OFS_PARM1);
+	int kind = (f >= -7 && f <= -2) ? (int)f : 0;	/*a NaN is nobody's kind*/
+	qboolean keyed = CSQC_RealKey();
+
+	/*the statement names ONE file of code: a VM holding a second (an addon,
+	  addprogs under any name) has no one name.  The VM's own count, not a
+	  guess from what the file hook was asked for.*/
+	if (prinst->numprogs != 1)
+		CL_Receipt_VMCode(NULL, 0);
+	if (kind == -7)
+		keyed = false;	/*P1712: never keyed, and spends no press*/
+	else if (kind != -2)
+	{
+		/*a link's kind: this press's one signature, or none*/
+		if (!keyed || csqc_realkey_signs < 1)
+			keyed = false;
+		else
+			csqc_realkey_signs--;
+	}
+	if (kind && CL_Receipt_AcctSign(PR_GetStringOfs(prinst, OFS_PARM0), kind, keyed, out, sizeof(out)))
+		RETURN_TSTRING(out);
+	else
+		RETURN_TSTRING("");
+}
+/*P1090: string(string sha, string parent, string mapcrc, float from, float to) tasrev_sign:
+  `<pub> <sig> <code>`, or "".  Spends this press's one signature, as acct_sign's link kinds do.*/
+qboolean CL_Receipt_TasRevSign(const char *sha, const char *parent, const char *mapcrc,
+							   int from, int to, qboolean keyed, char *out, size_t outlen);
+static void QCBUILTIN PF_cl_tasrev_sign (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	char out[320];	/*64 + 128 + 64 hex and two spaces*/
+	float a = G_FLOAT(OFS_PARM3), b = G_FLOAT(OFS_PARM4);
+	qboolean keyed = CSQC_RealKey() && csqc_realkey_signs >= 1;
+
+	if (keyed)
+		csqc_realkey_signs--;
+	if (prinst->numprogs != 1)
+		CL_Receipt_VMCode(NULL, 0);	/*as acct_sign: a second progs file has no one name*/
+	/*a NaN, a fraction or anything past a float's exact integers is no tick*/
+	if (!(a >= 1 && a <= 16777215 && a == (int)a) || !(b >= 1 && b <= 16777215 && b == (int)b))
+		RETURN_TSTRING("");
+	else if (CL_Receipt_TasRevSign(PR_GetStringOfs(prinst, OFS_PARM0), PR_GetStringOfs(prinst, OFS_PARM1),
+								   PR_GetStringOfs(prinst, OFS_PARM2), (int)a, (int)b, keyed, out, sizeof(out)))
+		RETURN_TSTRING(out);
+	else
+		RETURN_TSTRING("");
+}
+
+// P2675: read-only outside a local console command or an actual mouse press.
+static void QCBUILTIN PF_cs_video_renderer(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = R_MenuRenderer(G_FLOAT(OFS_PARM0),
+		(CSQC_RealKey() && csqc_realkey_code == K_MOUSE1) || csqc_cmdlevel == RESTRICT_LOCAL);
+}
+
+// P2368: like the mode picker below. Never queue arbitrary text or relax CVAR_NOTFROMSERVER.
+static void QCBUILTIN PF_cs_latewarp_set(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float option = G_FLOAT(OFS_PARM0);
+	G_FLOAT(OFS_RETURN) = (CSQC_RealKey() || csqc_cmdlevel == RESTRICT_LOCAL) &&
+		option >= 0 && option <= 5 && option == (int)option && LateWarp_MenuSet((int)option, G_FLOAT(OFS_PARM1));
+}
+static void QCBUILTIN PF_cs_latewarp_target(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = latewarp2_active ? LateWarp2_AutoCap() : -1;
+}
+
+/*FTESurf Patch 1598: float(string mode) movementprofile_switch, the hud_gamemode picker's switch.  Text cannot
+  reach the console command, so the picker calls this.  It acts for the player only: under a device's key press
+  or click (CSQC_RealKey), or inside a console command run at RESTRICT_LOCAL -- the install's own csprogs can be
+  driven by server text too (review) -- and only while this process hosts the game (SV_MovementProfileSwitch).
+  -> 1 switched (the map reloads), 0 refused (it prints why).*/
+static void QCBUILTIN PF_cs_movementprofile_switch (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+#ifdef HAVE_SERVER
+	extern const char *SV_MovementProfileSwitch(const char *sel);
+	const char *why;
+	if (!CSQC_RealKey() && csqc_cmdlevel != RESTRICT_LOCAL)
+		why = "only from your own key press, click or console";
+	else
+		why = SV_MovementProfileSwitch(PR_GetStringOfs(prinst, OFS_PARM0));
+	if (why)
+		Con_Printf("movementprofile: %s\n", why);
+	G_FLOAT(OFS_RETURN) = why ? 0 : 1;
+#else
+	G_FLOAT(OFS_RETURN) = 0;
+#endif
+}
+/*string(float bytes) acct_random: that many bytes from the system, as hex; "" if it has none.*/
+static void QCBUILTIN PF_cl_acct_random (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	qbyte raw[32];
+	char hex[sizeof(raw)*2+2];
+	float f = G_FLOAT(OFS_PARM0);
+	int n = (f >= 1 && f <= sizeof(raw)) ? (int)f : 0;	/*a NaN is no count*/
+	if (n < 1 || !Sys_RandomBytes(raw, n))
+	{
+		RETURN_TSTRING("");
+		return;
+	}
+	Base16_EncodeBlock((const char*)raw, n, (qbyte*)hex, sizeof(hex));
+	hex[n*2] = 0;
+	RETURN_TSTRING(hex);
+}
+/*float(string opener) acct_browse: the sign-in page for that opener, in the player's browser.*/
+static void QCBUILTIN PF_cl_acct_browse (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = 0;
+	if (!CSQC_RealKey() || csqc_realkey_browses < 1)
+		return;
+	csqc_realkey_browses--;
+	G_FLOAT(OFS_RETURN) = CL_Receipt_Browse(PR_GetStringOfs(prinst, OFS_PARM0));
+}
+/*float(string gamepath) sys_openfolder: a data/runs folder of this game in the file manager (Patch 1797), on a press.*/
+static void QCBUILTIN PF_cl_sys_openfolder (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = 0;
+	if (!CSQC_RealKey() || csqc_realkey_browses < 1)
+		return;
+	if (prinst->numprogs != 1)
+		CL_Receipt_VMCode(NULL, 0);	/*review 2: one file of code, as acct_sign asks*/
+	if (CL_OpenRunFolder(PR_GetStringOfs(prinst, OFS_PARM0)))
+	{
+		csqc_realkey_browses--;
+		G_FLOAT(OFS_RETURN) = 1;
+	}
 }
 
 qboolean CSQC_KeyPress(int key, int unicode, qboolean down, unsigned int devid)
@@ -9123,6 +11800,10 @@ qboolean CSQC_KeyPress(int key, int unicode, qboolean down, unsigned int devid)
 		qcinput_scan = G_FLOAT(OFS_PARM1);
 		qcinput_unicode = G_FLOAT(OFS_PARM2);
 
+		/*Patch 625: a press (in_generic.c says what one is), and its budget*/
+		csqc_realkey = IN_RealKeyDown();
+		csqc_realkey_signs = csqc_realkey_browses = csqc_realkey_pastes = csqc_realkey ? 1 : 0;
+		csqc_realkey_code = key;
 		csqckeysdown[key] |= (1u<<devid);
 	}
 	else
@@ -9131,7 +11812,11 @@ qboolean CSQC_KeyPress(int key, int unicode, qboolean down, unsigned int devid)
 			return false;	//prevent up events being able to leak 
 		csqckeysdown[key] &= ~(1u<<devid);
 	}
+	if (!down)
+		csqc_realkey = false;
 	PR_ExecuteProgram (csqcprogs, csqcg.CSQC_InputEvent);
+	csqc_realkey = false;
+	csqc_realkey_signs = csqc_realkey_browses = csqc_realkey_pastes = 0;
 	qcinput_scan = 0;	//and stop replay attacks
 	qcinput_unicode = 0;
 
@@ -9216,11 +11901,36 @@ qboolean CSQC_Gyroscope(float x, float y, float z)
 	return G_FLOAT(OFS_RETURN);
 }
 
+qboolean CSQC_ConsoleKeyText(void)
+{
+	void *pr_globals;
+	if (!csqcprogs || !csqc_consolekeytext)
+		return false;
+	pr_globals = PR_globals(csqcprogs, PR_CURRENT);
+	PR_ExecuteProgram(csqcprogs, csqc_consolekeytext);
+	return G_FLOAT(OFS_RETURN) == 1;
+}
+
+qboolean CSQC_WeaponMouse(void)
+{
+	void *pr_globals;
+	if (!csqcprogs || !csqcg.CSQC_WeaponMouse || csqc_nogameaccess || cls.state != ca_active ||
+	    cls.demoplayback || cl.splitclients != 1)
+		return false;
+
+	CSQC_ChangeLocalPlayer(0);
+	pr_globals = PR_globals(csqcprogs, PR_CURRENT);
+	PR_ExecuteProgram(csqcprogs, csqcg.CSQC_WeaponMouse);
+	return G_FLOAT(OFS_RETURN) == 1;
+}
+
 qboolean CSQC_ConsoleLink(char *text, char *info)
 {
 	void *pr_globals;
 	if (!csqcprogs || !csqcg.CSQC_ConsoleLink)
 		return false;
+	if (strstr(info, "\\code\\"))
+		return false;	//FTESurf: the engine's own (Cmd_LinkTag, the player footer): csprogs must not learn the code
 
 	pr_globals = PR_globals(csqcprogs, PR_CURRENT);
 	(((string_t *)pr_globals)[OFS_PARM1] = PR_TempString(csqcprogs, info));
@@ -9249,6 +11959,35 @@ qboolean CSQC_ConsoleCommand(int seat, const char *cmd)
 	(((string_t *)pr_globals)[OFS_PARM0] = PR_TempString(csqcprogs, cmd));
 
 	PR_ExecuteProgram (csqcprogs, csqcg.CSQC_ConsoleCommand);
+	return G_FLOAT(OFS_RETURN);
+}
+/*
+FTESurf Patch 341: the client's `say` offered to csprogs before the engine
+sends it.  FTESurf's chatbox draws its own typing line and the engine's
+kdm_message corner input is exactly what the feature replaced, but `say`
+ typed at the console is an engine command (cmd beats alias beats cvar,
+ cmd.c:3326) so no QC-side claim could ever reach it.  Name-bound like every
+ other csqc globalfunction: an old csprogs without CSQC_ChatSay simply never
+ gets asked, and an old engine never asks -- both directions degrade to the
+ engine's own prompt.
+*/
+qboolean CSQC_ChatSay(qboolean team, const char *args)
+{
+	void *pr_globals;
+	if (!csqcprogs || !csqcg.CSQC_ChatSay)
+		return false;
+#ifdef TEXTEDITOR
+	if (editormodal)
+		return false;
+#endif
+
+	CSQC_ChangeLocalPlayer(CL_TargettedSplit(false));
+
+	pr_globals = PR_globals(csqcprogs, PR_CURRENT);
+	(((string_t *)pr_globals)[OFS_PARM0] = PR_TempString(csqcprogs, args));
+	((float *)pr_globals)[OFS_PARM1] = team;
+
+	PR_ExecuteProgram (csqcprogs, csqcg.CSQC_ChatSay);
 	return G_FLOAT(OFS_RETURN);
 }
 static void CSQC_GameCommand_f(void)
@@ -9511,6 +12250,975 @@ qboolean CSQC_Parse_SetAngles(int seat, vec3_t newangles, qboolean wasdelta)
 	return G_FLOAT(OFS_RETURN);
 }
 
+/*
+===========================================================================
+  FTESurf Patch 335 -- the per-command prediction hook.
+
+  Server QC touches (trigger_teleport, trigger_push, trigger_setspeed and the
+  rest of the Source IO graph) run inside SV_RunCmd and reach the client only
+  as the snapshot that follows, so every imposed state change costs a round
+  trip and arrives as an origin correction the renderer refuses to lerp.  The
+  client already replays each unacked usercmd through the same deterministic
+  mover; what it could not do is run the TRIGGERS, because nothing called back
+  into CSQC at the point in the replay where a server-side touch would have
+  fired.
+
+  CSQC_PredictPlayerMove is that callback: once per predicted usercmd,
+  immediately after PM_PlayerMove and before the post-move state is written
+  back, with the whole pmove result exposed read-write through the predmove_*
+  globals.  QC that does not export the entry point pays nothing: every field
+  is looked up by name and the wrapper is inert when the function or the
+  globals are absent, so an old csprogs.dat on a new engine and a new
+  csprogs.dat on an old engine both behave exactly as they did before.
+
+  THREE SEMANTICS THAT HAD TO MATCH THE SERVER RATHER THAN BE INVENTED:
+
+  1. The basevelocity carrier.  predmove_basevel is NOT applied to the command
+     that wrote it; it is folded into pmove.basevelocity at the top of the
+     NEXT predicted command and zeroed as it is read -- the same one-command
+     read-and-clear window engine Patch 240 gives .run_basevelocity on the
+     server, so the movement cashes it out on the same command
+     on both sides.  Keyed by command sequence, not by call, because
+     CL_PredictUsercmd recurses over 50ms splits and the halves of one command
+     must consume once, like the server's one SV_RunCmd.
+
+  2. The angle snap.  A predicted trigger_teleport that snaps the view cannot
+     simply write pv->viewangles and wait for the server to agree: the server
+     computes its svcfte_setangledelta against ITS lastcmd, and a client that
+     already rotated would rotate a second time when the delta lands.  So the
+     snap is applied as the rotation (snap - the triggering command's angles)
+     through the same CSQC_Parse_SetAngles funnel every server-side fixangle
+     uses (which keeps the ghost camera logic in cl_ghost.qc in charge of WHO
+     gets rotated), and the rotation is remembered in a small ring.  When the
+     server's delta arrives, the remembered rotation is subtracted from it
+     before application: what is left is exactly the turn the player made
+     between the teleport command and the server's lastcmd, which is the part
+     the local snap could not have known.  Patch 396: that was NOT exact -- the
+     delta's basis is often not the snap's command, and the snap can fire after
+     the delta landed; it now matches by value (CSQC_PredictAngleCorrect).
+
+  3. The listen server.  With a local server active the SSQC touch functions
+     run in the same process and the hook was skipped outright, as Patch 240's
+     precedent.  Patch 862 runs it there too (CSQC_PredictListenGated).
+===========================================================================
+*/
+extern cvar_t cl_predict_qchook;
+extern cvar_t cl_predict_angleexact, cl_predict_angledebug;	/*cl_pred.c, Patch 396*/
+extern cvar_t cl_predict_listen;	/*cl_pred.c, Patch 862*/
+extern cvar_t cl_predict_listenops;	/*cl_pred.c, Patch 1588*/
+
+/*FTESurf Patch 862: the trigger mirror (this hook and its carrier ring) also runs on a
+  listen server.  Patch 335 gated it off as Patch 240's double apply, but nothing it
+  writes reaches the server: of the shared pmove it writes origin, velocity, onground
+  and basevelocity, and SV_RunCmd reloads all four from the edict for every command
+  (sv_user.c; basevelocity from run_basevelocity or cleared), while CSQC's state is
+  its own VM.  The view snap goes through the same Patch 396 reconciliation as against
+  a remote server.  The warp-op pre-move hook and the hold gate are Patch 1588's, below.*/
+static qboolean CSQC_PredictListenGated(void)
+{
+#ifdef HAVE_SERVER
+	return sv.state != ss_dead && !cl_predict_listen.ival;
+#else
+	return false;
+#endif
+}
+
+/*FTESurf Patch 1588: the warp-op pre-move hook and the predicted hold also run on a listen
+  server, so a local load rides the command's impulse as a remote one has since P753/P1544
+  instead of a stringcmd whose release waits for the server (every local load showed
+  "Loading save"; under sv_minping the body froze a round trip).  Same argument as 862: the
+  hook writes only pmove fields (body, pm_type, duck state, cmd.msec, basevelocity,
+  safeorigin_known, oldbuttons) that CL_PredictUsercmdPart and PM_PlayerMove already write on
+  every listen piece and SV_RunCmd reloads per client, and movevars.entgravity, which sv_user.c
+  sets before each command.  Only with the trigger mirror on: without cl_predict_listen the
+  post-move hook never runs, so a save would capture a stale posture (WarpOp_PostMove).*/
+static qboolean CSQC_PredictListenOpsGated(void)
+{
+#ifdef HAVE_SERVER
+	return sv.state != ss_dead && (!cl_predict_listenops.ival || !cl_predict_listen.ival);
+#else
+	return false;
+#endif
+}
+
+/*FTESurf Patch 396: a snap keeps its absolute target and command sequence, so a server
+  setangle is matched by value.  ENGINE_PATCHES.md has the timing cases.*/
+#define PRED_SNAP_RING 8
+#define PRED_SNAP_TOL 1.05	/*deg: the 16-bit wire step + an unpatched server's int newa*/
+#define PRED_SNAP_OLDWIN 16	/*the delta was built up to this many commands after the snap's (choke, bunching, c2s loss)*/
+#define PRED_SNAP_NEWWIN 2	/*...or the local crossing came up to this many commands late*/
+#define PRED_SNAP_LIFE 1.5	/*s*/
+typedef struct {
+	vec3_t target, rot, base;
+	qboolean rigid;
+	unsigned short cmdangles[3];
+	double cmdtime;
+	unsigned int seq;
+	double time;
+	qboolean used;
+} predsnap_t;
+static predsnap_t predsnaps[MAX_SPLITS][PRED_SNAP_RING];
+static struct {
+	vec3_t target;	/*the last server setangle, absolute*/
+	int basis;
+	double time;
+	qboolean valid;
+} predsrv[MAX_SPLITS];
+static double pred_trace_until[MAX_SPLITS];	/*cl_predict_angledebug 2 logs sent commands until then*/
+
+static float PredAngNorm(float a)
+{
+	return a - 360*floor((a + 180) / 360);	/* -> [-180,180) */
+}
+static qboolean PredAngClose(const vec3_t a, const vec3_t b)
+{
+	return fabs(PredAngNorm(a[PITCH] - b[PITCH])) <= PRED_SNAP_TOL && fabs(PredAngNorm(a[YAW] - b[YAW])) <= PRED_SNAP_TOL && fabs(PredAngNorm(a[ROLL] - b[ROLL])) <= PRED_SNAP_TOL;
+}
+static qboolean PredAngExact(void)
+{	//QW only: the command sequence is the netchan sequence (cl_input.c CLQW_SendCmd)
+	return cl_predict_angleexact.ival && cls.protocol == CP_QUAKEWORLD && !cls.demoplayback;
+}
+
+/*Recorded, never printed while recording: a Con_Printf costs ~5 ms (Patch 269b) and would
+  change the frame timing under test.*/
+static char pa_log[512][128];
+static int pa_log_n;
+static void VARGS PA_Log(const char *fmt, ...) LIKEPRINTF(1);
+static void VARGS PA_Log(const char *fmt, ...)
+{
+	va_list argptr;
+	if (!cl_predict_angledebug.ival || pa_log_n >= countof(pa_log))
+		return;
+	va_start(argptr, fmt);
+	Q_vsnprintfz(pa_log[pa_log_n++], sizeof(pa_log[0]), fmt, argptr);
+	va_end(argptr);
+}
+static void CSQC_PredAngDump_f(void)
+{
+	int i;
+	for (i = 0; i < pa_log_n; i++)
+		Con_Printf("%s\n", pa_log[i]);
+	Con_Printf("predangle: %i lines%s\n", pa_log_n, pa_log_n >= countof(pa_log) ? " (RING FULL)" : "");
+	pa_log_n = 0;
+}
+/*FTESurf Patch 337: the basevelocity state machine, client side.
+
+  The server's model (Patch 240/249, sv_entities.qc): trigger_push_touch
+  WRITES a held carrier (.run_basevel) and sets a flag (.run_basevel_armed)
+  every command the player is inside; SV_BaseVelocityFrame, running PreThink
+  BEFORE the move, (a) CASHES OUT the held carrier into real velocity --
+  velocity += (1 + pm_ticrate*0.5) * held -- on the first command nothing
+  re-armed it, (b) clears the flag unconditionally, (c) hands the held vector
+  to the engine's one-command window (.run_basevelocity -> pmove.basevelocity,
+  '0 0 0' on exactly the command the money is paid), and (d) spends the held
+  Z, because the movement is about to spend the window's.
+
+  The client mirror runs from the same two hooks around the same PM: the
+  frame half here (restore, cash out, hand over, spend Z), the touch half in
+  QC (TG_FirePush writes predmove_basevel / predmove_bvfired).  The state is
+  a RING keyed by the sequence of the command that produced it, because the
+  chain restarts from the acked state on EVERY rendered frame: a single slot
+  cleared at chain start loses the first replayed command's push (a stable
+  4.00 u error on 400 u/s boosters, measured twice in play on
+  bhop_mom_training_beta), and no cash-out at all loses the whole exit
+  impulse (errors growing 4 u per command, also measured).  Stale entries
+  self-invalidate -- the restore only accepts tag == sequence-1 -- and
+  CSQC_WorldLoaded flushes the ring so a new map never inherits a cash-out.
+
+  The 50 ms-split halves both run the frame half against the same restored
+  state; the server's second half would run against its first half's touch.
+  That differs only when a split command crosses a volume boundary -- rare,
+  bounded by one command, and the pre-337 seq-dedupe was wrong there too.*/
+#define PRED_BVEL_RING 64
+static struct {
+	vec3_t held;
+	qboolean armed;
+	unsigned int seq;
+	qboolean used;
+} pred_bvring[MAX_SPLITS][PRED_BVEL_RING];
+static vec3_t pred_bv_held[MAX_SPLITS];
+static qboolean pred_bv_armed[MAX_SPLITS];
+
+void CSQC_PredictBaseVelResetSeat(int seat)
+{
+	if ((unsigned int)seat >= MAX_SPLITS)
+		return;
+	memset(pred_bvring[seat], 0, sizeof(pred_bvring[seat]));
+	VectorClear(pred_bv_held[seat]);
+	pred_bv_armed[seat] = false;
+}
+
+void CSQC_PredictBaseVelFlush(void)
+{
+	memset(pred_bvring, 0, sizeof(pred_bvring));
+	memset(pred_bv_held, 0, sizeof(pred_bv_held));
+	memset(pred_bv_armed, 0, sizeof(pred_bv_armed));
+}
+static int pred_snap_lastseq[MAX_SPLITS];	/*-1 = none; the chain replays every unacked cmd on every rendered frame, so an angle snap must be applied to the live view ONCE per command sequence, not once per replay*/
+
+static void CSQC_PredictAngleReset(int seat)
+{
+	int i;
+	for (i = 0; i < PRED_SNAP_RING; i++)
+		predsnaps[seat][i].used = true;
+	pred_snap_lastseq[seat] = -1;
+	predsrv[seat].valid = false;
+	pred_trace_until[seat] = 0;
+}
+
+void CSQC_PredictAngleFlush(int seat)
+{
+	if ((unsigned int)seat >= MAX_SPLITS)
+		return;
+	CSQC_PredictAngleReset(seat);
+}
+
+// Compose target * inverse(base) with a live view. Euler subtraction is not
+// a rotation when a portal changes pitch/roll and the mouse has moved since cmd.
+static void PredAngCompose(const vec3_t base, const vec3_t target, const vec3_t in, vec3_t out)
+{
+	vec3_t bf, br, bu, tf, tr, tu, f, u, nf, nu;
+	AngleVectors(base, bf, br, bu);
+	AngleVectors(target, tf, tr, tu);
+	AngleVectors(in, f, NULL, u);
+	VectorScale(tf, DotProduct(f, bf), nf);
+	VectorMA(nf, DotProduct(f, br), tr, nf);
+	VectorMA(nf, DotProduct(f, bu), tu, nf);
+	VectorScale(tf, DotProduct(u, bf), nu);
+	VectorMA(nu, DotProduct(u, br), tr, nu);
+	VectorMA(nu, DotProduct(u, bu), tu, nu);
+	VectorAngles(nf, nu, out, false);
+}
+
+static qboolean PredAngTargetClose(const vec3_t a, const vec3_t b, qboolean rigid)
+{
+	vec3_t af, ar, au, bf, br, bu;
+	float cosine;
+	if (!rigid)
+		return PredAngClose(a, b);
+	AngleVectors(a, af, ar, au);
+	AngleVectors(b, bf, br, bu);
+	cosine = (DotProduct(af, bf) + DotProduct(ar, br) + DotProduct(au, bu) - 1) * 0.5f;
+	// Euler yaw/roll are not unique at a vertical view. Compare orientation,
+	// with the existing three-axis quantization budget.
+	return cosine >= cos(2.1 * M_PI / 180);
+}
+
+/* Apply one locally-predicted angle snap: rotate the live view by
+   (snap - the triggering command's angles), through the same funnel every
+   server fixangle uses, and remember it for the server's setangle. */
+static void CSQC_PredictAngleApplySnap(int seat, const vec3_t snap, const usercmd_t *cmd, qboolean rigid)
+{
+	playerview_t *pv = &cl.playerview[seat];
+	vec3_t newang, rot, target, before, base;
+	qboolean exact = PredAngExact();
+	double oldest;
+	int i, slot = 0, self = -1;
+
+	/*the same command replays on every rendered frame until it is acked; only
+	  the first pass may rotate the live view*/
+	if (pred_snap_lastseq[seat] >= 0 && cmd->sequence <= pred_snap_lastseq[seat])
+		return;
+	pred_snap_lastseq[seat] = cmd->sequence;
+	pred_trace_until[seat] = realtime + 1;
+
+	for (i = 0; i < 3; i++)
+		target[i] = PredAngNorm(snap[i]);
+	//Patch 396: the server already answered this command, so its angle rode that reply (or was
+	//lost with it). Only the stale-base replay (cl_pred.c, prop.sequence behind the ack) gets here.
+	if (exact && (int)cmd->sequence <= cls.netchan.incoming_acknowledged)
+	{
+		PA_Log("predangle: %.4f snap seq %u tgt %.3f skip-acked (ack %i)", realtime, cmd->sequence, target[YAW], cls.netchan.incoming_acknowledged);
+		return;
+	}
+	//Patch 396: the server crossed a command or two earlier and its angle already landed.
+	if (exact && predsrv[seat].valid && realtime - predsrv[seat].time <= PRED_SNAP_LIFE &&
+		(int)cmd->sequence - predsrv[seat].basis > 0 && (int)cmd->sequence - predsrv[seat].basis <= PRED_SNAP_NEWWIN &&
+		PredAngTargetClose(predsrv[seat].target, target, rigid))
+	{
+		PA_Log("predangle: %.4f snap seq %u tgt %.3f skip-server (basis %i)", realtime, cmd->sequence, target[YAW], predsrv[seat].basis);
+		return;
+	}
+	//Patch 396 review: live snaps applied after this command was sampled (sent: its senttime;
+	//unsent: this frame, before the chain ran) are on screen but not in its angles -- a correction
+	//moved the crossing later, or a chained teleport.  Rotate from its angles plus theirs.
+	for (i = 0; i < 3; i++)
+		base[i] = SHORT2ANGLE(cmd->angles[i]);
+	if (exact)
+	{
+		const outframe_t *of = &cl.outframes[cmd->sequence & UPDATE_MASK];
+		double sampled = of->cmd_sequence == cmd->sequence ? of->senttime : realtime;
+		for (i = 0; i < PRED_SNAP_RING; i++)
+		{
+			predsnap_t *s = &predsnaps[seat][i];
+			if (s->used || realtime - s->time > PRED_SNAP_LIFE)
+				continue;
+			if (s->time >= sampled)
+			{
+				if (s->rigid) PredAngCompose(s->base, s->target, base, base);
+				else VectorAdd(base, s->rot, base);
+			}
+			if (PredAngTargetClose(s->target, target, rigid) && (self < 0 || (int)(s->seq - predsnaps[seat][self].seq) > 0))
+				self = i;
+		}
+	}
+	//skip-self: a live snap already put the view on this target (the same crossing moved later,
+	//any distance, comes out at 0 up to the mouse).
+	if (self >= 0 && PredAngTargetClose(base, target, rigid))
+	{
+		PA_Log("predangle: %.4f snap seq %u tgt %.3f skip-self (slot seq %u, cmd %.3f base %.3f)", realtime, cmd->sequence, target[YAW],
+			predsnaps[seat][self].seq, SHORT2ANGLE(cmd->angles[YAW]), base[YAW]);
+		predsnaps[seat][self].seq = cmd->sequence;	//CSQC_PredictAngleCorrect windows on it
+		return;
+	}
+	for (i = 0; i < 3; i++)
+	{
+		rot[i] = PredAngNorm(target[i] - base[i]);
+		newang[i] = pv->viewangles[i] + rot[i];
+	}
+	if (rigid)
+		PredAngCompose(base, target, pv->viewangles, newang);
+	VectorCopy(pv->viewangles, before);
+
+	if (!CSQC_Parse_SetAngles(seat, newang, true))
+	{
+		VectorCopy(newang, pv->viewangles);
+		VectorCopy(newang, pv->simangles);
+		VectorCopy(pv->viewangles, pv->intermissionangles);
+	}
+	CL_AngleHistoryFollow(seat, before);
+
+	/* record the snap, oldest slot first so the ring stays chronological */
+	oldest = 1e30;
+	for (i = 0; i < PRED_SNAP_RING; i++)
+	{
+		if (predsnaps[seat][i].time < oldest)
+		{
+			oldest = predsnaps[seat][i].time;
+			slot = i;
+		}
+	}
+	VectorCopy(target, predsnaps[seat][slot].target);
+	VectorCopy(rot, predsnaps[seat][slot].rot);
+	VectorCopy(base, predsnaps[seat][slot].base);
+	predsnaps[seat][slot].rigid = rigid;
+	for (i = 0; i < 3; i++)
+		predsnaps[seat][slot].cmdangles[i] = cmd->angles[i];
+	predsnaps[seat][slot].cmdtime = cl.outframes[cmd->sequence & UPDATE_MASK].senttime;
+	predsnaps[seat][slot].seq = cmd->sequence;
+	predsnaps[seat][slot].time = realtime;
+	predsnaps[seat][slot].used = false;
+	PA_Log("predangle: %.4f snap seq %u tgt %.3f cmd %.3f base %.3f rot %.3f view %.3f -> %.3f %s", realtime, cmd->sequence, target[YAW],
+		SHORT2ANGLE(cmd->angles[YAW]), base[YAW], rot[YAW], before[YAW], pv->viewangles[YAW], exact ? "applied" : "legacy-applied");
+}
+
+/*Patch 335's arithmetic, kept for cl_predict_angleexact 0: subtract the oldest live rotation.*/
+static void CSQC_PredictAngleCorrectLegacy(int seat, vec3_t delta)
+{
+	double oldest;
+	int i, slot = -1;
+
+	oldest = realtime - PRED_SNAP_LIFE;	/* a server delta more than 1.5s behind the snap is not the snap's */
+	for (i = 0; i < PRED_SNAP_RING; i++)
+	{
+		if (predsnaps[seat][i].used || predsnaps[seat][i].time < oldest)
+			continue;
+		if (slot < 0 || predsnaps[seat][i].time < predsnaps[seat][slot].time)
+			slot = i;
+	}
+	if (slot >= 0)
+	{
+		predsnaps[seat][slot].used = true;
+		VectorSubtract(delta, predsnaps[seat][slot].rot, delta);
+		PA_Log("predangle: %.4f delta basis %i legacy minus rot %.3f (seq %u) -> %.3f", realtime, cls.netchan.incoming_acknowledged,
+			predsnaps[seat][slot].rot[YAW], predsnaps[seat][slot].seq, delta[YAW]);
+	}
+	else
+		PA_Log("predangle: %.4f delta basis %i din %.3f legacy no-slot", realtime, cls.netchan.incoming_acknowledged, delta[YAW]);
+}
+
+/*Patch 396: rebuild the server's absolute target from the command it answered (its lastcmd is
+  the acked outframe's) and compare that with the snaps, instead of assuming the delta's basis
+  is the snap's command.*/
+void CSQC_PredictPortalAngles(int seat, const usercmd_t *cmd)
+{
+	if (movevars.physicsmode == PHYSMODE_SOURCE && movevars.sourceversion >= 4)
+		CSQC_PredictAngleApplySnap(seat, pmove.angles, cmd, true);
+}
+
+void CSQC_PredictAngleCorrect(int seat, vec3_t delta)
+{
+	outframe_t *of = NULL;
+	outframe_t recovered;
+	vec3_t ssrv, din;
+	const char *verdict;
+	int i, j, K = 0, m = -1, r = -1;
+
+	if ((unsigned int)seat >= MAX_SPLITS)
+		return;
+	pred_trace_until[seat] = realtime + 1;
+	if (!PredAngExact())
+	{
+		CSQC_PredictAngleCorrectLegacy(seat, delta);
+		return;
+	}
+	for (i = 0; i < 4 && !of; i++)
+	{	//a packet without a move leaves its outframe stale; the server's lastcmd is then the move before it
+		K = cls.netchan.incoming_acknowledged - i;
+		if (cl.outframes[K & UPDATE_MASK].cmd_sequence == K)
+			of = &cl.outframes[K & UPDATE_MASK];
+	}
+	if (!of)
+	{
+		CSQC_PredictAngleCorrectLegacy(seat, delta);
+		return;
+	}
+	VectorCopy(delta, din);
+	for (i = 0; i < 3; i++)
+		ssrv[i] = PredAngNorm(SHORT2ANGLE(of->cmd[seat].angles[i]) + delta[i]);
+
+	// Reliable output may be delayed well beyond its packet's acknowledgement.
+	// Retain the submitted command basis to recognize its rigid result without
+	// applying the same portal rotation twice, even after outframe reuse.
+	{
+		int match = -1;
+		for (j = 0; j < countof(predsnaps[seat]); j++)
+		{
+			predsnap_t *s = &predsnaps[seat][j];
+			vec3_t target;
+			if (s->used || !s->rigid || realtime - s->time > PRED_SNAP_LIFE ||
+				(int)(s->seq - (unsigned int)cls.netchan.incoming_acknowledged) > PRED_SNAP_NEWWIN)
+				continue;
+			for (i = 0; i < 3; i++)
+				target[i] = PredAngNorm(SHORT2ANGLE(s->cmdangles[i]) + din[i]);
+			if (PredAngTargetClose(target, s->target, true) &&
+				(match < 0 || (int)(s->seq - predsnaps[seat][match].seq) > 0))
+				match = j;
+		}
+		if (match >= 0)
+		{
+			predsnap_t *s = &predsnaps[seat][match];
+			memset(&recovered, 0, sizeof(recovered));
+			K = s->seq;
+			recovered.senttime = s->cmdtime;
+			for (i = 0; i < 3; i++)
+			{
+				recovered.cmd[seat].angles[i] = s->cmdangles[i];
+				ssrv[i] = PredAngNorm(SHORT2ANGLE(s->cmdangles[i]) + din[i]);
+			}
+			of = &recovered;
+		}
+	}
+
+	//m = the newest live snap the server's target confirms; r = the newest live snap
+	for (j = 0; j < PRED_SNAP_RING; j++)
+	{
+		predsnap_t *s = &predsnaps[seat][j];
+		if (s->used)
+			continue;
+		if (realtime - s->time > PRED_SNAP_LIFE || (int)(s->seq - (unsigned int)K) < -PRED_SNAP_OLDWIN)
+		{
+			s->used = true;
+			continue;
+		}
+		if (r < 0 || (int)(s->seq - predsnaps[seat][r].seq) > 0)
+			r = j;
+		if ((int)(s->seq - (unsigned int)K) <= PRED_SNAP_NEWWIN && PredAngTargetClose(s->target, ssrv, s->rigid) &&
+			(m < 0 || (int)(s->seq - predsnaps[seat][m].seq) > 0))
+			m = j;
+	}
+
+	if (m >= 0)
+	{	//already on screen: only a newer snap the server ran past without making is undone
+		unsigned int upto = predsnaps[seat][m].seq;
+		if ((int)((unsigned int)K - upto) > 0)
+			upto = K;
+		if (r != m && (int)(predsnaps[seat][r].seq - (unsigned int)K) <= 0)
+		{
+			for (i = 0; i < 3; i++)
+				delta[i] = PredAngNorm(ssrv[i] - predsnaps[seat][r].target[i]);
+			verdict = "match-undo-newer";
+		}
+		else
+		{
+			VectorClear(delta);
+			verdict = "match";
+		}
+		for (j = 0; j < PRED_SNAP_RING; j++)
+			if (!predsnaps[seat][j].used && (int)(predsnaps[seat][j].seq - upto) <= 0)
+				predsnaps[seat][j].used = true;
+		PA_Log("predangle: %.4f delta basis %i base %.3f din %.3f srv %.3f %s seq %u -> %.3f", realtime, K,
+			SHORT2ANGLE(of->cmd[seat].angles[YAW]), din[YAW], ssrv[YAW], verdict, predsnaps[seat][m].seq, delta[YAW]);
+	}
+	else
+	{
+		//no snap matches: the server's angle wins.  A live snap applied after K was sampled is
+		//on screen but not in A_K, so re-base on it; otherwise A_K carries it and the delta is right.
+		if (r >= 0 && predsnaps[seat][r].time >= of->senttime)
+		{
+			for (i = 0; i < 3; i++)
+				delta[i] = PredAngNorm(ssrv[i] - predsnaps[seat][r].target[i]);
+			verdict = "rebase";
+		}
+		else
+			verdict = r >= 0 ? "plain-inbase" : "plain";
+		PA_Log("predangle: %.4f delta basis %i base %.3f din %.3f srv %.3f %s seq %i -> %.3f", realtime, K,
+			SHORT2ANGLE(of->cmd[seat].angles[YAW]), din[YAW], ssrv[YAW], verdict, r >= 0 ? (int)predsnaps[seat][r].seq : -1, delta[YAW]);
+		for (j = 0; j < PRED_SNAP_RING; j++)
+			predsnaps[seat][j].used = true;
+	}
+
+	if (r >= 0 && predsnaps[seat][r].rigid &&
+		((m >= 0 && r != m && (int)(predsnaps[seat][r].seq - (unsigned int)K) <= 0) ||
+		 (m < 0 && predsnaps[seat][r].time >= of->senttime)))
+	{
+		vec3_t corrected;
+		PredAngCompose(predsnaps[seat][r].target, ssrv, cl.playerview[seat].viewangles, corrected);
+		for (i = 0; i < 3; i++)
+			delta[i] = PredAngNorm(corrected[i] - cl.playerview[seat].viewangles[i]);
+	}
+	VectorCopy(ssrv, predsrv[seat].target);
+	predsrv[seat].basis = K;
+	predsrv[seat].time = realtime;
+	predsrv[seat].valid = true;
+}
+
+/*Patch 396: an absolute svc_setangle.  Patch 335 flushed here, and clearing lastseq let the next
+  stale-base replay fire the snap again on top of it.  Review fix: it retires the snaps up to its
+  basis (and the one it matches, as a delta does); a newer snap the server has not run stays live
+  and the view ends on its target, so the absolute only re-bases older state.*/
+qboolean CSQC_PredictAngleAbsolute(int seat, vec3_t ang)
+{
+	int i, K, m = -1, n = -1;
+	unsigned int upto;
+	if ((unsigned int)seat >= MAX_SPLITS)
+		return false;
+	if (!PredAngExact())
+	{
+		CSQC_PredictAngleReset(seat);
+		return true;
+	}
+	K = cls.netchan.incoming_acknowledged;
+	for (i = 0; i < 3; i++)
+		predsrv[seat].target[i] = PredAngNorm(ang[i]);
+	for (i = 0; i < PRED_SNAP_RING; i++)
+	{	//m as CSQC_PredictAngleCorrect picks it
+		predsnap_t *s = &predsnaps[seat][i];
+		int d = (int)(s->seq - (unsigned int)K);
+		if (!s->used && realtime - s->time <= PRED_SNAP_LIFE && d <= PRED_SNAP_NEWWIN && PredAngTargetClose(s->target, predsrv[seat].target, s->rigid) &&
+			(m < 0 || (int)(s->seq - predsnaps[seat][m].seq) > 0))
+			m = i;
+	}
+	upto = K;
+	if (m >= 0 && (int)(predsnaps[seat][m].seq - upto) > 0)
+		upto = predsnaps[seat][m].seq;
+	for (i = 0; i < PRED_SNAP_RING; i++)
+	{
+		predsnap_t *s = &predsnaps[seat][i];
+		if (s->used)
+			continue;
+		if (realtime - s->time > PRED_SNAP_LIFE || (int)(s->seq - upto) <= 0)
+			s->used = true;
+		else if (n < 0 || (int)(s->seq - predsnaps[seat][n].seq) > 0)
+			n = i;
+	}
+	if (n >= 0)
+		VectorCopy(predsnaps[seat][n].target, ang);
+	predsrv[seat].basis = K;
+	predsrv[seat].time = realtime;
+	predsrv[seat].valid = true;
+	pred_trace_until[seat] = realtime + 1;
+	PA_Log("predangle: %.4f absolute %.3f basis %i %s seq %i -> %.3f", realtime, predsrv[seat].target[YAW], K,
+		n >= 0 ? "abs-keep-newer" : m >= 0 ? "abs-match" : "abs-server", n >= 0 ? (int)predsnaps[seat][n].seq : m >= 0 ? (int)predsnaps[seat][m].seq : -1, ang[YAW]);
+	return m < 0 && n < 0;
+}
+
+/*FTESurf Patch 754: a module with the pre-move hook can apply a held body's
+  release at its command (FTESurf's warp ops), which needs the replay to keep
+  running while the server reports PM_NONE.  A PM_NONE replay moves nothing.
+  Opt-in per server through predinput_held: PM_NONE also means "server-side
+  physics" under sv_nqplayerphysics, where only interpolation is right.*/
+qboolean CSQC_PredictsHeld(void)
+{
+	if (!csqcprogs || !csqcg.CSQC_PredictPlayerPreMove || !csqcg.predinput_apply || !cl_predict_qchook.ival)
+		return false;
+	if (!csqcg.predinput_held || !*csqcg.predinput_held || cls.demoplayback)
+		return false;
+	if (CSQC_PredictListenOpsGated())
+		return false;
+	return true;
+}
+
+int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
+{
+	pmpreinput_t input;
+	float flags, value, gravity = 0, carry = -1;
+	qboolean setgravity = false;
+	void *pr_globals;
+	int slot;
+
+	if (!csqcprogs || !csqcg.CSQC_PredictPlayerPreMove || !csqcg.predinput_apply || !cl_predict_qchook.ival)
+		return 0;
+	if (CSQC_PredictListenOpsGated())
+		return 0;
+	if ((unsigned int)seat >= MAX_SPLITS)
+		return 0;
+
+	CSQC_ChangeLocalPlayer(seat);
+	*csqcg.predinput_apply = 0;
+	if (csqcg.predinput_sequence_lo)
+		*csqcg.predinput_sequence_lo = cmd->sequence & 0xffffu;
+	if (csqcg.predinput_sequence_hi)
+		*csqcg.predinput_sequence_hi = cmd->sequence >> 16;
+	if (csqcg.predinput_origin)
+		VectorCopy(pmove.origin, csqcg.predinput_origin);
+	if (csqcg.predinput_velocity)
+		VectorCopy(pmove.velocity, csqcg.predinput_velocity);
+	if (csqcg.predinput_onground)
+		*csqcg.predinput_onground = pmove.onground;
+	if (csqcg.predinput_pmtype)
+		*csqcg.predinput_pmtype = pmove.pm_type;
+	if (csqcg.predinput_forceduck)
+		*csqcg.predinput_forceduck = 0;
+	/* P1211: the server's gravity (svc_entgravity, sent with every frame since P1211) is
+	   right for the first command after an ack; QC's mirror owns the ones after it. */
+	if (csqcg.predinput_entgravity)
+		*csqcg.predinput_entgravity = movevars.entgravity;
+	if (csqcg.predinput_version)
+		*csqcg.predinput_version = 2973;
+	if (csqcg.predinput_carry)
+		*csqcg.predinput_carry = pmove.msec_carry;
+	if (csqcg.predinput_noclipspeed)
+		*csqcg.predinput_noclipspeed = 0;
+	pr_globals = PR_globals(csqcprogs, PR_CURRENT);
+	((float *)pr_globals)[OFS_PARM0] = seat;
+	((float *)pr_globals)[OFS_PARM1] = cmd->sequence;
+	((float *)pr_globals)[OFS_PARM2] = cmd->msec / 1000.0f;
+	((float *)pr_globals)[OFS_PARM3] = offsetmsec / 1000.0f;
+	PR_ExecuteProgram(csqcprogs, csqcg.CSQC_PredictPlayerPreMove);
+
+	/* Check floats before casting; NaN/Inf/out-of-range casts are undefined. */
+	flags = *csqcg.predinput_apply;
+	if (IS_NAN(flags) || flags < 0 || flags > (PMPI_ALL | PMPI_GRAVITY | PMPI_CARRY) || flags != (int)flags)
+		goto invalid;
+	if ((int)flags & PMPI_GRAVITY)
+	{
+		if (!csqcg.predinput_entgravity)
+			goto invalid;
+		value = *csqcg.predinput_entgravity;
+		if (IS_NAN(value) || value < -1000 || value > 1000)
+			goto invalid;
+		gravity = value;
+		setgravity = true;
+		flags = (int)flags & ~PMPI_GRAVITY;
+	}
+	if ((int)flags & PMPI_CARRY)
+	{
+		if (!csqcg.predinput_carry)
+			goto invalid;
+		carry = *csqcg.predinput_carry;
+		if (IS_NAN(carry) || carry < 0 || carry >= (movevars.ticrate < 0.001f ? 0.015f : movevars.ticrate))
+			carry = -1;	/* a save made at another tick rate: the server does not put it back either */
+		flags = (int)flags & ~PMPI_CARRY;
+	}
+	memset(&input, 0, sizeof(input));
+	input.flags = (int)flags;
+	if (input.flags & PMPI_BODY)
+	{
+		if (!csqcg.predinput_origin || !csqcg.predinput_velocity || !csqcg.predinput_onground)
+			goto invalid;
+		VectorCopy(csqcg.predinput_origin, input.origin);
+		VectorCopy(csqcg.predinput_velocity, input.velocity);
+		value = *csqcg.predinput_onground;
+		if (value != 0 && value != 1)
+			goto invalid;
+		input.onground = (int)value;
+	}
+	if (input.flags & PMPI_MODE)
+	{
+		if (!csqcg.predinput_pmtype)
+			goto invalid;
+		value = *csqcg.predinput_pmtype;
+		if (IS_NAN(value) || value < PM_NORMAL || value > PM_6DOF || value != (int)value)
+			goto invalid;
+		input.pm_type = (int)value;
+	}
+	if (input.flags & PMPI_DUCK)
+	{
+		if (!csqcg.predinput_forceduck)
+			goto invalid;
+		value = *csqcg.predinput_forceduck;
+		if (value != 1 && value != 2)
+			goto invalid;
+		input.forceduck = (int)value;
+	}
+	if (!PM_ApplyPreInput(&pmove, &input))
+		goto invalid;
+	if (carry >= 0)
+		pmove.msec_carry = carry;	/* P2973: a save's own, which the server's snapshot puts back */
+	if (setgravity)
+		movevars.entgravity = gravity;	/* this piece only: cl_pred.c resets it before the next */
+	if (csqcg.predinput_noclipspeed && movevars.noclipsmooth && (cmd->buttons & BUTTON_NOCLIP_SMOOTH) &&
+		(pmove.pm_type == PM_SPECTATOR || pmove.pm_type == PM_OLD_SPECTATOR))
+	{
+		value = *csqcg.predinput_noclipspeed;
+		if (value >= 0.25f && value <= 16.0f)
+			movevars.noclipspeed = value; /* cl_pred.c restores it after this piece */
+	}
+
+	if (input.flags & PMPI_CLEARCARRIER)
+	{
+		/* Do not erase old history: earlier sequences must still replay it. */
+		VectorClear(pred_bv_held[seat]);
+		pred_bv_armed[seat] = false;
+		slot = (unsigned int)cmd->sequence & (PRED_BVEL_RING - 1);
+		VectorClear(pred_bvring[seat][slot].held);
+		pred_bvring[seat][slot].armed = false;
+		pred_bvring[seat][slot].seq = cmd->sequence;
+		pred_bvring[seat][slot].used = true;
+	}
+	return input.flags;
+invalid:
+	Con_DPrintf("CSQC_PredictPlayerPreMove returned invalid input; ignored\n");
+	return 0;
+}
+
+void CSQC_PredictSaveBaseVel(int seat, int sequence)
+{
+	int slot;
+	if ((unsigned int)seat >= MAX_SPLITS || !cl_predict_qchook.ival)
+		return;
+	if (CSQC_PredictListenGated())
+		return;
+	slot = (unsigned int)sequence & (PRED_BVEL_RING - 1);
+	VectorCopy(pred_bv_held[seat], pred_bvring[seat][slot].held);
+	pred_bvring[seat][slot].armed = pred_bv_armed[seat];
+	pred_bvring[seat][slot].seq = sequence;
+	pred_bvring[seat][slot].used = true;
+}
+
+/* P924: probe the starting body, not pmove.groundent left by another replay
+   or by a command that ran no fixed tick. Match Source's ground quadrants. */
+static int CSQC_PredictGroundInfo(void)
+{
+	trace_t tr;
+	vec3_t end, mins, maxs;
+	float standable = movevars.standablenormal > 0 ? movevars.standablenormal : 0.7f;
+	int q;
+
+	if (movevars.physicsmode == PHYSMODE_SOURCE && PMSRC_IS_NEW(movevars.sourceversion))
+	{	//Patch 3045: the new movement answers itself
+		q = PMMover_GroundEnt();
+		return q < 0 ? -1 : pmove.physents[q].info;
+	}
+
+	VectorCopy(pmove.origin, end);
+	end[2] -= movevars.groundtracedist > 0 ? movevars.groundtracedist : 2;
+	tr = PM_PlayerTrace(pmove.origin, end, MASK_PLAYERSOLID);
+	if (movevars.groundquadrants && (tr.fraction == 1 || tr.plane.normal[2] < standable))
+	{
+		VectorCopy(pmove.player_mins, mins);
+		VectorCopy(pmove.player_maxs, maxs);
+		for (q = 0; q < 4; q++)
+		{
+			VectorCopy(mins, pmove.player_mins);
+			VectorCopy(maxs, pmove.player_maxs);
+			if (q & 1) pmove.player_mins[0] = (mins[0] + maxs[0]) * 0.5f;
+			else pmove.player_maxs[0] = (mins[0] + maxs[0]) * 0.5f;
+			if (q & 2) pmove.player_mins[1] = (mins[1] + maxs[1]) * 0.5f;
+			else pmove.player_maxs[1] = (mins[1] + maxs[1]) * 0.5f;
+			tr = PM_PlayerTrace(pmove.origin, end, MASK_PLAYERSOLID);
+			if (tr.fraction < 1 && tr.plane.normal[2] >= standable)
+				break;
+		}
+		VectorCopy(mins, pmove.player_mins);
+		VectorCopy(maxs, pmove.player_maxs);
+	}
+	if (tr.fraction == 1 || tr.plane.normal[2] < standable || tr.entnum < 0 || tr.entnum >= pmove.numphysent)
+		return -1;
+	return pmove.physents[tr.entnum].info;
+}
+
+void CSQC_PredictConsumeBaseVel(int seat, int sequence, qboolean restoreprevious)
+{
+	int slot;
+	if (!csqcg.predmove_basevel || !cl_predict_qchook.ival)
+		return;
+	if (CSQC_PredictListenGated())
+		return;
+	if ((unsigned int)seat >= MAX_SPLITS)
+		return;
+
+	/* After a pre-input clear, subsequent pieces of this logical command
+	   consume newly armed state, never resurrect sequence-1's old carrier. */
+	if (restoreprevious)
+	{
+		slot = (unsigned int)(sequence - 1) & (PRED_BVEL_RING - 1);
+		if (pred_bvring[seat][slot].used && pred_bvring[seat][slot].seq == (unsigned int)(sequence - 1))
+		{
+			VectorCopy(pred_bvring[seat][slot].held, pred_bv_held[seat]);
+			pred_bv_armed[seat] = pred_bvring[seat][slot].armed;
+		}
+		else
+		{
+			VectorClear(pred_bv_held[seat]);
+			pred_bv_armed[seat] = false;
+		}
+	}
+
+	/* P924: the server's CheckMovingGround arms before this command's cash-out.
+	   Ground is an argument only; the trusted provider returns the carrier. */
+	if (csqcg.CSQC_PredictGroundVelocity && csqcg.predground_active && *csqcg.predground_active &&
+		pmove.pm_type == PM_NORMAL && pmove.onground)
+	{
+		int ground = CSQC_PredictGroundInfo();
+		if (ground > 0)
+		{
+			vec3_t velocity;
+			void *globals;
+			CSQC_ChangeLocalPlayer(seat);
+			globals = PR_globals(csqcprogs, PR_CURRENT);
+			((float *)globals)[OFS_PARM0] = seat;
+			((float *)globals)[OFS_PARM1] = sequence;
+			((float *)globals)[OFS_PARM2] = ground;
+			PR_ExecuteProgram(csqcprogs, csqcg.CSQC_PredictGroundVelocity);
+			VectorCopy((float *)globals + OFS_RETURN, velocity);
+			if (!IS_NAN(velocity[0]) && !IS_NAN(velocity[1]) && !IS_NAN(velocity[2]) &&
+				(velocity[0] || velocity[1] || velocity[2]))
+			{
+				if (pred_bv_armed[seat]) VectorAdd(pred_bv_held[seat], velocity, pred_bv_held[seat]);
+				else VectorCopy(velocity, pred_bv_held[seat]);
+				pred_bv_armed[seat] = true;
+			}
+		}
+	}
+
+	/* (a) the cash-out: horizontal only, because (d) spent the Z already */
+	if (!pred_bv_armed[seat] &&
+		(pred_bv_held[seat][0] || pred_bv_held[seat][1] || pred_bv_held[seat][2]))
+	{
+		float scale = 1 + movevars.ticrate * 0.5f;
+		VectorMA(pmove.velocity, scale, pred_bv_held[seat], pmove.velocity);
+		VectorClear(pred_bv_held[seat]);
+	}
+	/* (b) */
+	pred_bv_armed[seat] = false;
+	/* (c) the window: overwrite, as the server's sv_user.c consume does */
+	VectorCopy(pred_bv_held[seat], pmove.basevelocity);
+	/* (d) */
+	pred_bv_held[seat][2] = 0;
+}
+
+/*FTESurf Patch 337: CSQC_PredictResetChain is GONE.  It cleared the carrier at
+  every chain restart -- i.e. every rendered frame -- which is precisely the bug
+  the ring above fixes: nothing about the carrier is chain-scoped state any
+  more.  The angle-snap ring was already frame-surviving by design. */
+
+
+void CSQC_PredictPlayerMove(int seat, const usercmd_t *cmd, const float *preorigin, float offsetmsec, qboolean preground)
+{
+	vec3_t oldorg, oldvel;
+	void *pr_globals;
+
+	if (!csqcprogs || !csqcg.CSQC_PredictPlayerMove || !cl_predict_qchook.ival)
+		return;
+	if (!csqcg.predmove_org || !csqcg.predmove_vel || !csqcg.predmove_onground)
+		return;
+	/* Listen server: gated only at cl_predict_listen 0 (Patch 862, above).  NOT
+	   sv.active: that field is never written anywhere in this tree; sv.state is the
+	   live one (sv_init.c:1820). */
+	if (CSQC_PredictListenGated())
+		return;
+	if ((unsigned int)seat >= MAX_SPLITS)
+		return;
+
+	CSQC_ChangeLocalPlayer(seat);
+
+	if (csqcg.predmove_offset)
+		*csqcg.predmove_offset = offsetmsec * 0.001f;
+	if (csqcg.predmove_org0)
+		VectorCopy(preorigin, csqcg.predmove_org0);
+	VectorCopy(pmove.origin, csqcg.predmove_org);
+	VectorCopy(pmove.velocity, csqcg.predmove_vel);
+	*csqcg.predmove_onground = pmove.onground;
+	if (csqcg.predmove_wasground)	//FTESurf P1025: the pre-move hook may not run on a listen server (cl_predict_listenops 0, P1588)
+		*csqcg.predmove_wasground = preground;
+	if (csqcg.predmove_mins)
+		VectorCopy(pmove.player_mins, csqcg.predmove_mins);
+	if (csqcg.predmove_maxs)
+		VectorCopy(pmove.player_maxs, csqcg.predmove_maxs);
+	if (csqcg.predmove_viewheight)	//FTESurf P2920
+		*csqcg.predmove_viewheight = pmove.viewheight;
+	if (csqcg.predmove_pmtype)
+		*csqcg.predmove_pmtype = pmove.pm_type;
+	if (csqcg.predmove_ticks)	//FTESurf P2305: a piece shorter than the tick left runs no tick but still touches
+		*csqcg.predmove_ticks = pmove.ticksrun;
+	if (csqcg.predmove_buttons)
+		*csqcg.predmove_buttons = cmd->buttons;
+	if (csqcg.predmove_cmdangles)
+		VectorCopy(pmove.angles, csqcg.predmove_cmdangles);
+	if (csqcg.predmove_fixangle)
+		*csqcg.predmove_fixangle = 0;
+	if (csqcg.predmove_basevel)
+		VectorClear(csqcg.predmove_basevel);
+	if (csqcg.predmove_bvfired)
+		*csqcg.predmove_bvfired = 0;
+	if (csqcg.predmove_bvsetflag)
+		*csqcg.predmove_bvsetflag = 0;
+
+	pr_globals = PR_globals(csqcprogs, PR_CURRENT);
+	((float *)pr_globals)[OFS_PARM0] = seat;
+	((float *)pr_globals)[OFS_PARM1] = cmd->sequence;
+	((float *)pr_globals)[OFS_PARM2] = cmd->msec / 1000.0f;
+	VectorCopy(pmove.origin, oldorg);
+	VectorCopy(pmove.velocity, oldvel);
+
+	PR_ExecuteProgram(csqcprogs, csqcg.CSQC_PredictPlayerMove);
+
+	if (IS_NAN(csqcg.predmove_org[0]) || IS_NAN(csqcg.predmove_org[1]) || IS_NAN(csqcg.predmove_org[2]) ||
+		IS_NAN(csqcg.predmove_vel[0]) || IS_NAN(csqcg.predmove_vel[1]) || IS_NAN(csqcg.predmove_vel[2]))
+	{
+		Con_DPrintf("CSQC_PredictPlayerMove returned NaN; ignored\n");
+		VectorCopy(oldorg, csqcg.predmove_org);
+		VectorCopy(oldvel, csqcg.predmove_vel);
+		*csqcg.predmove_onground = pmove.onground;
+	}
+
+	VectorCopy(csqcg.predmove_org, pmove.origin);
+	VectorCopy(csqcg.predmove_vel, pmove.velocity);
+	pmove.onground = *csqcg.predmove_onground;
+
+	if (csqcg.predmove_fixangle && *csqcg.predmove_fixangle && csqcg.predmove_anglesnap)
+	{
+		*csqcg.predmove_fixangle = 0;
+		CSQC_PredictAngleApplySnap(seat, csqcg.predmove_anglesnap, cmd, false);
+	}
+
+	/*FTESurf Patch 337: the touch half of the basevelocity machine -- what
+	   QC's TG_FirePush wrote IS the server's trigger_push_touch write (the net
+	   of every volume overlapping this command; QC accumulates exactly like
+	   the server's armed-flag sum).  Take it into the held state and snapshot
+	   the ring slot for this sequence, so the next chain's replay of
+	   sequence+1 -- possibly after an ack restart, possibly a different
+	   rendered frame -- restores the same state the server's PreThink saw.*/
+	if (csqcg.predmove_basevel)
+	{
+		qboolean fired = csqcg.predmove_bvfired ? (*csqcg.predmove_bvfired != 0) : (csqcg.predmove_basevel[0] != 0 || csqcg.predmove_basevel[1] != 0 || csqcg.predmove_basevel[2] != 0);
+		if (fired)
+		{
+			VectorCopy(csqcg.predmove_basevel, pred_bv_held[seat]);
+			pred_bv_armed[seat] = true;
+		}
+		/*FTESurf Patch 1025: the server's AddOutput basevelocity -- an overwrite of the held
+		  carrier that leaves the armed flag alone, after this command's touches (an OnEndTouch
+		  fired in the next PreThink, or an OnStartTouch in this command's touch).  The server
+		  stores it divided by the cash-out's scale so the next command pays exactly this.*/
+		if (csqcg.predmove_bvset && csqcg.predmove_bvsetflag && *csqcg.predmove_bvsetflag)
+			VectorScale(csqcg.predmove_bvset, 1 / (1 + movevars.ticrate * 0.5f), pred_bv_held[seat]);
+		CSQC_PredictSaveBaseVel(seat, cmd->sequence);
+	}
+}
+
 void CSQC_Input_Frame(int seat, usercmd_t *cmd)
 {
 	if (!csqcprogs || !csqcg.CSQC_Input_Frame)
@@ -9529,6 +13237,9 @@ void CSQC_Input_Frame(int seat, usercmd_t *cmd)
 	cs_set_input_state(cmd);
 	PR_ExecuteProgram (csqcprogs, csqcg.CSQC_Input_Frame);
 	cs_get_input_state(cmd);
+
+	if (cl_predict_angledebug.ival >= 2 && (unsigned int)seat < MAX_SPLITS && realtime < pred_trace_until[seat])	//Patch 396
+		PA_Log("predangle: %.4f cmd %u yaw %.4f view %.4f", realtime, cmd->sequence, SHORT2ANGLE(cmd->angles[YAW]), cl.playerview[seat].viewangles[YAW]);
 }
 
 //this protocol allows up to 32767 edicts.
@@ -9777,6 +13488,7 @@ void CSQC_ParseEntities(qboolean sized)
 				}
 
 				G_FLOAT(OFS_PARM0) = true;
+				r_spikes_entnew++;
 
 				if (cl_shownet.ival == 3)
 					Con_Printf("%3i:     Added %i (%i)\n", MSG_GetReadCount(), entnum, packetsize);
@@ -9801,7 +13513,13 @@ void CSQC_ParseEntities(qboolean sized)
 
 			*csqcg.self = EDICT_TO_PROG(csqcprogs, (void*)ent);
 			csqc_mayread = true;
-			PR_ExecuteProgram(csqcprogs, csqcg.CSQC_Ent_Update);
+			{
+				double t0 = r_speeds_timing ? Sys_DoubleTime() : 0;
+				PR_ExecuteProgram(csqcprogs, csqcg.CSQC_Ent_Update);
+				if (r_speeds_timing)
+					r_spikes_entus += (Sys_DoubleTime() - t0) * 1e6;
+				r_spikes_entupd++;
+			}
 			csqc_mayread = false;
 			if (csqcg.CSQC_Ent_Spawn)
 				csqcent[entnum] = (csqcedict_t*)PROG_TO_WEDICT(csqcprogs, *csqcg.self);	//allow the mod to change the ent.

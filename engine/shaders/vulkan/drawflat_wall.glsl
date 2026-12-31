@@ -4,6 +4,7 @@
 !!cvarb r_fog_exp2=true
 !!cvarb r_fog_linear=false
 !!samps 1
+!!argb lm=false		//r_lightmap: the lightmap alone
 #include "sys/defs.h"
 
 //this is for the '286' preset walls, and just draws lightmaps coloured based upon surface normals.
@@ -15,7 +16,10 @@ layout(location=1) varying vec2 lm;
 #ifdef VERTEX_SHADER
 void main ()
 {
-	col = vec4(e_lmscale.rgb/255.0 * ((v_normal.z < 0.73)?cvar_r_wallcolor:cvar_r_floorcolor), e_lmscale.a);
+	if (arg_lm)
+		col = vec4(1.0);
+	else
+		col = vec4(e_lmscale.rgb/255.0 * ((v_normal.z < 0.73)?cvar_r_wallcolor:cvar_r_floorcolor), e_lmscale.a);
 	lm = v_lmcoord;
 	gl_Position = ftetransform();
 }

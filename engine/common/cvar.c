@@ -21,6 +21,15 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "quakedef.h"
 #include "shader.h"
+int cvar_physepoch = 1;	//FTESurf Patch 1720: bumped when a pm_ or bih_ cvar changes (cl_pred.c's prediction memo)
+/*FTESurf Patch 2738 (was P1911's, for game script only): settings are asked for by name hundreds of times a frame, by the
+  game scripts, the renderer and the hl2 plugin, nearly always through a constant whose address never changes.  A slot
+  chosen by that address holds the cvar found last time and answers with one exact compare against its name, instead of the
+  case-insensitive hash and the bucket's compares.  The hash returns the oldest entry of a name, so adding a cvar never
+  changes a slot's answer; freeing one empties them all.  pr_cvarslots 0 = the hash every time.*/
+#define CVAR_SLOTS 4096
+static cvar_t *cvar_slot[CVAR_SLOTS];
+cvar_t pr_cvarslots = CVARD("pr_cvarslots", "1", "Speeds up looking up settings by name. 1 on, 0 off.");
 
 cvar_group_t *cvar_groups;
 
@@ -155,7 +164,13 @@ Cvar_FindVar
 */
 cvar_t *Cvar_FindVar (const char *var_name)
 {
-	return AHash_GetInsensitive(&cvar_hash, var_name);
+	cvar_t **slot = &cvar_slot[(((size_t)var_name * 0x9E3779B1u) >> 16) & (CVAR_SLOTS-1)], *var = *slot;
+	if (var && !strcmp(var->name, var_name) && pr_cvarslots.ival)
+		return var;
+	var = AHash_GetInsensitive(&cvar_hash, var_name);
+	if (var)
+		*slot = var;
+	return var;
 /*
 	cvar_group_t	*grp;
 	cvar_t	*var;
@@ -169,7 +184,6 @@ cvar_t *Cvar_FindVar (const char *var_name)
 				return var;
 		}
 */
-	return NULL;
 }
 
 static cvar_group_t *Cvar_FindGroup (const char *group_name)
@@ -476,9 +490,9 @@ showhelp:
 			else
 				col = S_COLOR_YELLOW;	//cvar is changed, but won't be saved to a config so w/e.
 			if (cmd->flags & CVAR_NOUNSAFEEXPAND)
-				Con_Printf("^[%s%s\\type\\%s\\tip\\<Current value is hidden>\n\n"S_COLOR_YELLOW"%s^]", col, cmd->name, cmd->name, cmd->description?cmd->description:"");	//cvar is changed, but won't be saved to a config so w/e.
+				Con_Printf("^[%s%s\\type\\%s%s\\tip\\<Current value is hidden>\n\n"S_COLOR_YELLOW"%s^]", col, cmd->name, cmd->name, Cmd_LinkTag(cmd->name, NULL), cmd->description?cmd->description:"");	//cvar is changed, but won't be saved to a config so w/e.
 			else
-				Con_Printf("^[%s%s\\type\\%s %s\\tip\\Default: %s\nCurrent: %s\n\n"S_COLOR_YELLOW"%s^]", col, cmd->name, cmd->name,cmd->string, cmd->defaultstr,cmd->string, cmd->description?cmd->description:"");	//cvar is changed, but won't be saved to a config so w/e.
+				Con_Printf("^[%s%s\\type\\%s %s%s\\tip\\Default: %s\nCurrent: %s\n\n"S_COLOR_YELLOW"%s^]", col, cmd->name, cmd->name,cmd->string, Cmd_LinkTag(cmd->name, cmd->string), cmd->defaultstr,cmd->string, cmd->description?cmd->description:"");	//cvar is changed, but won't be saved to a config so w/e.
 			total++;
 
 			// print current value
@@ -565,6 +579,9 @@ void Cvar_LockDefaults_f(void)
 		{
 			if (cmd->flags & (CVAR_NOSET | CVAR_CHEAT))
 				continue;
+			//ftesurf (P1101): a server may not re-default what it may not set (see Cvar_Reset_f)
+			if ((cmd->flags & CVAR_NOTFROMSERVER) && Cmd_IsInsecure())
+				continue;
 
 			if (strcmp(cmd->string, cmd->defaultstr))
 			{
@@ -624,6 +641,7 @@ void Cvar_GamedirChange(void)
 				if (var->name2)
 					AHash_RemoveDataInsensitive(&cvar_hash, var->name2, var);
 				Z_Free(var);
+				memset(cvar_slot, 0, sizeof(cvar_slot));	//FTESurf Patch 2738
 				continue;
 			}
 			link = &(*link)->next;
@@ -786,6 +804,8 @@ void Cvar_Reset_f (void)
 				continue;
 			if (cmd->flags & CVAR_NORESET)
 				continue;
+			if ((cmd->flags & CVAR_NOTFROMSERVER) && Cmd_IsInsecure())
+				continue;	//ftesurf (P1101): a server may not reset what it may not set
 
 			// reset cvar to default only if its okay to do so
 			if (cmd->defaultstr)
@@ -992,8 +1012,16 @@ static cvar_t *Cvar_SetCore (cvar_t *var, const char *value, qboolean force)
 	if (var->flags & CVAR_SHADERSYSTEM)
 	{
 		if (var->string && value)
-			if (strcmp(var->string, value))
+			//FTESurf Patch 2710: shaders only read r_renderscale above 1 (lightmapped.glsl), and the reload stops the
+			//picture for seconds: a change below 1 needs none.
+			if (strcmp(var->string, value) && (strcmp(var->name, "r_renderscale") ||
+				fabs(atof(var->string)) > 1 || fabs(atof(value)) > 1))
+			{	//nettest Patch 141: name the cvar, so a per-map-load full shader
+				//re-parse can be traced to whatever changed.
+				extern const char *shader_needreload_why;
+				shader_needreload_why = var->name;
 				Shader_NeedReload(false);
+			}
 	}
 	if (var->flags & CVAR_USERINFO)
 	{
@@ -1037,6 +1065,8 @@ static cvar_t *Cvar_SetCore (cvar_t *var, const char *value, qboolean force)
 		{	//don't do this on registration.
 			var->modified=true;	//only modified if it changed.
 			var->modifiedcount++;
+			if (!strncmp(var->name, "pm_", 3) || !strncmp(var->name, "bih_", 4))
+				cvar_physepoch++;	//FTESurf Patch 1720: the movement code reads these directly
 			if (var->callback)
 				var->callback(var, latch);
 
@@ -1234,13 +1264,13 @@ Cvar_SetValue
 */
 void Cvar_SetValue (cvar_t *var, float value)
 {
-	char	val[32];
+	char	val[64];	//%f of a large float is up to 47 characters
 	char *e, *p;
 
 //	if (value == (int)value)
 //		sprintf (val, "%i",(int)value);	//make it look nicer.
 //	else
-		sprintf (val, "%f",value);
+		Q_snprintfz (val, sizeof(val), "%f",value);
 	p = strchr(val, '.');
 	if (p)
 	{
@@ -1260,7 +1290,7 @@ void Cvar_ForceSetValue (cvar_t *var, float value)
 //	if (value == (int)value)
 //		sprintf (val, "%i",(int)value);	//make it look nicer.
 //	else
-		sprintf (val, "%g",value);
+		Q_snprintfz (val, sizeof(val), "%g",value);
 	Cvar_ForceSet (var, val);
 }
 
@@ -1298,6 +1328,7 @@ unlinked:
 	if (tbf->name2)
 		AHash_RemoveDataInsensitive(&cvar_hash, tbf->name2, tbf);
 	Z_Free(tbf);
+	memset(cvar_slot, 0, sizeof(cvar_slot));	//FTESurf Patch 2738
 }
 
 /*
@@ -1406,6 +1437,51 @@ qboolean Cvar_Register (cvar_t *variable, const char *groupname)
 	return true;
 }
 
+//FTESurf Patch 2302: descriptions the game code gives its own cvars and console commands (cvar_setdescription).
+//Kept for the life of the process, one copy per text: a command's description is a stored pointer, and the
+//client game code removes and re-registers its commands at every map. Capped, as a server's game code sets them.
+typedef struct keptdesc_s
+{
+	struct keptdesc_s *next;
+	char text[1];
+} keptdesc_t;
+static keptdesc_t *cvar_keptdesc[256];
+static size_t cvar_keptdesc_bytes;
+static unsigned int Cvar_KeptDescHash(const char *text)
+{
+	unsigned int h = 5381;
+	while (*text)
+		h = h * 33 + (unsigned char)*text++;
+	return h & 255;
+}
+const char *Cvar_KeepDescription(const char *text)
+{
+	unsigned int h = Cvar_KeptDescHash(text);
+	size_t len = strlen(text);
+	keptdesc_t *k;
+	for (k = cvar_keptdesc[h]; k; k = k->next)
+		if (!strcmp(k->text, text))
+			return k->text;
+	if (len > 1024 || cvar_keptdesc_bytes + len > 4*1024*1024)
+		return NULL;
+	k = Z_Malloc(sizeof(*k) + len);
+	strcpy(k->text, text);
+	k->next = cvar_keptdesc[h];
+	cvar_keptdesc[h] = k;
+	cvar_keptdesc_bytes += sizeof(*k) + len;
+	return k->text;
+}
+qboolean Cvar_IsKeptDescription(const char *text)
+{
+	keptdesc_t *k;
+	if (!text)
+		return false;
+	for (k = cvar_keptdesc[Cvar_KeptDescHash(text)]; k; k = k->next)
+		if (k->text == text)
+			return true;
+	return false;
+}
+
 cvar_t *Cvar_Get2(const char *name, const char *defaultvalue, int flags, const char *description, const char *group)
 {
 	cvar_t *var;
@@ -1499,6 +1575,45 @@ void Cvar_LockUnsupportedRendererCvar(cvar_t *var, const char *str)
 }
 
 /*
+FTESurf Patch 1641: "I want the values to read correctly live as the server value."
+
+On a remote server the client's own sv_airaccelerate, sv_friction, sv_gravity... are a copy
+nobody uses: the server runs its own, and the client predicts from the keys the server
+publishes in serverinfo (cl_main.c reads them back into movevars; the game's QC republishes
+them on change, and CVAR_SERVERINFO cvars such as sv_maxvelocity and the pm_ ones are
+mirrored by the engine). So typing the name printed a number the game was not using.
+
+This answers "what does the server I am on run" from the same keys the prediction reads, so
+the console and the mover cannot disagree. NULL when there is no remote server to ask:
+disconnected, hosting (a listen server's cvar IS the server's), or the server publishes no
+key of that name. A userinfo cvar is the player's own and a hidden one stays hidden.
+*/
+const char *Cvar_ServerValue (cvar_t *var)
+{
+#ifdef HAVE_CLIENT
+	const char *v;
+	if (!var || cls.state < ca_connected)
+		return NULL;
+	if (var->flags & (CVAR_USERINFO|CVAR_NOUNSAFEEXPAND))
+		return NULL;
+	//a server cvar only: a key that happens to share a client cvar's name (sensitivity,
+	//cl_maxfps) is not that cvar's value
+	if (!(var->flags & CVAR_SERVERINFO) && strncmp(var->name, "sv_", 3) && strncmp(var->name, "pm_", 3))
+		return NULL;
+	if (cls.demoplayback)
+		return NULL;	//a demo's serverinfo is not a server you can be on
+#ifdef HAVE_SERVER
+	if (sv.state != ss_dead)
+		return NULL;	//hosting (loading included): the local cvar IS the server's
+#endif
+	v = InfoBuf_ValueForKey(&cl.serverinfo, var->name);
+	return (v && *v) ? v : NULL;
+#else
+	return NULL;
+#endif
+}
+
+/*
 ============
 Cvar_Command
 
@@ -1530,6 +1645,16 @@ qboolean	Cvar_Command (cvar_t *v, int level)
 // perform a variable print or set
 	if (Cmd_Argc() == 1)
 	{
+		if ((v->flags & CVAR_NOUNSAFEEXPAND) && level >= RESTRICT_INSECURE)
+			return true;	//FTESurf: no secret's value on screen for a server or csqc (as Cmd_ExpandCvar)
+		const char *sval = Cvar_ServerValue(v);	//FTESurf Patch 1641
+		if (sval)
+		{
+			Con_Printf ("\"%s\" is \"%s\" on the server\n", v->name, COM_QuotedString(sval, buffer, sizeof(buffer), true));
+			if (strcmp(sval, v->latched_string ? v->latched_string : v->string))
+				Con_Printf ("^9Your own copy is \"%s\"; it only applies when you host a game.^7\n", COM_QuotedString(v->latched_string ? v->latched_string : v->string, buffer, sizeof(buffer), true));
+			return true;
+		}
 		if (v->latched_string)
 		{
 			if (v->flags & CVAR_MAPLATCH)
@@ -1631,6 +1756,12 @@ qboolean	Cvar_Command (cvar_t *v, int level)
 	Cmd_ExecLevel = 0;//just to try to detect any bugs that could happen from this
 	Cvar_Set (v, str);	//will use all, quote included
 	Cmd_ExecLevel = olev;
+	{	/*FTESurf Patch 1641: typed on a remote server, the set lands on the local copy
+		  and changes nothing in this game. Say so once, from the console only.*/
+		const char *sval = Cvar_ServerValue(v);
+		if (sval && level == RESTRICT_LOCAL && !Cmd_FromGamecode() && !Cmd_IsInsecure())
+			Con_Printf ("^3%s: the server runs \"%s\"; your change only applies when you host a game.^7\n", v->name, COM_QuotedString(sval, buffer, sizeof(buffer), true));
+	}
 	return true;
 }
 
@@ -1826,4 +1957,5 @@ void Cvar_Shutdown(void)
 		Z_Free(grp);
 	}
 	AHash_Cleanup(&cvar_hash);
+	memset(cvar_slot, 0, sizeof(cvar_slot));	//FTESurf Patch 2738
 }

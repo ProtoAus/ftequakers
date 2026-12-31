@@ -85,6 +85,7 @@ typedef struct
 	qboolean	jump_held;	//networked with Z_EXT_PM_TYPE
 	int			jump_msec;	// hack for fixing bunny-hop flickering on non-ZQuake servers
 	vec3_t		gravitydir;	//networked with replacementdeltas
+	pmsourcestate_t	pmsrc;	//FTESurf: never networked; replayed forward by prediction
 } player_state_t;
 
 
@@ -319,7 +320,8 @@ typedef struct
 #define LFLAG_ORTHO			(1<<11)	//sun-style -light
 #define LFLAG_FORCECACHE	(1<<12)	//shadowmap/surfaces should be cached from one frame to the next.
 
-#define LFLAG_INTERNAL		(LFLAG_LIGHTMAP|LFLAG_FLASHBLEND|LFLAG_FORCECACHE)	//these are internal to FTE, and never written to disk (ie: .rtlights files shouldn't contain these)
+#define LFLAG_SOURCE_RT		(1<<13)	//authored Source realtime light
+#define LFLAG_INTERNAL		(LFLAG_LIGHTMAP|LFLAG_FLASHBLEND|LFLAG_FORCECACHE|LFLAG_SOURCE_RT)	//these are internal to FTE, and never written to disk (ie: .rtlights files shouldn't contain these)
 #define LFLAG_DYNAMIC (LFLAG_LIGHTMAP | LFLAG_FLASHBLEND | LFLAG_NORMALMODE)
 
 typedef struct dlight_s
@@ -337,6 +339,7 @@ typedef struct dlight_s
 	float	channelfade[3];
 #ifdef RTLIGHTS
 	vec3_t lightcolourscales; //ambient, diffuse, specular
+	vec3_t sourceattn;	//FTESurf Patch 2189: Source's constant, linear, quadratic falloff (an imported Strata light); 0: 1-d^2/r^2
 #endif
 	float	corona;
 	float	coronascale;
@@ -411,6 +414,7 @@ typedef struct qdownload_s
 	double			ratetime;				//periodically updated
 	int				rate;					//ratebytes/ratetimedelta
 	int				ratebytes;				//updated by download reception code, and cleared when ratetime is bumped
+	double			progresstime;			//FTESurf Patch 1670: when completedbytes last grew (web downloads)
 	unsigned int	flags;
 
 	//chunked downloads uses this
@@ -611,6 +615,7 @@ typedef struct downloadlist_s {
 #define DLLF_BEGUN			(1u<<8)		//server has confirmed that the file exists, is readable, and we've opened a file. should not be set on new requests.
 #define DLLF_ALLOWWEB		(1u<<9)		//failed http downloads should retry but from the game server itself
 #define DLLF_TRYWEB			(1u<<10)	//should be trying to download it from a website...
+#define DLLF_WEBONLY		(1u<<11)	//FTESurf Patch 1670: a menu map download during a local game: the web mirror or nothing
 
 	enum dlfailreason_e failreason;
 	struct downloadlist_s *next;
@@ -639,6 +644,37 @@ typedef struct {
 	float oldframestarttime[FS_COUNT];
 	int oldframe[FS_COUNT];
 	qbyte basebone;
+	//nettest Patch 125: HL bone controllers, carried here so CL_LerpNetFrameState
+	//can hand them to framestate_t alongside the frame data.
+	//
+	//Patch 126 CORRECTS Patch 125's note here, which said these must never be
+	//lerped because blending across a wrap-around (255 -> 0 is one step, not 255)
+	//would make a turret sweep the long way round.  That hazard is real but it
+	//applies ONLY to controllers the model marks as wrapping (type & 0x8000).
+	//Every controller this mod actually drives - the head yaw at -60..60 and the
+	//jaw at 0..45 - is a BOUNDED rotation that HL_CalcBoneAdj already clamps to
+	//the model's own start..end, and those blend perfectly well.  Taking the raw
+	//newest value meant a server-driven head turned in visible steps at the AI
+	//think rate (10Hz) while the body it is attached to interpolated smoothly.
+	//
+	//So both ends are kept and the blend is done in HL_CalcBoneAdj, which is the
+	//only place that can see the per-controller type and skip the wrapping ones.
+	short bonecontrol[5];		//degrees * ES_BONECONTROL_SCALE, newest snapshot
+	short bonecontrol_old[5];	//...and the one before it
+	float bonecontrolstarttime;	//when the newest arrived
+	//nettest Patch 155: the animation playback rate, and the phase bookkeeping
+	//that lets it change mid-sequence without the pose jumping.
+	//
+	//frametime is not simply elapsed*rate, because the rate can change while a
+	//sequence is still playing - HL's tentacle sweeps faster the more recently
+	//it heard something - and rescaling the whole elapsed time
+	//would teleport the pose.  So the clock is rebased on every rate change:
+	//animphase remembers the frametime reached at animphasetime, and playback
+	//continues from there at the new rate.  Continuous by construction.
+	float animrate;					//playback multiplier, 1 = normal
+	float animphase[FS_COUNT];		//frametime reached at animphasetime
+	float animphasetime[FS_COUNT];	//when the phase was last rebased
+	float bonecontroldeltatime;	//how long the previous pair took to arrive
 
 	//intermediate values for origin lerping of stepping things
 	int newsequence;
@@ -720,6 +756,8 @@ struct playerview_s
 	float		maxspeed;
 	vec3_t		simorg;
 	vec3_t		simvel;
+	int		simrampcontact;	// Source prediction: 1 ramp, -1 off ramp, 0 unavailable
+	float	simtopspeed;	// Patch 3045: PMMover_TopSpeed of the player's last tick, 0 where sv_maxspeed says all
 	vec3_t		simangles;
 	float		rollangle;
 	float		hdr_last;
@@ -730,6 +768,16 @@ struct playerview_s
 	vec3_t		oldorigin;		// to track step smoothing
 	float		oldz, extracrouch, crouchspeed; // to track step smoothing
 	qboolean	onground;
+	vec3_t		portaloffset; // predicted rotated-eye correction
+	vec3_t		portalcentre; // local hull, independent of later remote prediction
+	int			portalpmtype;
+	struct {
+		vec3_t offset, origin;
+		double start;
+		int ack, offsetack, player, servercount;
+		float saveseq;
+		qboolean active;
+	} rotatingbrushview; // render reconciliation only; not an input to pmove
 	float		viewheight;
 	int			waterlevel;		//for smartjump
 
@@ -743,9 +791,36 @@ struct playerview_s
 		vec3_t		gravitydir;
 		qboolean	jump_held;
 		int			jump_msec;		// hack for fixing bunny-hop flickering on non-ZQuake servers
+		pmsourcestate_t	pmsrc;		//FTESurf: the Source movement's duck/tick state
+		vec3_t		velocity;		//FTESurf Patch 269c: the velocity this client
+									//PREDICTED for `sequence`.  Belongs in this
+									//struct by its own definition -- under
+									//PEXT2_REPLACEMENTDELTAS the local player's
+									//velocity is not maintained in the acked
+									//playerstate, so it does NOT regenerate from
+									//networked state and has to be carried.  Read
+									//only to build the REPORTED velocity; the mover
+					//still seeds from from.state as delivered.
+		vec3_t		origin;			//FTESurf Patch 335: the origin this client
+									//PREDICTED for `sequence`, kept only so the
+									//ack can be compared against it -- the
+									//snap-back meter (cl_prederror).  Never
+									//read by the mover.
 
 		int			sequence;
+		struct {
+			qboolean valid;
+			int sequence, pmtype, seedseq, phasehit, parts, ticks;
+			float seedcarry;
+		} diag;	// saved with this prediction, never sampled later to explain it
 	} prop;
+
+	// P1151: confirmed practice-return epoch; owned by the normal client lifecycle.
+	struct {
+		int owner, userid;
+		int request, completed, seedframe;
+		int minack; // prediction must never seed or replay below this command
+	} source_return;
 
 #ifdef Q2CLIENT
 	float forcefov;
@@ -869,6 +944,12 @@ typedef struct
 // sentcmds[cl.netchan.outgoing_sequence & UPDATE_MASK] = cmd
 	outframe_t	outframes[UPDATE_BACKUP];	//user inputs (cl.ackedmovesequence+1 to cl.movesequence are still pending)
 	inframe_t	inframes[UPDATE_BACKUP];	//server state (cl.validsequence is the most recent set)
+	// P924: authoritative phases outlive the latest stat while replay seeds an older snapshot.
+	struct {
+		unsigned int sequence, owner;
+		float carry;
+		qboolean valid;
+	} sourcephase[MAX_SPLITS][UPDATE_BACKUP];
 	lerpents_t	*lerpents;
 	int			maxlerpents;	//number of slots allocated.
 	int			lerpentssequence;
@@ -1075,6 +1156,7 @@ extern	cvar_t	cl_backspeed;
 extern	cvar_t	cl_sidespeed;
 
 extern	cvar_t	cl_movespeedkey;
+extern	cvar_t	in_speedbutton;	//FTESurf
 
 extern	cvar_t	cl_yawspeed;
 extern	cvar_t	cl_pitchspeed;
@@ -1152,6 +1234,14 @@ extern	qboolean	nomaster;
 // cl_main
 //
 void CL_InitDlights(void);
+//FTESurf Patch 417: client/cl_receipt.c -- the run-signing key, `rec_sign` and
+//the primitive's own selftest.  Registers commands only; the key is made lazily
+//at the first signature, so an install that never plays a ranked run never has one.
+void CL_Receipt_Init(void);
+//FTESurf Patch 418: forget any evidence file armed for the server we are leaving.
+void CL_Receipt_Disarm(void);
+//P774: cancel an expired/revoked HTTP journal before pumping HTTP.
+void CL_Receipt_Think(void);
 void CL_FreeDlights(void);
 dlight_t *CL_AllocDlight (int key);	//allocates or reuses the light with the specified key index
 dlight_t *CL_AllocDlightOrg (int keyidx, vec3_t keyorg); //reuses the light at the specified origin...
@@ -1183,6 +1273,7 @@ void CL_ConnectionlessPacket (void);
 qboolean CL_DemoBehind(void);
 void CL_SaveInfo(vfsfile_t *f);
 void CL_SetInfo (int pnum, const char *key, const char *value);
+float CL_NoclipSmoothTau(void);	//FTESurf Patch 2301: cl_input.c, the smooth-noclip constant this client predicts with
 void CL_SetInfoBlob (int pnum, const char *key, const char *value, size_t valuesize);
 
 char *CL_TryingToConnect(void);
@@ -1233,12 +1324,25 @@ extern unsigned int cl_maxstris;
 */	} while(0)
 
 //nettest: persistent lit decals (cl_ents.c) — clip once + cache, re-emit cheaply each frame.
-int CL_AddPersistentDecal(const char *shadername, const vec3_t origin, const vec3_t up, const vec3_t side, const vec3_t rgb, float alpha, float aspect, float lifetime);
+#define PDC_SOURCE	1	//FTESurf Patch 772: also displacements and brush entities, as a Source decal
+#define PDC_SOURCESIZE	2	//FTESurf Patch 1721: the shader's decalsize sets the footprint (side keeps only its direction)
+#define PDC_TEXTURE_READY 4	//don't emit a placeholder while the material texture is loading
+#define PDC_NO_LIGHTMAP 8	//modulate the already-lit wall; no lightmap vertex data or page splits
+void CL_PersistentDecals_PortalView(qboolean otherplace);	//FTESurf Patch 772: a recursive view drew scene tris (r_surf.c); P1698: a portal, not a water capture
+int CL_AddPersistentDecal(const char *shadername, const vec3_t origin, const vec3_t up, const vec3_t side, const vec3_t rgb, float alpha, float aspect, float lifetime, const float *texrange, unsigned int clipflags);
+qboolean CL_PersistentDecalAlive(int handle);
+void CL_KeepPersistentDecal(int handle);
 void CL_RemovePersistentDecal(int handle);
 void CL_UpdatePersistentDecal(int handle, const vec3_t rgb, float alpha);
-void CL_EmitPersistentDecals(void);	//called from the world draw (r_surf.c) before BE_DrawWorld
+void CL_EmitPersistentDecals(const qbyte *vis, const int *areas);	//FTESurf Patch 1698: vis/areas cull on Source maps (NULL: none)	//called from the world draw (r_surf.c) before BE_DrawWorld
 void CL_WipePersistentDecals(void);	//called from CL_ClearState
 void CL_PersistentDecals_Restarted(void);	//called on renderer restart (renderer.c) -> re-clip all next emit
+qboolean CL_WorldMesh_Set(const char *shadername, const float *verts, const int *tris, unsigned int numsurfs, unsigned int numverts);	//FTESurf Patch 2717
+qboolean CL_WorldMesh_Draw(float reach);
+void CL_WorldMesh_Report(unsigned int *drawn, unsigned int *offered);
+void CL_WorldMesh_Purge(void);	//R_Clutter_Purge
+void CL_WorldMesh_Free(void);	//CL_ClearState
+void CL_WorldMesh_Emit(struct batch_s **batches);	//BE_GenModelBatches
 
 extern char emodel_name[], pmodel_name[], prespawn_name[], modellist_name[], soundlist_name[];
 
@@ -1263,9 +1367,39 @@ extern 	kbutton_t 	in_strafe;
 extern 	kbutton_t 	in_speed;
 
 extern	float in_sensitivityscale;
+/*FTESurf Patch 301: the raw-input GRANT, as opposed to the in_rawinput* cvars, which are
+  the request.  -1 means the platform backend does not report it; 0 means raw input ran and
+  bound nothing (so the legacy OS-summed path is live).  Maintained by in_win.c, declared in
+  in_generic.c -- see the essay there.*/
+extern	int in_rawmice_live;
+extern	int in_rawkbd_live;
+extern	int in_raw_injected;	/*Patch 306: WM_INPUT reports with NO device handle -- synthesized input, rejected*/
+extern	int in_raw_unenum;		/*Patch 306: ...and reports from a real device raw input refused (Patch 2289: no longer a late-plugged one)*/
+extern	int in_raw_legacybtn;	/*Patch 307: legacy mouse buttons ACCEPTED with no raw corroboration -- these DID reach the game*/
+extern	int in_raw_touchpad;	/*Patch 468: handle-less reports ACCEPTED on a precision touchpad's say-so -- these DID reach the game*/
+extern	int in_raw_padreports;	/*Patch 468: reports from the digitizer collection -- what armed the window*/
+extern	int in_raw_padrelease;	/*Patch 468: releases of pad-pressed buttons admitted outside the window, stripped to that*/
+extern	int in_rawpads_live;	/*Patch 468: precision touchpad digitizer collections raw input bound (-1 not reported)*/
+extern	int in_raw_padoff;		/*Patch 2289: handle-less reports refused inside the touchpad window (the touchpad off, or their motion while a present mouse has moved) -- counted apart from injected*/
+extern	int in_rawpath_live;	/*Patch 2289: the backend's raw mouse path is available (1/0), -1 = publish in_rawmice_live instead*/
+void IN_DeviceChange(qboolean added, const char *type, unsigned int devid, int count, const char *name);	/*Patch 2289: 'dev+'/'dev-'*/
+extern	int in_raw_nolegacy_live;	/*Patch 307: whether legacy mouse messages are ACTUALLY suppressed right now (-1 unknown)*/
+extern	int in_raw_legacykey;	/*Patch 1424: legacy key presses no real raw keyboard report corroborated -- these DID reach the game*/
+extern	int in_raw_kbdnohandle;	/*Patch 1424: handle-less raw keyboard reports seen while observing (SendInput leaves these)*/
+#define IN_KEYTIME_BUCKETS 8	/*Patch 1594: <0.5, <1, <2, <5, <10, <20, <50, <=100 ms.  FIXED: `keytimes` is 8+8+1 fields
+				  then appended ones; changing this would shift readers' fields without a fault*/
+extern	int in_raw_keytime[2][IN_KEYTIME_BUCKETS];	/*Patch 1594: legacy press [0] / release [1] after or before the raw one*/
+extern	int in_raw_keyupalone;	/*Patch 1594: legacy releases no real keyboard's raw release met within RAWKEY_WINDOW*/
+extern	int in_raw_keylegfirst[2];	/*Patch 1594: matched presses / releases whose legacy message came first*/
+extern	int in_raw_keyrawalone;	/*Patch 1594: raw presses no legacy press met (hotkeys, the game's own blocked keys, IMEs)*/
+extern	int in_rawkbd_observe;	/*Patch 1424: observe-only raw keyboard live (1), not (0), raw input never initialised or backend silent (-1)*/
+extern	int in_rawkbd_observechanges;	/*Patch 1424: transitions of the above, so the journal can mark a gap even when it ends where it began*/
 
 void CL_MakeActive(char *gamename);
 void CL_UpdateWindowTitle(void);
+void CL_Discord_Init(void);	//FTESurf Patch 1691, cl_discord.c
+void CL_Discord_Frame(void);
+void CL_Discord_Shutdown(void);
 
 #ifdef QUAKESTATS
 const char *IN_GetPreselectedViewmodelName(unsigned int pnum);
@@ -1274,8 +1408,15 @@ qboolean IN_DrawWeaponWheel(int pnum);
 qboolean IN_WeaponWheelIsShown(void);	//to decide when the game should be auto-paused.
 #endif
 void CL_InitInput (void);
+void CL_ScriptLapse(void);
+void CL_ScriptLapseSync(void);	/*FTESurf Patch 1646 (cl_input.c)*/
+void CL_PadInput(void);			/*FTESurf Patch 1694 (cl_input.c)*/
+void CL_PadInputSync(void);
+void CL_DirectPress(const char *bind, int key, int level);
 void CL_SendCmd (double frametime, qboolean mainloop);
 void CL_SendMove (usercmd_t *cmd);
+void CL_AngleHistoryFollow(int plnum, const vec3_t before);	//FTESurf Patch 396
+float CL_SignedAngle (float angle);
 #ifdef NQPROT
 void CL_ParseTEnt (qboolean nqprot);
 #else
@@ -1330,6 +1471,10 @@ void Key_GetBindMap(int *bindmaps);
 void Key_SetBindMap(int *bindmaps);
 
 void CL_UseIndepPhysics(qboolean allow);
+float CL_MaxFPSFloor(float fps);	//FTESurf Patch 1472
+qboolean CL_TickInputActive(void);	//FTESurf Patch 2275
+qboolean CL_TickInputAllowed(void);	//FTESurf Patch 2280
+extern qboolean cl_tickclean;		//FTESurf Patch 2280: this frame was paced with no carry (cl_main.c)
 extern qboolean runningindepphys;
 qboolean CL_AllowIndependantSendCmd(qboolean allow);	//returns previous state.
 
@@ -1343,6 +1488,7 @@ int CL_RemoveClientCommands(char *command);
 // cl_demo.c
 //
 void CL_StopPlayback (void);
+double CL_DemoFileFraction(void);
 qboolean CL_GetDemoMessage (void);
 void CL_WriteDemoCmd (usercmd_t *pcmd);
 void CL_Demo_ClientCommand(char *commandtext);	//for QTV.
@@ -1393,6 +1539,15 @@ void CL_ParseQTVFile(vfsfile_t *f, const char *fname, qtvfile_t *result);
 #define NET_TIMINGSMASK 255
 extern float	packet_latency[NET_TIMINGS];
 int CL_CalcNet (float scale);
+void CL_NetGraph_Packet(void);	//FTESurf Patch 1901
+void CL_NetGraph_Choke(int count);
+qboolean CL_NetCapture_Active(void);
+void CL_NetCapture_Clear(void);
+void CL_NetCapture_Choke(unsigned int count);
+void CL_NetCapture_Packet(void);
+void CL_NetCapture_Frame(double now, qboolean idle);
+void CL_NetCapture_Prediction(double now, double elapsed);
+const char *CL_NetCapture_Query(int action);
 void CL_CalcNet2 (float *pings, float *pings_min, float *pings_max, float *pingms_stddev, float *pingfr, int *pingfr_min, int *pingfr_max, float *dropped, float *choked, float *invalid);
 void CL_ClearParseState(void);
 void CL_Parse_Disconnected(void);
@@ -1408,6 +1563,7 @@ void CL_ShowTrafficUsage(float x, float y);
 void CL_NewTranslation (int slot);
 
 int CL_IsDownloading(const char *localname);
+qboolean CL_MapDownloadHolds(const char *level);	//FTESurf Patch 1670: SV_Map_f's refusal
 qboolean CL_CheckDLFile(const char *filename);
 qboolean CL_CheckOrEnqueDownloadFile (const char *filename, const char *localname, unsigned int flags);
 qboolean CL_EnqueDownload(const char *filename, const char *localname, unsigned int flags);
@@ -1423,6 +1579,9 @@ void Sound_CheckDownload(const char *s); /*checkorenqueue a sound file*/
 qboolean CL_IsUploading(void);
 void CL_NextUpload(void);
 void CL_StartUpload (qbyte *data, int size);
+//FTESurf Patch 418: the run evidence, from the file the gamecode armed.  See
+//the essay above it in cl_parse.c for why the QuakeWorld `-fileul` gate is gone.
+qboolean CL_StartUploadFile(const char *filename, int maxsize);
 void CL_StopUpload(void);
 
 qboolean CL_CheckBaselines (int size);
@@ -1442,6 +1601,7 @@ void V_SetContentsColor (int contents);
 void V_CalcRefdef (playerview_t *pv);
 void V_ClearRefdef(playerview_t *pv);
 void V_ApplyRefdef(void);
+qboolean V_SurfCameraAllowed(playerview_t *pv);
 void V_CalcGunPositionAngle (playerview_t *pv, float bob);
 float V_CalcBob (playerview_t *pv, qboolean queryold);
 void DropPunchAngle (playerview_t *pv);
@@ -1487,11 +1647,15 @@ void CLQW_ParsePacketEntities (qboolean delta);
 void CLFTE_ParseEntities (void);
 void CLFTE_ParseBaseline(entity_state_t *es, qboolean numberisimportant);
 void CL_SetSolidEntities (void);
+void CL_PortalFieldsReset (void);	//FTESurf Patch 1905: cl_ents.c, from CSQC_Shutdown
 void CLQW_ParsePlayerinfo (void);
 void CL_ParseClientPersist(void);
 //these last ones are needed for csqc handling of engine-bound ents.
 void CL_ClearEntityLists(void);
 void CL_FreeVisEdicts(void);
+//FTESurf Patch 270: received-delta counters, for the CSQC getdeltacount builtin.
+void CL_ClearDeltaCounts(void);
+unsigned int CL_GetDeltaCount(unsigned int modelindex);
 void CL_LinkViewModel(void);
 void CL_LinkPlayers (void);
 void CL_LinkPacketEntities (void);
@@ -1504,14 +1668,19 @@ qboolean CL_MayLerp(void);
 //
 #ifdef CSQC_DAT
 qboolean CSQC_Inited(void);
+qboolean CSQC_SetProfiling(qboolean on);	//FTESurf Patch 800: false while QC is running
+void CSQC_EnumProfile(void (*cb)(void *ctx, const char *func, const char *file, double selfus, double totalus), void *ctx);
+void CSQC_PrewarmGC(void);	//FTESurf Patch 1451
 void	 CSQC_RendererRestarted(qboolean initing);
 qboolean CSQC_UnconnectedOkay(qboolean inprinciple);
 qboolean CSQC_UnconnectedInit(void);
 qboolean CSQC_CheckDownload(const char *name, unsigned int checksum, size_t checksize);	//reports whether we already have a usable csprogs.dat
 qboolean CSQC_Init (qboolean anycsqc, const char *csprogsname, unsigned int checksum, size_t progssize);
+const char *CSQC_FailReason(void);	//ftesurf (P282): why the last CSQC_Init returned false, for the caller that knows the consequence
 qboolean CSQC_ConsoleLink(char *text, char *info);
 void	 CSQC_RegisterCvarsAndThings(void);
-qboolean CSQC_SetupToRenderPortal(int entnum);
+struct plane_s;
+qboolean CSQC_SetupToRenderPortal(int entnum, struct plane_s *exitclip);
 qboolean CSQC_DrawView(void);
 qboolean CSQC_DrawHud(playerview_t *pv);
 qboolean CSQC_DrawScores(playerview_t *pv);
@@ -1527,10 +1696,24 @@ void	 CSQC_ServerInfoChanged(void);
 void	 CSQC_PlayerInfoChanged(int player);
 qboolean CSQC_Parse_Damage(int seat, float save, float take, vec3_t source);
 qboolean CSQC_Parse_SetAngles(int seat, vec3_t newangles, qboolean wasdelta);
+//FTESurf Patch 335: per-predicted-usercmd CSQC trigger hook.
+void	 CSQC_PredictPlayerMove(int seat, const usercmd_t *cmd, const float *preorigin, float offsetmsec, qboolean preground);
+void	 CSQC_PredictPortalAngles(int seat, const usercmd_t *cmd);
+void	 CSQC_PortalView(playerview_t *pv);
+int      CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec);
+qboolean CSQC_PredictsHeld(void);	//FTESurf Patch 754
+void	 CSQC_PredictConsumeBaseVel(int seat, int sequence, qboolean restoreprevious);
+void     CSQC_PredictSaveBaseVel(int seat, int sequence);
+void	 CSQC_PredictBaseVelFlush(void);
+void     CSQC_PredictBaseVelResetSeat(int seat);
+void	 CSQC_PredictAngleCorrect(int seat, vec3_t delta);
+void	 CSQC_PredictAngleFlush(int seat);
+qboolean CSQC_PredictAngleAbsolute(int seat, vec3_t ang);	//FTESurf Patch 396: may redirect ang to a newer predicted snap
 void	 CSQC_Input_Frame(int seat, usercmd_t *cmd);
 void	 CSQC_WorldLoaded(void);
 qboolean CSQC_ParseTempEntity(void);
 qboolean CSQC_ConsoleCommand(int seat, const char *cmd);
+qboolean CSQC_ChatSay(qboolean team, const char *args);
 qboolean CSQC_KeyPress(int key, int unicode, qboolean down, unsigned int devid);
 qboolean CSQC_MouseMove(float xdelta, float ydelta, unsigned int devid);
 qboolean CSQC_MousePosition(float xabs, float yabs, unsigned int devid);
@@ -1553,6 +1736,18 @@ void	 CSQC_CvarChanged(cvar_t *var);
 #define CSQC_UnconnectedInit() false
 #define CSQC_UseGamecodeLoadingScreen() false
 #define CSQC_Parse_SetAngles(seat,newangles,wasdelta) false
+#define CSQC_PredictPlayerMove(seat,cmd,preorigin,offsetmsec,preground)
+#define CSQC_PredictPortalAngles(seat,cmd)
+#define CSQC_PortalView(pv)
+#define CSQC_PredictPlayerPreMove(seat,cmd,offsetmsec) 0
+#define CSQC_PredictsHeld() false
+#define CSQC_PredictConsumeBaseVel(seat,sequence,restoreprevious)
+#define CSQC_PredictSaveBaseVel(seat,sequence)
+#define CSQC_PredictBaseVelFlush()
+#define CSQC_PredictBaseVelResetSeat(seat)
+#define CSQC_PredictAngleCorrect(seat,delta)
+#define CSQC_PredictAngleFlush(seat)
+#define CSQC_PredictAngleAbsolute(seat,ang) true
 #define CSQC_ServerInfoChanged()
 #define CSQC_PlayerInfoChanged(player)
 #endif
@@ -1561,7 +1756,13 @@ void	 CSQC_CvarChanged(cvar_t *var);
 // cl_pred.c
 //
 void CL_InitPrediction (void);
+qboolean CL_SourcePracticePredictReset(int seat, float request, float seedframe);
+void CL_CacheSourcePhase(int seat, const char *text); // P924: packet-time phase history
+qboolean CL_GetSourcePracticeViewOffset(const playerview_t *pv, vec3_t out, float *viewheight); // camera-only paired feet/eye
+void CL_ApplyRotatingBrushView(playerview_t *pv, vec3_t eye);
 void CL_PredictMove (void);
+extern qboolean cl_predground[MAX_SPLITS];	//cl_pred.c, Patch 2803
+void CL_PropRingClear (void);	//FTESurf P2313
 void CL_PredictUsercmd (int seat, int entnum, player_state_t *from, player_state_t *to, usercmd_t *u);
 #ifdef Q2CLIENT
 void CLQ2_CheckPredictionError (void);

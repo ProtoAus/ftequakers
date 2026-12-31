@@ -34,7 +34,54 @@ STRIP?=strip
 STRIPFLAGS?=--strip-unneeded --remove-section=.comment
 
 VISIBILITY_FLAGS=-fvisibility=hidden	#just assume this for sanities sake. disable only for compilers that error.
+ifeq ($(FTE_TARGET),linux_arm64)
+#FTESurf Patch 2770: the only arm64 machine is the lobbies' RK3588S (four Cortex-A76, four A55). -O2 for it does the same
+#work in 11-15% fewer cycles than -Os for any ARM; -O3 was no better. nofp16: GCC widens float math to half's rules
+#(FLT_EVAL_METHOD 16) with it, which sv_held_clock.c refuses. Movement stays bit-identical (-ffp-contract below).
+CPUOPTIMIZATIONS=-O2 -mcpu=cortex-a76.cortex-a55+nofp16
+HL2_RELEASE_OPT ?= $(CPUOPTIMIZATIONS)
+else ifneq (,$(filter linux64 win64,$(FTE_TARGET)))
+#FTESurf Patch 2769: 3 to 4% less time a frame than -Os (which copies small structs with rep movs, 30 cycles each), 2 MB more.
+#No strict aliasing: the engine reads floats as ints and packets as structs through cast pointers all over.
+CPUOPTIMIZATIONS=-O2 -fno-strict-aliasing
+else
 CPUOPTIMIZATIONS=-Os
+endif
+
+#FTESurf Patch 324: DO NOT REMOVE THIS, AND DO NOT ASSUME IT IS A MICRO-OPTIMISATION.
+#
+#GCC's default in gnu mode is -ffp-contract=fast, i.e. `a*b+c` MAY fuse into a
+#single FMA and round once instead of twice.  That default is not symmetric
+#between the two targets this game ships on: AArch64 has FMADD/FMSUB in its
+#MANDATORY base FP ISA and fuses at -O1+, while baseline x86-64 is SSE2 with no
+#FMA instruction at all and cannot.  So the SAME SOURCE at the SAME -O produces
+#different arithmetic on the Pi and on a Windows client -- and the engine's hot
+#paths are made of exactly the contractable shape: DotProduct (mathlib.h:72) is
+#a*b+c*d+e*f and appears in every plane distance in com_bih.c's trace and 48
+#times in the player's movement.
+#
+#MEASURED on the Pi, same source, same machine, this flag the ONLY difference
+#(`pm_dettest` on bhop_eazy, engine patch 323):
+#
+#            with -ffp-contract=off      without (the old default)
+#  trace     f7958b04dbcd1008            2cf4b709c5eb929f
+#  mover     b4d8e3a39a1fcdb8            c625b345aa4b712d
+#
+#and the left column is what a Windows client computes.  So before this line
+#existed, every lobby server on the Pi was simulating movement with different
+#arithmetic from every client predicting it -- continuously, on every map.
+#
+#Patch 322 measured that and Patch 323 closed the other half of it, but the flag
+#itself was passed BY HAND on the command line for those experiments and existed
+#nowhere in the tree, so no shipping build ever carried it.  It goes in
+#BASE_CFLAGS below rather than RELEASE_CFLAGS because BASE_CFLAGS is the one
+#variable that reaches BOTH binaries: the engine via ALL_CFLAGS, and the hl2
+#plugin via the BASE_CFLAGS= that plugins-rel/plugins-dbg forward -- and the
+#plugin is where the VBSP brush bevels and the .phy hull winding are computed,
+#i.e. the collision geometry the engine then traces.  A debug build gets it too,
+#deliberately: a determinism flag that only applies to one configuration is a
+#flag you cannot test with.
+FPDETERMINISM=-ffp-contract=off
 
 COMPILE_SYS:=$(shell uname -o 2>&1)
 
@@ -61,9 +108,10 @@ ifeq ($(SVNREVISION),)
 #    endif
     ifeq (,$(SVN_VERSION))
         #try to get git version info instead. this usually uses git-count-hash[-dirty] format
-        SVN_VERSION:=$(shell test -d $(BASE_DIR)/../.git && cd $(BASE_DIR) && echo $$((`git rev-list HEAD --count` + 29)))
-        GIT_VERSION:=$(shell test -d $(BASE_DIR)/../.git && cd $(BASE_DIR) && git describe --long --always --dirty)
-        SVN_DATE:=$(shell test -d $(BASE_DIR)/../.git && git log -1 --format=%cs $(BASE_DIR))
+        # git worktrees use a .git FILE; ask git rather than testing its storage layout.
+        SVN_VERSION:=$(shell cd $(BASE_DIR) && git rev-parse --git-dir >/dev/null 2>&1 && echo $$((`git rev-list HEAD --count` + 29)))
+        GIT_VERSION:=$(shell cd $(BASE_DIR) && git describe --long --always --dirty 2>/dev/null)
+        SVN_DATE:=$(shell cd $(BASE_DIR) && git log -1 --format=%cs . 2>/dev/null)
         ifneq (,$(SVN_VERSION))
             #make sure its prefixed with something specific. we use versions for versioning, which will confuse the update mechanism if they're inconsistent - like random hashses that have no implied ordering...
             SVN_VERSION:=git-$(SVN_VERSION)-$(GIT_VERSION)
@@ -661,7 +709,7 @@ endif
 SDL_INCLUDES=
 #-I$(LIBS_DIR)/sdl/include -I/usr/include/SDL -I$(LIBS_DIR)/sdl/include/SDL
 BASE_INCLUDES=-I$(CLIENT_DIR) -I$(SERVER_DIR) -I$(COMMON_DIR) -I$(GL_DIR) -I$(D3D_DIR) -I$(PROGS_DIR) -I. 
-BASE_CFLAGS=$(WARNINGFLAGS) $(GNUC_FUNCS) $(BASE_INCLUDES) -I$(LIBS_DIR)/dxsdk9/include -I$(LIBS_DIR)/dxsdk7/include $(SDL_INCLUDES) $(SVNREVISION)
+BASE_CFLAGS=$(WARNINGFLAGS) $(GNUC_FUNCS) $(FPDETERMINISM) $(BASE_INCLUDES) -I$(LIBS_DIR)/dxsdk9/include -I$(LIBS_DIR)/dxsdk7/include $(SDL_INCLUDES) $(SVNREVISION)
 CLIENT_ONLY_CFLAGS=-DCLIENTONLY
 SERVER_ONLY_CFLAGS=-DSERVERONLY
 JOINT_CFLAGS=
@@ -746,11 +794,14 @@ CLIENT_OBJS = \
 	clq2_ents.o	\
 	cl_input.o	\
 	in_generic.o	\
+	cl_receipt.o	\
+	ed25519.o	\
 	cl_main.o	\
 	cl_parse.o	\
 	cl_pred.o	\
 	cl_tent.o	\
 	cl_cam.o	\
+	cl_discord.o	\
 	cl_screen.o	\
 	pr_clcmd.o	\
 	cl_ignore.o \
@@ -782,6 +833,9 @@ CLIENT_OBJS = \
 	snd_dma.o	\
 	snd_mem.o	\
 	snd_mix.o	\
+	snd_vis.o	\
+	snd_flac.o	\
+	snd_minimp3.o	\
 	snd_mp3.o	\
 	snd_ov.o	\
 	valid.o	\
@@ -796,12 +850,15 @@ CLIENT_OBJS = \
 
 VKQUAKE_OBJS =		\
 	vk_init.o	\
-	vk_backend.o
+	vk_backend.o	\
+	vk_fsr3.o	\
+	vk_fsr4.o
 
 GLQUAKE_OBJS =		\
 	gl_draw.o		\
 	gl_backend.o		\
 	gl_rmain.o		\
+	gl_latewarp2.o	\
 	gl_rmisc.o		\
 	gl_rsurf.o		\
 	gl_screen.o		\
@@ -831,7 +888,8 @@ D3DGL_OBJS =		\
 	gl_warp.o	\
 	ltface.o	\
 	r_surf.o	\
-	r_2d.o
+	r_2d.o	\
+	r_latewarp.o
 
 MP3_OBJS =			\
 	fixed.o		\
@@ -876,6 +934,13 @@ SERVER_OBJS = 		\
 	sv_ents.o 		\
 	sv_send.o 		\
 	sv_user.o		\
+	sv_held_coverage.o	\
+	sv_held_clock.o		\
+	sv_held_ledger.o		\
+	sv_held_initial.o	\
+	sv_held_replay.o		\
+	sv_held_file.o		\
+	sv_held_session.o	\
 	sv_sql.o		\
 	sv_mvd.o		\
 	sv_ccmds.o 		\
@@ -976,6 +1041,23 @@ COMMON_OBJS = \
 	sv_move.o 		\
 	pmove.o		\
 	pmovetst.o		\
+		pm_player.o \
+		pm_player_test.o \
+		pm_ag.o \
+		pm_ag_world.o \
+		mover_crouch.o \
+		mover_eye.o \
+		mover_floor.o \
+		mover_forces.o \
+		mover_jump.o \
+		mover_keys.o \
+		mover_fly.o \
+		mover_ladder.o \
+		mover_swim.o \
+		mover_tick.o \
+		mover_travel.o \
+		pm_mover.o \
+		pm_mover_test.o \
 	iwebiface.o		\
 	translate.o		\
 	plugin.o		\
@@ -1445,6 +1527,14 @@ ifeq ($(findstring msvc,$(FTE_TARGET)),msvc)
 	SERVERLDDEPS=
 
 	#override various flags that expected gcc.
+	#FTESurf Patch 324: /fp:fast is contraction AND reassociation, i.e. the
+	#opposite of $(FPDETERMINISM) above, and this branch re-assigns BASE_CFLAGS
+	#below so it does not inherit it either.  Left alone ON PURPOSE: msvc32/64
+	#is neither of the two targets this game ships (mingw x86-64 and gcc
+	#aarch64), and swapping it for /fp:precise is a behaviour change nobody here
+	#can test.  But anyone building the Phase 3 re-simulation verifier with cl
+	#must fix this first -- a verifier that rounds differently from the server
+	#is worse than no verifier.
 	DEBUG_CFLAGS = -Od $(CPUOPTIMIZATIONS) /fp:fast
 	RELEASE_CFLAGS = -O2 -Gy -GS- $(CPUOPTIMIZATIONS) /fp:fast
 	RELEASE_LDFLAGS = /LTCG
@@ -1677,7 +1767,7 @@ ifneq (,$(findstring linux,$(FTE_TARGET)))
 	
 	QCC_DIR=linqcc$(BITS)
 
-	GLCL_OBJS=$(GL_OBJS) $(D3DGL_OBJS) $(GLQUAKE_OBJS) gl_vidlinuxglx.o gl_vidwayland.o gl_videgl.o snd_pulse.o snd_alsa.o snd_linux.o snd_sdl.o cd_linux.o sys_linux.o sys_linux_threads.o
+	GLCL_OBJS=$(GL_OBJS) $(D3DGL_OBJS) $(GLQUAKE_OBJS) gl_vidlinuxglx.o gl_vidwayland.o in_evdev.o gl_videgl.o snd_pulse.o snd_alsa.o snd_linux.o snd_sdl.o cd_linux.o sys_linux.o sys_linux_threads.o
 	GL_EXE_NAME=../$(EXE_NAME)-gl$(BITS)
 	GLCL_EXE_NAME=../$(EXE_NAME)-glcl$(BITS)
 	GL_LDFLAGS=$(GLLDFLAGS) $(XLDFLAGS)
@@ -1685,7 +1775,7 @@ ifneq (,$(findstring linux,$(FTE_TARGET)))
 	GLB_DIR=gl_linux$(BITS)
 	GLCL_DIR=glcl_linux$(BITS)
 
-	VKCL_OBJS=$(GL_OBJS) $(D3DGL_OBJS) $(GLQUAKE_OBJS) gl_vidlinuxglx.o gl_vidwayland.o gl_videgl.o snd_pulse.o snd_alsa.o snd_linux.o snd_sdl.o cd_linux.o sys_linux.o sys_linux_threads.o
+	VKCL_OBJS=$(GL_OBJS) $(D3DGL_OBJS) $(GLQUAKE_OBJS) gl_vidlinuxglx.o gl_vidwayland.o in_evdev.o gl_videgl.o snd_pulse.o snd_alsa.o snd_linux.o snd_sdl.o cd_linux.o sys_linux.o sys_linux_threads.o
 	VK_EXE_NAME=../$(EXE_NAME)-vk$(BITS)
 	VKCL_EXE_NAME=../$(EXE_NAME)-vkcl$(BITS)
 	VK_LDFLAGS=$(GLLDFLAGS) $(XLDFLAGS)
@@ -1693,7 +1783,7 @@ ifneq (,$(findstring linux,$(FTE_TARGET)))
 	VKB_DIR=vk_linux$(BITS)
 	VKCL_DIR=vkcl_linux$(BITS)
 
-	MCL_OBJS=$(D3DGL_OBJS) $(GLQUAKE_OBJS) $(SOFTWARE_OBJS) gl_vidlinuxglx.o gl_vidwayland.o gl_videgl.o snd_linux.o snd_sdl.o snd_pulse.o snd_alsa.o cd_linux.o sys_linux.o sys_linux_threads.o
+	MCL_OBJS=$(D3DGL_OBJS) $(GLQUAKE_OBJS) $(SOFTWARE_OBJS) gl_vidlinuxglx.o gl_vidwayland.o in_evdev.o gl_videgl.o snd_linux.o snd_sdl.o snd_pulse.o snd_alsa.o cd_linux.o sys_linux.o sys_linux_threads.o
 	M_EXE_NAME=../$(EXE_NAME)$(BITS)
 	MCL_EXE_NAME=../$(EXE_NAME)-cl$(BITS)
 	M_LDFLAGS=$(GL_LDFLAGS)
@@ -2003,7 +2093,9 @@ $(OUT_DIR)/fteqcc.o : fteqcc.rc
 #	sed 's,\($*\)\.o[ :]*,\1.o $@ : ,g' < $@.$$$$ > $@; \
 #	rm -f $@.$$$$
 
-$(OUT_DIR)/%.o $(OUT_DIR)/%.d : %.c
+# The dependency recipe below writes $@.d (foo.o.d), not foo.d. A phantom
+# %.d peer makes GNU make warn for every newly introduced C translation unit.
+$(OUT_DIR)/%.o : %.c
 ifneq ($(DEPCC),)
 	@-set -e; rm -f $@.d; \
 	 $(DEPCC) -MM $(ALL_CFLAGS) $< > $@.d.$$$$; \
@@ -2013,7 +2105,7 @@ ifneq ($(DEPCC),)
 endif
 	$(DO_CC) -I$(OUT_DIR)
 
-$(OUT_DIR)/%.o $(OUT_DIR)/%.d : %.cpp
+$(OUT_DIR)/%.o : %.cpp
 ifneq ($(DEPCXX),)
 	@-set -e; rm -f $@.d; \
 	$(DEPCXX) -MM $(ALL_CXXFLAGS) $< > $@.d.$$$$; \
@@ -2210,10 +2302,30 @@ mingl-dbg:
 mingl-profile:
 	@$(MAKE) mingl-tmp TYPE=_cl-profile OUT_DIR="$(PROFILE_DIR)/$(NCDIRPREFIX)$(MINGL_DIR)"
 
+# The shipped x64 multipurpose clients carry Box3D in their existing executable.
+# No extra DLL/SO, external build tree, SDK or network access; sv-* stays unchanged.
+ifneq (,$(filter linux64 win64,$(FTE_TARGET)))
+BOX3D_DIR := $(BASE_DIR)/thirdparty/box3d
+BOX3D_FILES := aabb arena_allocator bitset block_allocator body broad_phase capsule compound \
+	constraint_graph contact contact_solver convex_manifold core distance distance_joint \
+	dynamic_tree height_field hull id_pool island joint manifold math_functions mesh mesh_contact \
+	motor_joint mover parallel_for parallel_joint physics_world prismatic_joint recording recording_replay \
+	revolute_joint scheduler sensor shape simd solver solver_set sphere spherical_joint \
+	table timer triangle_manifold types weld_joint wheel_joint world_snapshot
+M_BOX3D_OBJS := $(addprefix box3d_,$(addsuffix .o,$(BOX3D_FILES)))
+M_BOX3D_CFLAGS := -DSTATIC_BOX3D -I$(BOX3D_DIR)/include
+
+ifneq ($(OUT_DIR),)
+$(OUT_DIR)/box3d_%.o: $(BOX3D_DIR)/src/%.c $(BASE_DIR)/Makefile
+	$(DO_ECHO) $(CC) $(ARCH_CFLAGS) $(CPUOPTIMIZATIONS) -std=gnu17 -DNDEBUG -ffp-contract=off -fvisibility=hidden \
+		-I$(BOX3D_DIR)/include -I$(BASE_DIR)/thirdparty/box3d-compat -MMD -MP -MF $@.d -c -o $@ $<
+endif
+endif
+
 mcl-tmp:
-	@$(MAKE) $(TYPE)   OUT_DIR="$(OUT_DIR)" EXE_NAME="$(MCL_EXE_NAME)" WCFLAGS="$(M_CFLAGS)" LDFLAGS="$(M_LDFLAGS) $(LDFLAGS) $(CLIENTLDDEPS)" SOBJS="$(MCL_OBJS)"
+	@$(MAKE) $(TYPE)   OUT_DIR="$(OUT_DIR)" EXE_NAME="$(MCL_EXE_NAME)" WCFLAGS="$(M_CFLAGS) $(M_BOX3D_CFLAGS)" LDFLAGS="$(M_LDFLAGS) $(LDFLAGS) $(CLIENTLDDEPS)" SOBJS="$(MCL_OBJS) $(M_BOX3D_OBJS)"
 m-tmp:
-	$(DO_ECHO) $(MAKE) $(TYPE)   OUT_DIR="$(OUT_DIR)" EXE_NAME="$(M_EXE_NAME)" WCFLAGS="$(M_CFLAGS)" LDFLAGS="$(M_LDFLAGS) $(LDFLAGS) $(CLIENTLDDEPS)" SOBJS="$(MCL_OBJS)"
+	$(DO_ECHO) $(MAKE) $(TYPE)   OUT_DIR="$(OUT_DIR)" EXE_NAME="$(M_EXE_NAME)" WCFLAGS="$(M_CFLAGS) $(M_BOX3D_CFLAGS)" LDFLAGS="$(M_LDFLAGS) $(LDFLAGS) $(CLIENTLDDEPS)" SOBJS="$(MCL_OBJS) $(M_BOX3D_OBJS)"
 
 mcl-rel:
 	@$(MAKE) mcl-tmp TYPE=_cl-rel OUT_DIR="$(RELEASE_DIR)/$(NCDIRPREFIX)$(MCL_DIR)"
@@ -2290,10 +2402,13 @@ plugins-dbg:
 	fi
 plugins:
 
+# Unlike the engine's object rules, the plugin recipes don't see RELEASE_CFLAGS.
+# Optimize the HL2 loader in release builds; leave debug and other plugins alone.
+HL2_RELEASE_OPT ?= -O2
 plugins-rel:
 	@-mkdir -p $(RELEASE_DIR)
 	@if test -e ../plugins/Makefile; \
-	then $(MAKE) native -C ../plugins  OUT_DIR="$(RELEASE_DIR)" CC="$(CC)" CXX="$(CXX)" PKGCONFIG="$(PKGCONFIG)" ARCH="$(ARCH)" BASE_CFLAGS="$(BASE_CFLAGS) $(BRANDFLAGS)" BASE_CXXFLAGS="$(subst -Wno-pointer-sign,,$(BASE_CFLAGS)) $(BRANDFLAGS)" FTE_TARGET="$(FTE_TARGET)"; \
+	then $(MAKE) native -C ../plugins  OUT_DIR="$(RELEASE_DIR)" CC="$(CC)" CXX="$(CXX)" PKGCONFIG="$(PKGCONFIG)" ARCH="$(ARCH)" BASE_CFLAGS="$(BASE_CFLAGS) $(BRANDFLAGS)" BASE_CXXFLAGS="$(subst -Wno-pointer-sign,,$(BASE_CFLAGS)) $(BRANDFLAGS)" FTE_TARGET="$(FTE_TARGET)" HL2_OPT_CFLAGS="$(HL2_RELEASE_OPT)"; \
 	 else echo no plugins directory installed; \
 	fi
 plugins-rel:

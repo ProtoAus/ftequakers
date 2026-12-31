@@ -2,6 +2,9 @@
 
 #include "pr_common.h"
 #include "shader.h"
+#include "snd_vis.h"
+#include "r_latewarp.h"
+#include "qkupdate.h"
 
 #ifdef GLQUAKE
 #include "glquake.h"
@@ -78,7 +81,11 @@ void QCBUILTIN PF_CL_drawsetcliparea (pubprogfuncs_t *prinst, struct globalvars_
 	srect.height = G_FLOAT(OFS_PARM3) / (float)vid.fbvheight;
 	srect.dmin = -99999;
 	srect.dmax = 99999;
-	srect.y = (1-srect.y) - srect.height;
+	//FTESurf Patch 871: GL_Set2D flips a render target's projection, so there the rows already run
+	//top down. Only in coverage mode: Patch 837's graph cache flips its own clip.
+	if (!(r2d_coverage && *r_refdef.rt_destcolour[0].texname && strcmp(r_refdef.rt_destcolour[0].texname, "megascreeny")))
+		srect.y = (1-srect.y) - srect.height;
+	Plug_NativeUI_SetClip(prinst, &srect);
 	BE_Scissor(&srect);
 
 	G_FLOAT(OFS_RETURN) = 1;
@@ -93,6 +100,7 @@ void QCBUILTIN PF_CL_drawresetcliparea (pubprogfuncs_t *prinst, struct globalvar
 	csqc_dp_lastwas3d = false;
 #endif
 
+	Plug_NativeUI_SetClip(prinst, NULL);
 	BE_Scissor(NULL);
 	G_FLOAT(OFS_RETURN) = 1;
 }
@@ -106,15 +114,45 @@ struct {
 	float scale; //poop
 	int outline; //argh
 	unsigned int fontflags; //erk
+	qboolean physicalsizes;
 	int sizes;
 	int size[FONT_SIZES];
 	struct font_s *font[FONT_SIZES];
+	struct {float height, scale; int pixels, outline; unsigned int flags;} made[FONT_SIZES];	//what font[] was loaded with
 } fontslot[FONT_SLOTS];
 
-static struct font_s *PR_CL_ChooseFont(float *fontsel, int szx, int szy)
+/*FTESurf Patch 2752: every loadfont loaded all the slot's sizes over the ones already there: 28 fonts and their letters lost
+  at every map change, and all of them drawn again. One that would come out the same stays (its face is the slot's: a new
+  face empties the slot first).*/
+static void PR_CL_LoadSlotFont(int slot, int index)
+{
+	float height = fontslot[slot].size[index];
+	int pixels;
+	if (fontslot[slot].physicalsizes && vid.rotpixelheight > 0)
+		height *= (float)vid.height / vid.rotpixelheight;
+	pixels = vid.height > 0 ? ((height * vid.rotpixelheight)/vid.height) + 0.5 : 0;	//as Font_LoadFont
+	if (fontslot[slot].font[index])
+	{
+		if (fontslot[slot].made[index].height == height && fontslot[slot].made[index].pixels == pixels &&
+			fontslot[slot].made[index].scale == fontslot[slot].scale && fontslot[slot].made[index].outline == fontslot[slot].outline &&
+			fontslot[slot].made[index].flags == fontslot[slot].fontflags)
+			return;
+		Font_Free(fontslot[slot].font[index]);
+	}
+	fontslot[slot].made[index].height = height;
+	fontslot[slot].made[index].pixels = pixels;
+	fontslot[slot].made[index].scale = fontslot[slot].scale;
+	fontslot[slot].made[index].outline = fontslot[slot].outline;
+	fontslot[slot].made[index].flags = fontslot[slot].fontflags;
+	fontslot[slot].font[index] = Font_LoadFont(fontslot[slot].facename, height, fontslot[slot].scale,
+		fontslot[slot].outline, fontslot[slot].fontflags);
+}
+
+static struct font_s *PR_CL_ChooseFont(float *fontsel, float szx, float szy)
 {
 	int fontidx = 0;	//default by default...
 	struct font_s *font = font_default;
+	float pixelheight = vid.height > 0 ? (szy * vid.rotpixelheight) / vid.height : szy;
 
 	if (fontsel)
 	{
@@ -123,12 +161,15 @@ static struct font_s *PR_CL_ChooseFont(float *fontsel, int szx, int szy)
 
 	if (fontidx >= 0 && fontidx < FONT_SLOTS)
 	{
-		int i, j;
-		int fontdiff = 10000;
+		int i;
+		float j, fontdiff = 10000;
+		// Match the actual physical bake, including rounding of virtual ladders.
 		for (i = 0; i < fontslot[fontidx].sizes; i++)
 		{
-			j = abs(szy - fontslot[fontidx].size[i]);
-			if (j < fontdiff && fontslot[fontidx].font[i])
+			if (!fontslot[fontidx].font[i])
+				continue;
+			j = fabsf(pixelheight - Font_CharPHeight(fontslot[fontidx].font[i]));
+			if (j < fontdiff)
 			{
 				fontdiff = j;
 				font = fontslot[fontidx].font[i];
@@ -189,7 +230,7 @@ void PR_ReleaseFonts(unsigned int purgeowner)
 
 	for (i = 0; i < FONT_SLOTS; i++)
 	{
-		if (fontslot[i].owner)
+		if (!fontslot[i].owner)	//FTESurf Patch 2752: this was the wrong way round, so nothing was ever given back
 			continue;	//already free
 		fontslot[i].owner &= ~purgeowner;
 		if (fontslot[i].owner)
@@ -234,7 +275,7 @@ void PR_ReloadFonts(qboolean reload)
 		{	//otherwise load it.
 			for (j = 0; j < fontslot[i].sizes; j++)
 			{
-				fontslot[i].font[j] = Font_LoadFont(fontslot[i].facename, fontslot[i].size[j], fontslot[i].scale, fontslot[i].outline, fontslot[i].fontflags);
+				PR_CL_LoadSlotFont(i, j);
 			}
 		}
 	}
@@ -282,18 +323,31 @@ void QCBUILTIN PF_CL_loadfont (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 			fontslot[slotnum].font[i] = NULL;
 		}
 		fontslot[slotnum].sizes = 0;
-		fontslot[slotnum].owner = 0;
+		//its owners stay (Patch 2752): the menu may hold this slot too, and it must outlive the map's script then
 		fontslot[slotnum].scale = 1;
+		fontslot[slotnum].physicalsizes = false;
 		fontslot[slotnum].outline = r_font_postprocess_outline.ival;
+		fontslot[slotnum].fontflags = 0;
 	}
 	fontslot[slotnum].owner |= world->keydestmask;
 
 	while(*sizestr)
 	{
 		sizestr = COM_Parse(sizestr);
+		if (!strncmp(com_token, "pixels=", 7))
+		{
+			fontslot[slotnum].physicalsizes = atoi(com_token+7) != 0;
+			continue;
+		}
 		if (!strncmp(com_token, "scale=", 6))
 		{
 			fontslot[slotnum].scale = atof(com_token+6);
+			continue;
+		}
+		if (!strncmp(com_token, "linear=", 7))
+		{
+			if (atoi(com_token+7)) fontslot[slotnum].fontflags |= FONT_LINEAR;
+			else fontslot[slotnum].fontflags &= ~FONT_LINEAR;
 			continue;
 		}
 		if (!strncmp(com_token, "outline=", 8))
@@ -334,7 +388,7 @@ void QCBUILTIN PF_CL_loadfont (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	if (qrenderer > QR_NONE)
 	{
 		for (i = 0; i < fontslot[slotnum].sizes; i++)
-			fontslot[slotnum].font[i] = Font_LoadFont(facename, fontslot[slotnum].size[i], fontslot[slotnum].scale, fontslot[slotnum].outline, fontslot[slotnum].fontflags);
+			PR_CL_LoadSlotFont(slotnum, i);
 	}
 
 	G_FLOAT(OFS_RETURN) = slotnum;
@@ -417,6 +471,7 @@ void CL_LoadFont_f(void)
 			}
 			fontslot[slotnum].owner = 0;
 			fontslot[slotnum].scale = 1;
+			fontslot[slotnum].physicalsizes = false;
 			fontslot[slotnum].sizes = 0;
 			fontslot[slotnum].outline = r_font_postprocess_outline.ival;	//locked in at definition, so different fonts can have different settings even with vid_reload going on.
 			fontslot[slotnum].fontflags = 0 |
@@ -482,7 +537,7 @@ void CL_LoadFont_f(void)
 		if (qrenderer > QR_NONE)
 		{
 			for (i = 0; i < fontslot[slotnum].sizes; i++)
-				fontslot[slotnum].font[i] = Font_LoadFont(facename, fontslot[slotnum].size[i], fontslot[slotnum].scale, fontslot[slotnum].outline, fontslot[slotnum].fontflags);
+				PR_CL_LoadSlotFont(slotnum, i);
 		}
 
 		//FIXME: slotnum0==default is problematic.
@@ -594,16 +649,53 @@ void QCBUILTIN PF_CL_stringwidth(pubprogfuncs_t *prinst, struct globalvars_s *pr
 		return;
 	}
 
-	end = COM_ParseFunString(CON_WHITEMASK, text, buffer, sizeof(buffer), !usecolours);
+	{	//kept for a quarter of a second: markup settings and late glyphs can change an answer, and nobody sees that wait
+		static struct widthmemo_s
+		{
+			double until;
+			float in[8], width;
+			struct font_s *font;
+			char text[72];
+		} memo[512];
+		world_t *world = prinst->parms->user;
+		float szx = size?size[0]:8, szy = size?size[1]:8;
+		const qboolean scaled = world->g.drawfontscale && (world->g.drawfontscale[0] || world->g.drawfontscale[1]);
+		const float in[8] = {szx, szy, scaled?world->g.drawfontscale[0]:1, scaled?world->g.drawfontscale[1]:1, vid.width, vid.height, vid.rotpixelwidth, (usecolours?1:0) + (size?2:0)};
+		struct font_s *font = PR_CL_ChooseFont(world->g.drawfont, szx * in[2], szy * in[3]);
+		struct widthmemo_s *m = NULL;
+		unsigned int h = 2166136261u ^ (unsigned int)(szy * 64);
+		size_t len;
+		for (len = 0; text[len] && len < sizeof(m->text); len++)
+			h = (h ^ (qbyte)text[len]) * 16777619u;
+		if (len < sizeof(m->text))
+		{
+			m = &memo[(h ^ (h >> 15)) & (countof(memo)-1)];
+			if (m->until > realtime && m->until <= realtime + 0.25 && m->font == font && !memcmp(m->in, in, sizeof(in)) && !memcmp(m->text, text, len+1))
+			{
+				G_FLOAT(OFS_RETURN) = m->width;
+				return;
+			}
+		}
 
-	PR_CL_BeginString(prinst, 0, 0, size?size[0]:8, size?size[1]:8, &px, &py);
-	px = Font_LineScaleWidth(buffer, end);
-	Font_EndString(NULL);
+		end = COM_ParseFunString(CON_WHITEMASK, text, buffer, sizeof(buffer), !usecolours);
 
-	if (!size)	//for compat with dp, divide by 8 after... because weird.
-		px /= 8;
+		PR_CL_BeginString(prinst, 0, 0, szx, szy, &px, &py);
+		px = Font_LineScaleWidth(buffer, end);
+		Font_EndString(NULL);
 
-	G_FLOAT(OFS_RETURN) = (px * vid.width) / vid.rotpixelwidth;
+		if (!size)	//for compat with dp, divide by 8 after... because weird.
+			px /= 8;
+
+		G_FLOAT(OFS_RETURN) = (px * vid.width) / vid.rotpixelwidth;
+		if (m)
+		{
+			memcpy(m->text, text, len+1);
+			memcpy(m->in, in, sizeof(in));
+			m->font = font;
+			m->width = G_FLOAT(OFS_RETURN);
+			m->until = realtime + 0.25;
+		}
+	}
 }
 
 //float	drawpic(vector position, string pic, vector size, vector rgb, float alpha, float flag) = #456;
@@ -711,6 +803,87 @@ void QCBUILTIN PF_CL_drawsubpic (pubprogfuncs_t *prinst, struct globalvars_s *pr
 	r2d_be_flags = 0;
 
 	G_FLOAT(OFS_RETURN) = 1;
+}
+/*FTESurf Patch 2734: float(vector pos, vector size, float radius, vector colour, float alpha, vector pixelratio, float *made, string *names) drawroundbox
+  sh_ui.qc's _sui_round_draw: a box with rounded corners as the quarters of a disc and its opaque middle, the same quads
+  in the same order. made/names: by the disc's radius in pixels, 0 to 256 (sui_rnd_made, sui_rnd_name).
+  Returns the quads drawn; 0, nothing drawn: no radius, or the disc is not made yet, and the QC does it.*/
+void *PR_PointerToNative_MoInvalidate(pubprogfuncs_t *inst, pint_t ptr, size_t offset, size_t datasize);
+static float R_RoundBoxSnap (float v, float ratio)
+{	//an edge on a pixel boundary, a tie as the rasteriser takes it (_sui_rnd_snap)
+	return (float)ceil(v*ratio - 0.5f) / ratio;
+}
+void QCBUILTIN PF_CL_drawroundbox (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float *pos = G_VECTOR(OFS_PARM0);
+	float *size = G_VECTOR(OFS_PARM1);
+	float radius = G_FLOAT(OFS_PARM2);
+	float *rgb = G_VECTOR(OFS_PARM3);
+	float alpha = G_FLOAT(OFS_PARM4);
+	float *ratio = G_VECTOR(OFS_PARM5);
+	float *made;
+	string_t *names;
+	float x, y, w, h, r, px, dw, dh, rx, by;
+	int quads = 4;
+	mpic_t *p;
+
+	G_FLOAT(OFS_RETURN) = 0;
+	if (!G_INT(OFS_PARM6) || !G_INT(OFS_PARM7))
+		return;
+	r = min(size[0], size[1]) * 0.5f;
+	r = min(radius, r);
+	if (!(r > 0) || !(ratio[0] > 0) || !(ratio[1] > 0))
+		return;
+	x = R_RoundBoxSnap(pos[0], ratio[0]);
+	y = R_RoundBoxSnap(pos[1], ratio[1]);
+	w = R_RoundBoxSnap(pos[0] + size[0], ratio[0]) - x;
+	h = R_RoundBoxSnap(pos[1] + size[1], ratio[1]) - y;
+	if (!(w > 0) || !(h > 0))
+		return;
+	dw = min(w, h) * 0.5f;
+	r = min(r, dw);
+
+	px = r * ratio[1] - 0.01f;	//_sui_rnd_step
+	if (px <= 32)
+		px = max(2, (float)ceil(px));
+	else if (px <= 64)
+		px = (float)ceil(px / 2) * 2;
+	else if (px <= 128)
+		px = (float)ceil(px / 8) * 8;
+	else
+		px = min(256, (float)ceil(px / 16) * 16);
+
+	made = PR_PointerToNative_MoInvalidate(prinst, G_INT(OFS_PARM6), 0, 257 * sizeof(float));
+	names = PR_PointerToNative_MoInvalidate(prinst, G_INT(OFS_PARM7), 0, 257 * sizeof(string_t));
+	if (!made || !names || !made[(int)px])
+		return;
+	p = R2D_SafeCachePic(PR_GetString(prinst, names[(int)px]));
+	if (!p || !R_GetShaderSizes(p, NULL, NULL, false))
+		return;
+
+	r2d_be_flags = PF_SelectDPDrawFlag(prinst, 0);
+	R2D_ImageColours(rgb[0], rgb[1], rgb[2], alpha);
+	dw = w - 2*r;
+	dh = h - 2*r;
+	rx = w - r;
+	by = h - r;
+	R2D_Image(x,		y,		r, r, 0,	0,		0.5,	0.5,	p);
+	R2D_Image(x + rx,	y,		r, r, 0.5,	0,		1,		0.5,	p);
+	R2D_Image(x,		y + by,	r, r, 0,	0.5,	0.5,	1,		p);
+	R2D_Image(x + rx,	y + by,	r, r, 0.5,	0.5,	1,		1,		p);
+	if (dw > 0)
+	{
+		R2D_Image(x + r,	y,		dw, h, 0.5, 0.5, 0.5, 0.5, p);
+		quads += 1;
+	}
+	if (dh > 0)
+	{
+		R2D_Image(x,		y + r,	r, dh, 0.5, 0.5, 0.5, 0.5, p);
+		R2D_Image(x + rx,	y + r,	r, dh, 0.5, 0.5, 0.5, 0.5, p);
+		quads += 2;
+	}
+	r2d_be_flags = 0;
+	G_FLOAT(OFS_RETURN) = quads;
 }
 void QCBUILTIN PF_CL_drawrotsubpic (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
@@ -919,7 +1092,15 @@ void QCBUILTIN PF_CL_uploadimage (pubprogfuncs_t *prinst, struct globalvars_s *p
 			G_INT(OFS_RETURN) = 0;	//size isn't right. which means the pointer might be invalid too.
 		else
 		{
-			Image_Upload(tid, format, imgptr, palette, width, height, 1, RT_IMAGEFLAGS);
+			// The winter grids encode integer heights and coverage, not colour.
+			// Keep the render target's lookup flags, but skip sRGB conversion.
+			unsigned int flags = RT_IMAGEFLAGS;
+			if (qrenderer == QR_VULKAN && format == TF_RGBA32 && width == 128 &&
+				((height == 64 && !strcmp(imagename, "ftesurf_snowmask2_rt")) ||
+				 (height == 128 && (!strncmp(imagename, "ftesurf_snowpatch2_img", sizeof("ftesurf_snowpatch2_img")-1) ||
+				                    !strncmp(imagename, "ftesurf_snowlight_img", sizeof("ftesurf_snowlight_img")-1)))))
+				flags |= IF_NOSRGB;
+			Image_Upload(tid, format, imgptr, palette, width, height, 1, flags);
 			tid->width = width;
 			tid->height = height;
 			G_INT(OFS_RETURN) = 1;
@@ -1089,8 +1270,9 @@ void QCBUILTIN PF_CL_drawline (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	r2d_be_flags = 0;
 }
 
-//vector  drawgetimagesize(string pic) = #460;
-void QCBUILTIN PF_CL_drawgetimagesize (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+// The legacy builtin blocks for local decode. Remote menu pictures must be
+// polled without waiting for network I/O on the rendering thread.
+static void PF_CL_ImageSize (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals, qboolean block)
 {
 	const char *picname = PR_GetStringOfs(prinst, OFS_PARM0);
 	mpic_t *p = R2D_SafeCachePic(picname);
@@ -1098,7 +1280,7 @@ void QCBUILTIN PF_CL_drawgetimagesize (pubprogfuncs_t *prinst, struct globalvars
 	float *ret = G_VECTOR(OFS_RETURN);
 	int iw, ih;
 	
-	if (R_GetShaderSizes(p, &iw, &ih, true) > 0)
+	if (R_GetShaderSizes(p, &iw, &ih, block) > 0)
 	{
 		ret[0] = iw;
 		ret[1] = ih;
@@ -1110,6 +1292,16 @@ void QCBUILTIN PF_CL_drawgetimagesize (pubprogfuncs_t *prinst, struct globalvars
 		ret[1] = 0;
 		ret[2] = 0;
 	}
+}
+
+void QCBUILTIN PF_CL_drawgetimagesize (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	PF_CL_ImageSize(prinst, pr_globals, true);
+}
+
+void QCBUILTIN PF_CL_drawgetimagesize_async (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	PF_CL_ImageSize(prinst, pr_globals, false);
 }
 
 //vector	getmousepos(void)  	= #66;
@@ -1152,6 +1344,14 @@ void QCBUILTIN PF_SubConGetSet (pubprogfuncs_t *prinst, struct globalvars_s *pr_
 		//null if it doesn't exist
 		return;
 	}
+#ifdef CSQC_DAT
+	{
+		extern world_t csqc_world;
+		extern console_t *con_main;
+		if (con == con_main && prinst == csqc_world.progs)
+			value = NULL;	//FTESurf: the player's own console, csprogs may only read its state
+	}
+#endif
 	if (!strcmp(field, "title"))
 	{
 		RETURN_TSTRING(con->title);
@@ -1256,6 +1456,17 @@ void QCBUILTIN PF_SubConGetSet (pubprogfuncs_t *prinst, struct globalvars_s *pr_
 		}
 	}
 }
+/*FTESurf: a console csprogs prints to, draws or feeds input to (other than the player's own) is csprogs': only
+  CSQC_ConsoleLink handles links clicked there, never the engine's handler, which acts as the player.*/
+static void PF_SubConMarkCSQC(pubprogfuncs_t *prinst, console_t *con)
+{
+#ifdef CSQC_DAT
+	extern world_t csqc_world;
+	extern console_t *con_main;	/*console.c*/
+	if (con && con != con_main && prinst == csqc_world.progs)
+		con->flags |= CONF_FROMCSQC;
+#endif
+}
 void QCBUILTIN PF_SubConPrintf (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	char outbuf[4096];
@@ -1268,6 +1479,7 @@ void QCBUILTIN PF_SubConPrintf (pubprogfuncs_t *prinst, struct globalvars_s *pr_
 		if (!con)
 			return;
 	}
+	PF_SubConMarkCSQC(prinst, con);
 	PF_sprintf_internal(prinst, pr_globals, fmt, 2, outbuf, sizeof(outbuf));
 	Con_PrintCon(con, outbuf, con->parseflags);
 }
@@ -1281,6 +1493,7 @@ void QCBUILTIN PF_SubConDraw (pubprogfuncs_t *prinst, struct globalvars_s *pr_gl
 	world_t *world = prinst->parms->user;
 	if (!con)
 		return;
+	PF_SubConMarkCSQC(prinst, con);
 
 	if (world->g.drawfontscale)
 	{
@@ -1301,6 +1514,16 @@ void QCBUILTIN PF_SubConInput (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	G_FLOAT(OFS_RETURN) = 0;
 	if (!con)
 		return;
+	PF_SubConMarkCSQC(prinst, con);
+	/*FTESurf Patch 667: QC HAS NO KEYS FOR THE PLAYER'S OWN CONSOLE.  Only the
+	  mouse was kept off it; a key QC was handling could be handed to its
+	  input line (Enter runs that line as the player) and a release to its
+	  links.  Our QC never calls this.*/
+	{
+		extern console_t *con_main;	/*console.c*/
+		if (con == con_main && (ie == CSIE_KEYDOWN || ie == CSIE_KEYUP))
+			return;
+	}
 	switch(ie)
 	{
 	case CSIE_KEYDOWN:
@@ -1308,7 +1531,14 @@ void QCBUILTIN PF_SubConInput (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 		if ((pa && qcinput_scan != pa) || (pb && pb != qcinput_unicode))
 			G_FLOAT(OFS_RETURN) = 0;
 		else
+		{	/*FTESurf Patch 667: a key QC hands a console is not a paste there
+			  (keys.c, key_fromqc): the line it would paste into is one QC can
+			  have run or read back.*/
+			extern qboolean key_fromqc;
+			key_fromqc = true;
 			G_FLOAT(OFS_RETURN) = Key_Console(con, MP_TranslateQCtoFTECodes(pa), pb);
+			key_fromqc = false;
+		}
 		break;
 	case CSIE_KEYUP:
 		//scan, char
@@ -1387,6 +1617,20 @@ static progparms_t menuprogparms;
 static menuedict_t *menu_edicts;
 static int num_menu_edicts;
 world_t menu_world;
+
+// Queried only for F-key presses. Do not retain VM global pointers across menu_restart.
+qboolean MP_CapturingBind(int key)
+{
+	float *pending, *held;
+	if (topmenu != &menuqc || promptmenu || !menu_world.progs)
+		return false;
+	pending = (float *)PR_FindGlobal(menu_world.progs, "mset_key_capture", 0, NULL);
+	held = (float *)PR_FindGlobal(menu_world.progs, "mset_key_eat", 0, NULL);
+	return (pending && *pending) || (held && *held == MP_TranslateFTEtoQCCodes(key));
+}
+
+// Survives MP_Shutdown's world reset: an old URI callback is not the next VM's.
+static unsigned int mp_vmsequence;
 static int menuentsize;
 double  menutime;
 static struct
@@ -1728,6 +1972,17 @@ void QCBUILTIN PF_menu_checkextension (pubprogfuncs_t *prinst, struct globalvars
 {
 	const char *extname = PR_GetStringOfs(prinst, OFS_PARM0);
 	int i;
+	// The two Source water modes need both a live renderer and its material loader.
+	if (!stricmp(extname, "FTE_CSQC_HL2_WATER_BUDGET"))
+	{
+		G_FLOAT(OFS_RETURN) = R_HL2WaterBudgetSupported();
+		return;
+	}
+	if (!stricmp(extname, "FTE_CSQC_HL2_WATER_SCREEN"))
+	{
+		G_FLOAT(OFS_RETURN) = R_HL2WaterScreenSupported();
+		return;
+	}
 	G_FLOAT(OFS_RETURN) = 0;
 
 	for (i = 0; i < QSG_Extensions_count; i++)
@@ -2161,6 +2416,12 @@ static void QDECL MP_Read_FrameState(pubprogfuncs_t *prinst, wedict_t *ent, fram
 	fstate->g[FS_REG].lerpweight[1] = lerpfracval?lerpfracval->_float:0;
 	fstate->g[FS_REG].frametime[0] = frame1timeval?frame1timeval->_float:0;
 	fstate->g[FS_REG].frametime[1] = frame2timeval?frame2timeval->_float:0;
+	//nettest Patch 155: this builder does not zero the struct and its callers
+	//keep a framestate_t on the stack, so the new member has to be written here
+	//or the HL cross-fade reads garbage.  MenuQC drives its own animation clock,
+	//so it gets the value the fade read before the member existed.
+	fstate->g[FS_REG].seqtime   = fstate->g[FS_REG].frametime[0];
+	fstate->g[FST_BASE].seqtime = fstate->g[FST_BASE].frametime[0];
 
 #if FRAME_BLENDS >= 4
 	fstate->g[FS_REG].frame[2] = fstate->g[FS_REG].frame[0];
@@ -2222,6 +2483,7 @@ static qboolean CopyMenuEdictToEntity(pubprogfuncs_t *prinst, menuedict_t *in, e
 	out->framestate.g[FS_REG].lerpweight[0] = 1-out->framestate.g[FS_REG].lerpweight[1];
 	out->framestate.g[FS_REG].frametime[0] = frame1timeval?frame1timeval->_float:0;
 	out->framestate.g[FS_REG].frametime[1] = frame2timeval?frame2timeval->_float:0;
+	out->framestate.g[FS_REG].seqtime      = out->framestate.g[FS_REG].frametime[0];	//nettest Patch 155
 
 #if defined(SKELETALOBJECTS) || defined(RAGDOLL)
 	out->framestate.bonecount = 0;
@@ -2338,6 +2600,51 @@ static void QCBUILTIN PF_M_localcmd_local (pubprogfuncs_t *prinst, struct global
 	const char *str = PF_VarString(prinst, 0, pr_globals);
 	Cbuf_AddText(str, RESTRICT_LOCAL);
 }
+
+// ui_journal, like all MENU commands, refuses game-code binds. The local
+// settings picker may bind this one fixed command; don't promote arbitrary text.
+static void QCBUILTIN PF_M_setkeybind(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	if (prinst->callargc == 2 && !strcmp(PR_GetStringOfs(prinst, OFS_PARM1), "ui_journal"))
+		Key_SetBinding(MP_TranslateQCtoFTECodes(G_FLOAT(OFS_PARM0)), ~0, "ui_journal", RESTRICT_LOCAL);
+	else
+		PF_cl_setkeybind(prinst, pr_globals);
+}
+
+static void QCBUILTIN PF_M_video_renderer(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = R_MenuRenderer(G_FLOAT(OFS_PARM0), true);
+}
+
+// Local menu only. Share the six selectors and value limits with the in-game picker.
+static void QCBUILTIN PF_M_latewarp_option(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float option = G_FLOAT(OFS_PARM0);
+	G_FLOAT(OFS_RETURN) = option >= 0 && option <= 5 && option == (int)option &&
+		LateWarp_MenuSet((int)option, G_FLOAT(OFS_PARM1));
+}
+
+//FTESurf Patch 2687: void(vector pos, vector size) textfield_active: a field with the keyboard is being drawn (each frame).
+//Patch 2695: without a size, a key press is wanted rather than text.
+void QCBUILTIN PF_cl_textfield_active(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	if (!G_FLOAT(OFS_PARM1+0) && !G_FLOAT(OFS_PARM1+1))
+	{
+		vid.textkey = true;
+		return;
+	}
+	vid.textfield_rect[0] = G_FLOAT(OFS_PARM0+0);
+	vid.textfield_rect[1] = G_FLOAT(OFS_PARM0+1);
+	vid.textfield_rect[2] = G_FLOAT(OFS_PARM1+0);
+	vid.textfield_rect[3] = G_FLOAT(OFS_PARM1+1);
+	vid.textfield = true;
+}
+
+static void QCBUILTIN PF_M_latewarp_target(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = latewarp2_active ? LateWarp2_AutoCap() : -1;
+}
+
 static void QCBUILTIN PF_cl_changelevel (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 #ifndef CLIENTONLY
@@ -2345,7 +2652,7 @@ static void QCBUILTIN PF_cl_changelevel (pubprogfuncs_t *prinst, struct globalva
 	if (sv.active || !cls.state)
 	{
 		char buf[1024];
-		Cbuf_AddText(va("changelevel %s\n", COM_QuotedString(nextmap, buf, sizeof(buf), false)), RESTRICT_INSECURE);
+		Cbuf_AddText(va("changelevel %s\n", COM_QuotedString(nextmap, buf, sizeof(buf), false)), sv.active?RESTRICT_INSECURE:RESTRICT_LOCAL);	//only the menu's own code may start a game
 	}
 #endif
 }
@@ -2423,6 +2730,362 @@ static void QCBUILTIN PF_m_clipboard_get(pubprogfuncs_t *prinst, struct globalva
 	Sys_Clipboard_PasteText(cliptype, PF_m_clipboard_got, prinst);
 }
 
+/*
+  FTESurf Patch 667: float() clipboard_paste -- OUR MENU'S PASTE.  clipboard_get
+  above answers whoever calls it; this one is asked while this VM is being
+  handed a paste chord (Ctrl+V, Shift+Ins) that a device pressed (-> it was
+  such a chord, so the key is not text), and gives one line (CL_PasteLine) as
+  CSIE_PASTE events.
+  AT ONCE ONLY WITH NOBODY ABOUT: no server, no demo, so no game code and no
+  stuffed text, and what a server left behind (a bind, an alias) keeps its
+  level and is turned away by MP_ConsoleCommand.  With a server about the
+  player is asked first, as for game code (pr_clcmd.c): this VM's test
+  commands feed it keys, clicks and focus, and a chord can come from play.
+  That the builtin exists is how our menu knows it may ask at all.
+*/
+#define MP_PASTE_MAX 256
+static int mp_key_code;	/*the key-down MP_KeyEvent is handing over*/
+static unsigned int mp_pastevm;	/*moves whenever this VM is shut*/
+static unsigned int mp_paste_text[MP_PASTE_MAX];
+static int mp_paste_chars;	/*a line taken and not yet given*/
+qboolean IN_RealKeyDown(void);	/*in_generic.c, Patch 625*/
+// P2670: MENU buttons consume their release on the following draw, not in MP_KeyEvent.
+static int mp_dlss_press;
+static qboolean mp_dlss_release;
+int CL_PasteLine(const char *utf8, unsigned int *out, int max);	/*pr_clcmd.c*/
+void CL_PasteAsk(void (*give)(const unsigned int *text, int chars, unsigned int vm), unsigned int vm);
+void CL_PasteDrop(void (*give)(const unsigned int *text, int chars, unsigned int vm));
+/* The OS callback only stages text. The connected manager calls its receiver
+   outside VM execution; apply under the menu's own error boundary before later
+   input can use the old field value. An active VM still stages for MP_Draw. */
+static void MP_Paste_Flush(void);
+static void MP_Paste_Got(void *ctx, const char *utf8)
+{	/*still nobody about: X11 answers frames later, and a connection can have been made*/
+	if ((unsigned int)(size_t)ctx == mp_pastevm && cls.state == ca_disconnected && !cls.demoplayback)
+		mp_paste_chars = CL_PasteLine(utf8, mp_paste_text, MP_PASTE_MAX);
+}
+static void MP_PasteGive(const unsigned int *text, int chars, unsigned int vm)
+{
+	if (vm != mp_pastevm || chars > MP_PASTE_MAX)
+		return;
+	memcpy(mp_paste_text, text, sizeof(text[0])*chars);
+	mp_paste_chars = chars;
+	if (inmenuprogs || !menu_world.progs || !mpfuncs.inputevent)
+		return;
+	if (setjmp(mp_abort))
+		return;
+	inmenuprogs++;
+	MP_Paste_Flush();
+	inmenuprogs--;
+	if (R2D_Flush)
+		R2D_Flush();
+}
+static void MP_Paste_Flush(void)
+{
+	unsigned int text[MP_PASTE_MAX];
+	int i, chars = mp_paste_chars;
+	void *pr_globals;
+
+	mp_paste_chars = 0;
+	memcpy(text, mp_paste_text, sizeof(text[0])*chars);
+	memset(mp_paste_text, 0, sizeof(mp_paste_text));
+	for (i = 0; i < chars; i++)
+	{
+		if (!menu_world.progs || !mpfuncs.inputevent)
+			return;
+		pr_globals = PR_globals(menu_world.progs, PR_CURRENT);
+		G_FLOAT(OFS_PARM0) = CSIE_PASTE;
+		G_FLOAT(OFS_PARM1) = 0;
+		G_FLOAT(OFS_PARM2) = text[i];
+		G_FLOAT(OFS_PARM3) = 0;
+		PR_ExecuteProgram (menu_world.progs, mpfuncs.inputevent);
+	}
+}
+static void QCBUILTIN PF_m_clipboard_paste(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	qboolean chord = false;
+	if (mp_key_code == 'v' || mp_key_code == 'V')	/*not AltGr's Ctrl+Alt*/
+		chord = (keydown[K_LCTRL] || keydown[K_RCTRL]) && !(keydown[K_LALT] || keydown[K_RALT]);
+	else if (mp_key_code == K_INS)
+		chord = (keydown[K_LSHIFT] || keydown[K_RSHIFT]);
+	G_FLOAT(OFS_RETURN) = 0;
+	if (!chord || !IN_RealKeyDown())
+		return;
+	mp_key_code = 0;	/*one a press*/
+	if (cls.state == ca_disconnected && !cls.demoplayback)
+	{
+		mp_paste_chars = 0;
+		Sys_Clipboard_PasteText(CBT_CLIPBOARD, MP_Paste_Got, (void*)(size_t)mp_pastevm);
+		MP_Paste_Flush();
+	}
+	else
+		CL_PasteAsk(MP_PasteGive, mp_pastevm);
+	G_FLOAT(OFS_RETURN) = 1;	/*last: the events above were calls of their own*/
+}
+
+//FTESurf Patch 465: the map browser's download button.
+//menuqc's localcmd runs at RESTRICT_INSECURE (pr_bgcmd.c PF_localcmd), so a
+//`download maps/foo.bsp` from the menu takes CL_Download_f's SERVER-INITIATED
+//branch, and that branch is wrong for us twice over: cl_download_redirection
+//defaults to 2, which permits only demos/*.mvd and package/*.pak and refuses a
+//bare map outright; and its flags carry no DLLF_ALLOWWEB, so even when allowed it
+//ignores sv_dlURL and crawls over the netchan at sv_maxdrate (500KB/s default).
+//A builtin is reachable only from our own menu.dat and never from a server, so it
+//can take the user's intent at face value. We compose the path from a validated
+//BARE NAME rather than accepting one, so no caller can steer it.
+//Returns 0 refused, 1 started, 2 already present.
+//
+//Patch 466 adds the optional second argument: downloadmap(name, force). Having
+//a FILE of that name and having the RIGHT BUILD are different facts, and only
+//the first one was ever checked -- so the one case the button could not help
+//with was a wrong build, which is exactly the case a server kicks you for
+//(mapcrc mismatch, "being modfied", cl_parse.c:7669). force skips the presence
+//test and passes DLLF_OVERWRITE.
+//
+//The result does NOT overwrite the user's Steam content: localname resolves to
+//the gamedir write path, so the file lands in ftesurf/maps/ and SHADOWS the
+//copy in a lower mount. Combined with Patch 465's .tmp-then-rename, a re-get
+//that fails leaves the old build in place rather than no map at all.
+// Menu-only entry point. Do not expose this in the remotely supplied CSQC VM:
+// menu localcmd deliberately has the same command restriction as untrusted input.
+static void QCBUILTIN PF_m_gameupdate(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float action = G_FLOAT(OFS_PARM0);
+	G_FLOAT(OFS_RETURN) = false;
+	if (!(action >= 0 && action <= 6) || action != (int)action) return;
+	G_FLOAT(OFS_RETURN) = QKU_MenuAction((int)action);
+}
+
+static void QCBUILTIN PF_m_downloadmap(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const char *name = PR_GetStringOfs(prinst, OFS_PARM0);
+	qboolean force = (prinst->callargc > 1) && G_FLOAT(OFS_PARM1);
+	unsigned int flags = DLLF_USEREXPLICIT|DLLF_REQUIRED|DLLF_VERBOSE|DLLF_ALLOWWEB;
+	char rel[MAX_QPATH];
+	const char *c;
+
+	G_FLOAT(OFS_RETURN) = 0;
+
+	if (!name || !*name || strlen(name) > MAX_QPATH-16)
+		return;
+	for (c = name; *c; c++)
+		if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
+		      (*c >= '0' && *c <= '9') || *c == '_' || *c == '-'))
+			return;	//a map name, not a path: no dot, slash, colon or backslash reaches here
+
+	Q_snprintfz(rel, sizeof(rel), "maps/%s.bsp", name);
+
+	if (force)
+		flags |= DLLF_OVERWRITE;	//cl_parse.c:1012 -- the presence test is what this skips
+	else if (COM_FCheckExists(rel))
+	{
+		G_FLOAT(OFS_RETURN) = 2;
+		return;
+	}
+	else
+	{	//FTESurf Patch 1656: an installed GoldSrc package is not mounted until its map loads
+		if (FS_GoldSrc_Ready(name))	//present and the catalogue's bytes; a stale one is fetched again
+		{
+			G_FLOAT(OFS_RETURN) = 2;
+			return;
+		}
+	}
+
+#ifdef HAVE_SERVER
+	if (sv.state)
+	{	//FTESurf Patch 1670: during a local game, from the web mirror (cl_parse.c) -- except the map that game runs,
+		//whose world the server holds in the model cache it shares with us: 3, "after this game" (menu P1094).
+		if (!Q_strcasecmp(name, svs.name))
+		{
+			G_FLOAT(OFS_RETURN) = 3;
+			return;
+		}
+		flags |= DLLF_WEBONLY;
+	}
+#endif
+
+	//CL_CheckOrEnqueDownloadFile returns TRUE for "do not wait" -- already held, a
+	//local server, or the enqueue failed -- and FALSE once it is really queued.
+	if (!CL_CheckOrEnqueDownloadFile(rel, rel, flags))
+	{
+		//FTESurf Patch 1550: not during a signon. There it runs CL_LoadModels, whose failures Host_EndGame from
+		//inside this builtin (see MP_HostAbort); Host_Frame pumps the queue every frame anyway.
+		if (!cl.sendprespawn)
+			CL_RequestNextDownload();	//nothing pumps the queue from the menu; see the Patch 465 block there
+		G_FLOAT(OFS_RETURN) = 1;
+	}
+}
+
+//FTESurf Patch 466: the size, in KB, of the maps/<name>.bsp the engine would
+//actually LOAD -- resolved through FS_FLocateFile, ie the mount order, not a
+//directory listing. search_getfilesize answers for whichever duplicate the
+//search happened to list first, and NAMESORT is an explicitly unstable qsort
+//(pr_bgcmd.c:3592-3598), so with the same map in two mounts it can describe the
+//copy the engine will NOT load -- which is precisely the case this exists for.
+//
+//KILOBYTES, NOT BYTES, and that is not cosmetic: a QC float is 32-bit, exact
+//only to 2^24, and maps here run past 200 MB. surf_666 alone is 21,644,745
+//bytes, already past the point where a byte count survives the trip. KB also
+//matches data/mapdl.txt's own column, so the two are compared as authored.
+//Rounded up the same way tools/mapscan.py rounds: (n + 1023) / 1024.
+//Returns 0 when the map is not present at all.
+static void QCBUILTIN PF_m_goldsrcimport(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float action = G_FLOAT(OFS_PARM0);
+	if (action == 2 || action == 3)
+	{
+		const char *id = PR_GetStringOfs(prinst, OFS_PARM1);
+		qboolean ready = FS_GoldSrc_LocalReady(id); // also validates the bare map id
+		if (ready && action == 3)
+			Cbuf_AddText(va("sv_public 0\ndeathmatch 1\nmaxclients 2\ncoop 0\nset sv_zones_curated 1\nmap \"%s\"\n", id), RESTRICT_LOCAL);
+		G_FLOAT(OFS_RETURN) = ready;
+	}
+	else
+		G_FLOAT(OFS_RETURN) = FS_GoldSrc_Import(action == 1);
+}
+
+static void QCBUILTIN PF_m_mapfilekb(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const char *name = PR_GetStringOfs(prinst, OFS_PARM0);
+	char rel[MAX_QPATH];
+	flocation_t loc;
+	const char *c;
+
+	G_FLOAT(OFS_RETURN) = 0;
+
+	if (!name || !*name || strlen(name) > MAX_QPATH-16)
+		return;
+	for (c = name; *c; c++)
+		if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
+		      (*c >= '0' && *c <= '9') || *c == '_' || *c == '-'))
+			return;
+
+	Q_snprintfz(rel, sizeof(rel), "maps/%s.bsp", name);
+
+	if (FS_FLocateFile(rel, FSLF_IFFOUND, &loc))
+		G_FLOAT(OFS_RETURN) = (float)((loc.len + 1023) / 1024);	//integer divide FIRST: this is a ceiling, not a ratio
+	else
+	{	//FTESurf Patch 1656: a GoldSrc map's package, which holds the map (downloads/ is a mounted path)
+		char id[MAX_QPATH];
+		Q_strncpyz(id, name, sizeof(id));
+		Q_strlwr(id);
+		if (FS_FLocateFile(va("goldsrc/%s.pk3", id), FSLF_IFFOUND, &loc))
+			G_FLOAT(OFS_RETURN) = (float)((loc.len + 1023) / 1024);
+	}
+}
+
+//FTESurf Patch 480: which of a map's extra packs this player has, for the map
+//browser's badges -- FS_AddonState on one data/mapdeps.txt spec
+//("steam:Team Fortress 2/tf"): 0 not installed, 1 installed, 2 mounted, -1
+//cannot tell (a spec that is not steam:, or one longer than a path).
+static void QCBUILTIN PF_m_fs_addonstate(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const char *spec = PR_GetStringOfs(prinst, OFS_PARM0);
+	G_FLOAT(OFS_RETURN) = (spec && strlen(spec) < MAX_OSPATH) ? FS_AddonState(spec) : -1;
+}
+
+/*
+  FTESurf Patch 1739: a game's own art from the player's Steam client cache, for the map browser's mount-game icons.
+  steam_libraryimage(imagename, appid, kind) loads <steam>/appcache/librarycache/<appid>/ "icon" (the one 40-hex
+  .jpg there, Steam's 32x32 app icon; the older layout's <appid>_icon.jpg) or "logo" (logo.png) into a texture
+  named imagename, for drawpic.  1 loaded, 0 not.  Read off the disk, never through the VFS; nothing is shipped.
+*/
+vfsfile_t *QDECL VFSOS_Open(const char *osname, const char *mode);	//fs.h
+static qboolean PF_m_ishex(char c)
+{
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+static int QDECL PF_m_steamicon_pick(const char *fname, qofs_t fsize, time_t mtime, void *parm, searchpathfuncs_t *spath)
+{
+	char *best = parm;
+	const char *base = COM_SkipPath(fname);
+	size_t i;
+	if (strlen(base) != 44 || Q_strcasecmp(base + 40, ".jpg"))
+		return true;
+	for (i = 0; i < 40; i++)
+		if (!PF_m_ishex(base[i]))
+			return true;
+	if (fsize > 0 && fsize < 256*1024 && (!*best || Q_strcasecmp(base, best) < 0))	//one a game; the lowest name if more
+		Q_strncpyz(best, base, MAX_OSPATH);
+	return true;
+}
+static void QCBUILTIN PF_m_steam_libraryimage(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const char *imagename = PR_GetStringOfs(prinst, OFS_PARM0);
+	int appid = G_FLOAT(OFS_PARM1);
+	const char *kind = PR_GetStringOfs(prinst, OFS_PARM2);
+	char root[MAX_OSPATH], dir[MAX_OSPATH], path[MAX_OSPATH], pick[MAX_OSPATH];
+	vfsfile_t *f;
+	qofs_t len;
+	qbyte *data;
+	texid_t tid;
+	unsigned int flags;
+	G_FLOAT(OFS_RETURN) = 0;
+	if (!imagename || !*imagename || strlen(imagename) >= MAX_QPATH || appid <= 0 || appid > 99999999 || !kind)
+		return;
+	if (!FS_SteamClientRoot(root, sizeof(root)))
+		return;
+	Q_snprintfz(dir, sizeof(dir), "%s/appcache/librarycache/%i", root, appid);
+	if (!strcmp(kind, "logo"))
+		Q_snprintfz(path, sizeof(path), "%s/logo.png", dir);
+	else if (!strcmp(kind, "icon"))
+	{
+		*pick = 0;
+		Sys_EnumerateFiles(dir, "*.jpg", PF_m_steamicon_pick, pick, NULL);
+		if (*pick)
+			Q_snprintfz(path, sizeof(path), "%s/%s", dir, pick);
+		else
+			Q_snprintfz(path, sizeof(path), "%s/appcache/librarycache/%i_icon.jpg", root, appid);
+	}
+	else
+		return;
+	f = VFSOS_Open(path, "rb");     //the size is checked before anything is read
+	if (!f)
+		return;
+	len = VFS_GETLEN(f);
+	if (len <= 0 || len > 8*1024*1024)
+	{
+		VFS_CLOSE(f);
+		return;
+	}
+	data = BZ_Malloc(len);
+	if (VFS_READ(f, data, len) != len)
+	{
+		VFS_CLOSE(f);
+		BZ_Free(data);
+		return;
+	}
+	VFS_CLOSE(f);
+	//the flags Shader_Default2D asks for, so drawpic's lookup (Image_FindTexture matches CLAMP and PREMULTIPLYALPHA)
+	//finds this texture whether the pic was drawn before or after; NOPURGE, or a map load's Image_Purge would unload
+	//an icon no row has drawn yet, and drawpic would then look for it in the VFS
+	flags = IF_UIPIC|IF_NOPICMIP|IF_NOMIPMAP|IF_CLAMP|IF_HIGHPRIORITY|IF_NOPURGE | (Shader_2DPicPremul()?IF_PREMULTIPLYALPHA:0);
+	tid = Image_FindTexture(imagename, NULL, flags);
+	if (!TEXVALID(tid))
+		tid = Image_CreateTexture(imagename, NULL, flags);
+	if (!TEXVALID(tid))
+	{
+		BZ_Free(data);
+		return;
+	}
+	tid->flags |= IF_NOPURGE;
+	//Image_LoadMipsFromMemory frees data whether or not it decodes
+	G_FLOAT(OFS_RETURN) = Image_LoadTextureFromMemory(tid, tid->flags, tid->ident, imagename, data, len) ? 1 : 0;
+}
+
+qboolean CL_FriendsSign(const char *nonce, const char *op, const char *who, char *out, size_t outlen);
+static void QCBUILTIN PF_m_friends_sign(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	char out[256];
+	G_INT(OFS_RETURN) = 0;
+	if (CL_FriendsSign(PR_GetStringOfs(prinst, OFS_PARM0), PR_GetStringOfs(prinst, OFS_PARM1),
+					   PR_GetStringOfs(prinst, OFS_PARM2), out, sizeof(out)))
+		RETURN_TSTRING(out);
+}
+
+static void QCBUILTIN PF_m_sys_openfiledialog(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);	//FTESurf Patch 1746
+static void QCBUILTIN PF_m_sys_dlss_link(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+static void QCBUILTIN PF_m_sys_fsr4_install(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 static struct {
 	char *name;
 	builtin_t bifunc;
@@ -2443,7 +3106,12 @@ static struct {
 	{"crossproduct",			PF_crossproduct,			0},
 	{"random",					PF_random,					12},
 	{"localcmd",				PF_localcmd,				13},
+	{"friends_sign",			PF_m_friends_sign,			0},
 	{"localcmd_local",			PF_M_localcmd_local,		0},
+	{"video_renderer",			PF_M_video_renderer,		0},
+	{"latewarp_option",			PF_M_latewarp_option,		0},
+	{"latewarp_target",			PF_M_latewarp_target,		0},
+	{"textfield_active",		PF_cl_textfield_active,		0},
 	{"cvar",					PF_menu_cvar,				14},
 	{"cvar_set",				PF_menu_cvar_set,			15},
 	{"dprint",					PF_dprint,					16},
@@ -2512,6 +3180,7 @@ static struct {
 	{"fclose",					PF_fclose,					49},
 	{"fgets",					PF_fgets,					50},
 	{"fputs",					PF_fputs,					51},
+	{"file_sha256_step",		PF_file_sha256_step,			0},
 	{"fread",					PF_fread,					0},
 	{"fwrite",					PF_fwrite,					0},
 	{"fseek",					PF_fseek32,					0},
@@ -2664,6 +3333,7 @@ static struct {
 
 
 	{"clipboard_get",			PF_m_clipboard_get,			0},
+	{"clipboard_paste",			PF_m_clipboard_paste,		0},	//FTESurf Patch 667
 	{"clipboard_set",			PF_cl_clipboard_set,		0},
 
 //	{NULL,						PF_Fixme,					344},
@@ -2744,7 +3414,27 @@ static struct {
 	{"drawfill",				PF_CL_drawfill,				457},
 	{"drawsetcliparea",			PF_CL_drawsetcliparea,		458},
 	{"drawresetcliparea",		PF_CL_drawresetcliparea,	459},
+	{"ui_native_status",		PF_ui_native_status,		0},
+	{"ui_native_open",		PF_ui_native_open,		0},
+	{"ui_native_draw",		PF_ui_native_draw,		0},
+	{"ui_native_close",		PF_ui_native_close,		0},
+	{"ui_native_input_status",	PF_ui_native_input_status,	0},
+	{"ui_native_input",		PF_ui_native_input,		0},
+	{"ui_native_poll",		PF_ui_native_poll,		0},
+	{"ui_native_model_status",	PF_ui_native_model_status,	0},
+	{"ui_native_model_limit",	PF_ui_native_model_limit,	0},
+	{"ui_native_model_begin",	PF_ui_native_model_begin,	0},
+	{"ui_native_model_widget",	PF_ui_native_model_widget,	0},
+	{"ui_native_model_commit",	PF_ui_native_model_commit,	0},
+	{"ui_native_model_poll",	PF_ui_native_model_poll,		0},
+	{"ui_native_plot_status",	PF_ui_native_plot_status,	0},
+	{"ui_native_plot_begin",	PF_ui_native_plot_begin,	0},
+	{"ui_native_plot_series",	PF_ui_native_plot_series,	0},
+	{"ui_native_plot_rows",	PF_ui_native_plot_rows,		0},
+	{"ui_native_plot_commit",	PF_ui_native_plot_commit,	0},
+	{"ui_native_plot_view",	PF_ui_native_plot_view,		0},
 	{"drawgetimagesize",		PF_CL_drawgetimagesize,		460},
+	{"drawgetimagesize_async", PF_CL_drawgetimagesize_async, 0},
 #ifdef HAVE_MEDIA_DECODER
 	{"cin_open",				PF_cs_media_create,			461},
 	{"cin_close",				PF_cs_media_destroy,		462},
@@ -2756,6 +3446,7 @@ static struct {
 	{"drawstring",				PF_CL_drawcolouredstring,	467},
 	{"stringwidth",				PF_CL_stringwidth,			468},
 	{"drawsubpic",				PF_CL_drawsubpic,			469},
+	{"drawroundbox",			PF_CL_drawroundbox,			0},	//FTESurf Patch 2734
 	{"drawrotsubpic",			PF_CL_drawrotsubpic,		0},
 	{"drawtextfield",			PF_CL_DrawTextField,		0},
 
@@ -2801,6 +3492,12 @@ static struct {
 //	{NULL,						PF_Fixme,					501},
 //	{NULL,						PF_Fixme,					502},
 	{"whichpack",				PF_whichpack,				503},
+	{"gameupdate", PF_m_gameupdate, 0},
+	{"downloadmap",				PF_m_downloadmap,			0},	//FTESurf Patch 465
+	{"mapfilekb",				PF_m_mapfilekb,				0},	//FTESurf Patch 466
+	{"goldsrcimport",			PF_m_goldsrcimport,			0},
+	{"fs_addonstate",			PF_m_fs_addonstate,			0},	//FTESurf Patch 480
+	{"steam_libraryimage",		PF_m_steam_libraryimage,	0},	//FTESurf Patch 1739
 															//gap
 	{"uri_escape",				PF_uri_escape,				510},
 	{"uri_unescape",			PF_uri_unescape,			511},
@@ -2809,14 +3506,23 @@ static struct {
 	{"num_for_edict",			PF_etof,					512},
 	{"uri_get",					PF_uri_get,					513},
 	{"uri_post",				PF_uri_get,					513},
+	{"uri_postfile",			PF_uri_postfile,			0},	//FTESurf Patch 1746: menu only (a file body)
+	{"uri_progress",			PF_uri_progress,			0},
+	{"uri_review",				PF_uri_review,				0},	//FTESurf Patch 2398: menu only (the game review token)
+	{"sys_openfiledialog",		PF_m_sys_openfiledialog,	0},	//FTESurf Patch 1746
+	{"sys_dlss_link",			PF_m_sys_dlss_link,			0},	//FTESurf Patch 2670: MENU only, no URL argument
+	{"sys_fsr4_install",		PF_m_sys_fsr4_install,		0},	//FTESurf Patch 2703: MENU only, no URL argument
 	{"tokenize_console",		PF_tokenize_console,		514},
 	{"argv_start_index",		PF_argv_start_index,		515},
 	{"argv_end_index",			PF_argv_end_index,			516},
 	{"buf_cvarlist",			PF_buf_cvarlist,			517},
 	{"cvar_description",		PF_cvar_description,		518},
+	{"cvar_setdescription",		PF_cvar_setdescription,		0},	//FTESurf Patch 2302
 															//gap
 	{"log",						PF_Logarithm,				532},
 //	{"getsoundtime",			PF_Fixme,					533},
+	{"snd_getvis",				PF_snd_getvis,				0},	//FTESurf: snd_vis.c
+	{"snd_visimage",			PF_snd_visimage,			0},
 	{"soundlength",				PF_soundlength,				534},
 	{"buf_loadfile",			PF_buf_loadfile,			535},
 	{"buf_writefile",			PF_buf_writefile,			536},
@@ -2861,7 +3567,7 @@ static struct {
 	{"sprintf",					PF_sprintf,					627},
 //	{NULL,						PF_Fixme,					628},
 //	{NULL,						PF_Fixme,					629},
-	{"setkeybind",				PF_cl_setkeybind,			630},
+	{"setkeybind",				PF_M_setkeybind,			630},
 	{"getbindmaps",				PF_cl_GetBindMap,			631},
 	{"setbindmaps",				PF_cl_SetBindMap,			632},
 	{"crypto_getkeyfp",			PF_crypto_getkeyfp,			633},
@@ -3013,11 +3719,18 @@ static qboolean MP_KeyEvent(menu_t *menu, qboolean isdown, unsigned int devid, i
 		return false;
 #endif
 
+	mp_key_code = 0;	/*Patch 667: PF_m_clipboard_paste*/
 	if (setjmp(mp_abort))
+	{
+		mp_key_code = 0;
 		return true;
+	}
 
 	if (isdown)
 	{
+		mp_key_code = key;
+		if (IN_RealKeyDown() && (key == K_MOUSE1 || key == K_ENTER || key == K_GP_A || key == K_TOUCH))
+			mp_dlss_press = key;
 #ifndef NOBUILTINMENUS
 #ifdef _DEBUG
 		if (key == 'c')
@@ -3039,6 +3752,11 @@ static qboolean MP_KeyEvent(menu_t *menu, qboolean isdown, unsigned int devid, i
 		if (key && !(mpkeysdown[key>>3] & (1<<(key&7))))
 			return false;
 		mpkeysdown[key>>3] &= ~(1<<(key&7));
+		if (key && key == mp_dlss_press)
+		{
+			mp_dlss_press = 0;
+			mp_dlss_release = true;
+		}
 	}
 
 	menutime = Sys_DoubleTime();
@@ -3095,6 +3813,7 @@ static qboolean MP_KeyEvent(menu_t *menu, qboolean isdown, unsigned int devid, i
 	else
 		result = false;
 	inmenuprogs--;
+	mp_key_code = 0;
 
 	if (R2D_Flush)	//shouldn't be needed, but in case the mod is buggy.
 		R2D_Flush();
@@ -3124,6 +3843,7 @@ void MP_Shutdown (void)
 	if (temp && !inmenuprogs)
 		PR_ExecuteProgram(menu_world.progs, temp);
 
+	Plug_NativeUI_Release(menu_world.progs);
 	PR_Common_Shutdown(menu_world.progs, false);
 	menu_world.progs->Shutdown(menu_world.progs);
 	memset(&menu_world, 0, sizeof(menu_world));
@@ -3134,6 +3854,12 @@ void MP_Shutdown (void)
 #endif
 
 	Cmd_RemoveCommands(MP_ConsoleCommand_f);
+	mp_dlss_press = 0;
+	mp_dlss_release = false;
+	mp_pastevm++;	/*Patch 667: a line read or asked for is not the next VM's*/
+	mp_paste_chars = 0;
+	memset(mp_paste_text, 0, sizeof(mp_paste_text));
+	CL_PasteDrop(MP_PasteGive);
 
 	Key_Dest_Remove(kdm_menu);
 	key_dest_absolutemouse &= ~kdm_menu;
@@ -3186,6 +3912,24 @@ void VARGS Menu_Abort (const char *format, ...)
 		inmenuprogs = 0;
 		longjmp(mp_abort, 1);
 	}
+}
+
+/*
+FTESurf Patch 1550: Host_Frame's host_abort landing, where no VM call can still be live (Host_Frame is not
+re-entered). A Host_EndGame inside a menu builtin jumped past inmenuprogs-- and left the menu VM's call depth
+up; PR_ExecuteProgram collects only at depth 0, so menu.dat never collected again and its temp-string table
+grew until the game died (initlib.c PR_AllocTempStringLen). CSQC needs none of this: CL_Disconnect shut it down.
+*/
+void MP_HostAbort(void)
+{
+	int PDECL PR_ResetExecution(pubprogfuncs_t *ppf);	//qclib pr_exec.c
+	int depth, was = inmenuprogs;
+	inmenuprogs = 0;	//review: also when the VM is gone, or the next one inherits the count (MP_Executing, the P1259 pump)
+	if (!menu_world.progs)
+		return;
+	depth = PR_ResetExecution(menu_world.progs);
+	if (depth || was)
+		Con_Printf("menu.dat: the game ended inside one of its calls (depth %i); its call stack is reset\n", depth);
 }
 
 void MP_CvarChanged(cvar_t *var)
@@ -3294,6 +4038,7 @@ qboolean MP_Init (void)
 	menuprogparms.gametime = &menutime;
 #ifdef MULTITHREAD
 	menuprogparms.usethreadedgc = pr_gc_threaded.ival;
+	menuprogparms.gcwritewatch = pr_gc_writewatch.ival;
 #endif
 
 	menuprogparms.edicts = (struct edict_s **)&menu_edicts;
@@ -3326,6 +4071,8 @@ qboolean MP_Init (void)
 		menu_world.Get_CModel = MP_GetCModel;
 		menu_world.Get_FrameState = MP_Get_FrameState;
 
+		if (!++mp_vmsequence) ++mp_vmsequence;
+		menu_world.spawncount = mp_vmsequence;
 		menu_world.progs = InitProgs(&menuprogparms);
 		PR_Configure(menu_world.progs, PR_ReadBytesString(pr_menu_memsize.string), 16, pr_enable_profiling.ival);
 		mprogs = PR_LoadProgs(menu_world.progs, "menu.dat");
@@ -3432,6 +4179,20 @@ qboolean MP_ConsoleCommand(const char *cmdtext)
 		return false;
 	if (!mpfuncs.consolecommand)
 		return false;
+	/*FTESurf Patch 667: A CONSOLE LINE FOR THIS VM IS THE PLAYER'S TO TYPE.  It
+	  ran for anyone: stuffed text (RESTRICT_SERVER) and game code's localcmd
+	  (RESTRICT_INSECURE) pass a registered command's restriction compare, and
+	  cmd.c offers EVERY UNKNOWN WORD here whatever its level.  Our menu's test
+	  commands feed it keys, clicks and focus.  HARDENING, NOT A WALL: a level is
+	  kept by a bind (keys.c bindcmdlevel) and, since this patch, by an alias an
+	  insecure level made or calls (cmd.c), and nobody has shown those are the
+	  only roads.  What must not leak has its own gate (the paste prompt).  Both
+	  callers have Cmd_ExecLevel set: a command's handler, and cmd.c's tail.*/
+	if (Cmd_IsInsecure())
+	{
+		Con_DPrintf("menu: \"%s\" is not a server's or game code's to run\n", cmdtext);
+		return false;
+	}
 
 	if (setjmp(mp_abort))
 		return true;
@@ -3441,6 +4202,275 @@ qboolean MP_ConsoleCommand(const char *cmdtext)
 	PR_ExecuteProgram (menu_world.progs, mpfuncs.consolecommand);
 	inmenuprogs--;
 	return G_FLOAT(OFS_RETURN);
+}
+
+
+/*FTESurf Patch 1746: while the menu has the keys and asks for files (ui_dropfiles nonzero and a Menu_FileDropped
+  function), a map, picture or zone file dropped on the window or picked with sys_openfiledialog is copied to
+  dropped/<name> -- beside data/, where a server's CSQC cannot write -- and the menu is told on the next frame,
+  instead of the engine running it. True when taken.*/
+#define MP_DROP_MAX ((qofs_t)1<<30)
+typedef struct {char path[MAX_QPATH]; char name[MAX_QPATH];} mp_dropped_t;
+static void MP_FileDropped_Call(int iarg, void *data)
+{
+	mp_dropped_t *d = data;
+	void *pr_globals;
+	func_t f;
+	if (!menu_world.progs || !(f = PR_FindFunction(menu_world.progs, "Menu_FileDropped", PR_ANY)))
+		return;
+	if (setjmp(mp_abort))
+		return;
+	inmenuprogs++;
+	pr_globals = PR_globals(menu_world.progs, PR_CURRENT);
+	(((string_t *)pr_globals)[OFS_PARM0] = PR_TempString(menu_world.progs, d->path));
+	(((string_t *)pr_globals)[OFS_PARM1] = PR_TempString(menu_world.progs, d->name));
+	PR_ExecuteProgram(menu_world.progs, f);
+	inmenuprogs--;
+}
+qboolean MP_FileDropped(const char *fname, int nlen, vfsfile_t **file)
+{
+	cvar_t *want = Cvar_FindVar("ui_dropfiles");
+	char path[MAX_OSPATH], base[64], ext[16];
+	const char *b, *e;
+	mp_dropped_t d;
+	vfsfile_t *in, *out;
+	qofs_t len, done = 0;
+	char buf[65536];
+	int got, i, n;
+
+	if (!menu_world.progs || !want || !want->ival || !Key_Dest_Has(kdm_menu)	//a server can set the cvar, not open the menu
+		|| !PR_FindFunction(menu_world.progs, "Menu_FileDropped", PR_ANY))
+		return false;
+	if (nlen <= 0 || nlen >= (int)sizeof(path))
+		return false;
+	memcpy(path, fname, nlen);
+	path[nlen] = 0;
+	for (b = e = path; *e; e++)
+		if (*e == '/' || *e == '\\')
+			b = e+1;
+	COM_FileExtension(b, ext, sizeof(ext));
+	Q_strlwr(ext);
+	if (strcmp(ext, "bsp") && strcmp(ext, "png") && strcmp(ext, "jpg") && strcmp(ext, "jpeg") && strcmp(ext, "tga") && strcmp(ext, "json"))
+		return false;	//not a kind the upload takes: the engine runs it as before
+	//its name kept to what a map or picture name may be: letters, digits, _ - . (lowercase)
+	for (i = n = 0; b[i] && n < (int)sizeof(base)-1; i++)
+	{
+		char c = b[i];
+		if (c >= 'A' && c <= 'Z')
+			c += 'a'-'A';
+		if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')
+			base[n++] = c;
+	}
+	base[n] = 0;
+	if (n < 5 || *base == '.')
+		return false;
+	in = *file;
+	*file = NULL;
+	if (!in)
+		in = FS_OpenVFS(path, "rb", FS_SYSTEM);
+	if (!in)
+	{
+		Con_Printf("dropped file: cannot read %s\n", path);
+		return true;
+	}
+	len = VFS_GETLEN(in);
+	if (len == qofs_ErrorValue() || len <= 0 || len > MP_DROP_MAX)
+	{
+		Con_Printf("dropped file: %s is empty or over 1 GiB\n", base);
+		VFS_CLOSE(in);
+		return true;
+	}
+	Q_snprintfz(d.path, sizeof(d.path), "dropped/%s", base);
+	Q_strncpyz(d.name, base, sizeof(d.name));
+	FS_CreatePath(d.path, FS_GAMEONLY);
+	out = FS_OpenVFS(d.path, "wb", FS_GAMEONLY);
+	if (!out)
+	{
+		Con_Printf("dropped file: cannot write %s\n", d.path);
+		VFS_CLOSE(in);
+		return true;
+	}
+	while (done < len && (got = VFS_READ(in, buf, sizeof(buf))) > 0)
+	{
+		if (VFS_WRITE(out, buf, got) != got)
+			break;
+		done += got;
+	}
+	VFS_CLOSE(out);
+	VFS_CLOSE(in);
+	if (done != len)
+	{
+		Con_Printf("dropped file: copying %s failed\n", base);
+		FS_Remove(d.path, FS_GAMEONLY);
+		return true;
+	}
+	Con_Printf("dropped file: %s -> %s (%u KiB)\n", base, d.path, (unsigned int)(len/1024));
+	Cmd_AddTimer(0, MP_FileDropped_Call, 0, &d, sizeof(d));
+	return true;
+}
+
+/*FTESurf Patch 1746: float(float kind) sys_openfiledialog -- the desktop's own file picker on its own thread; the
+  file chosen arrives as a drop does (Menu_FileDropped). 0 when no picker exists here or one is already open.*/
+static qboolean mp_dialog_open;
+static void MP_FileDialogDone(void *ctx, void *data, size_t a, size_t b)
+{	//to the menu or nowhere: the menu's own button must never run a file (Host_RunFile would)
+	char *path = data;
+	vfsfile_t *none = NULL;
+	mp_dialog_open = false;
+	if (path && *path && !MP_FileDropped(path, strlen(path), &none))
+		Con_Printf("That file is not a map (.bsp), a picture (.png .jpg .tga) or a zone file (.json), or the window closed.\n");
+	free(path);
+}
+#if defined(_WIN32) && !defined(FTE_SDL) && !defined(WINRT)
+#include <commdlg.h>
+extern HWND mainwindow;
+static int MP_FileDialogThread(void *arg)
+{
+	static wchar_t file[1024];
+	char utf8[MAX_OSPATH*3];
+	OPENFILENAMEW ofn;
+	HMODULE lib = LoadLibraryA("comdlg32.dll");
+	BOOL (WINAPI *pGetOpenFileNameW)(LPOPENFILENAMEW) = lib?(void*)GetProcAddress(lib, "GetOpenFileNameW"):NULL;
+	HMODULE ole = LoadLibraryA("ole32.dll");
+	HRESULT (WINAPI *pCoInitializeEx)(LPVOID, DWORD) = ole?(void*)GetProcAddress(ole, "CoInitializeEx"):NULL;
+	char *result = NULL;
+
+	if (pCoInitializeEx)
+		pCoInitializeEx(NULL, 0x2/*COINIT_APARTMENTTHREADED*/);
+	file[0] = 0;
+	memset(&ofn, 0, sizeof(ofn));
+	ofn.lStructSize = sizeof(ofn);
+	ofn.hwndOwner = mainwindow;
+	ofn.lpstrFilter = L"Maps, pictures and zones\0*.bsp;*.png;*.jpg;*.jpeg;*.tga;*.json\0All files\0*.*\0";
+	ofn.lpstrFile = file;
+	ofn.nMaxFile = countof(file);
+	ofn.lpstrTitle = L"World of Surf: choose a file";
+	ofn.Flags = OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_EXPLORER;
+	if (pGetOpenFileNameW && pGetOpenFileNameW(&ofn)
+		&& WideCharToMultiByte(CP_UTF8, 0, file, -1, utf8, sizeof(utf8), NULL, NULL) > 0)
+		result = strdup(utf8);
+	COM_AddWork(WG_MAIN, MP_FileDialogDone, NULL, result, 0, 0);
+	return 0;
+}
+static qboolean MP_FileDialogAvailable(void) {return true;}
+#elif defined(__linux__) && !defined(ANDROID) && !defined(FTE_TARGET_WEB)
+#include <unistd.h>
+static qboolean MP_InPath(const char *exe)
+{
+	const char *p = getenv("PATH"), *colon;
+	char full[MAX_OSPATH];
+	for (; p && *p; p = colon?colon+1:NULL)
+	{
+		colon = strchr(p, ':');
+		Q_snprintfz(full, sizeof(full), "%.*s/%s", colon?(int)(colon-p):(int)strlen(p), p, exe);
+		if (access(full, X_OK) == 0)
+			return true;
+		if (!colon)
+			break;
+	}
+	return false;
+}
+static int MP_FileDialogThread(void *arg)
+{	//fixed command lines only: nothing from QC or a cvar reaches the shell
+	static const char *zenity = "zenity --file-selection --title='World of Surf: choose a file' "
+		"--file-filter='Maps, pictures and zones | *.bsp *.BSP *.png *.PNG *.jpg *.JPG *.jpeg *.tga *.json' "
+		"--file-filter='All files | *' 2>/dev/null";
+	static const char *kdialog = "kdialog --title 'World of Surf: choose a file' --getopenfilename . "
+		"'*.bsp *.BSP *.png *.PNG *.jpg *.JPG *.jpeg *.tga *.json' 2>/dev/null";
+	char line[MAX_OSPATH*2];
+	char *result = NULL;
+	FILE *f = popen(MP_InPath("zenity")?zenity:kdialog, "r");
+	if (f)
+	{
+		if (fgets(line, sizeof(line), f))
+		{
+			line[strcspn(line, "\r\n")] = 0;
+			if (*line == '/')
+				result = strdup(line);
+		}
+		pclose(f);
+	}
+	COM_AddWork(WG_MAIN, MP_FileDialogDone, NULL, result, 0, 0);
+	return 0;
+}
+static qboolean MP_FileDialogAvailable(void) {return MP_InPath("zenity") || MP_InPath("kdialog");}
+#else
+static int MP_FileDialogThread(void *arg) {return 0;}
+static qboolean MP_FileDialogAvailable(void) {return false;}
+#endif
+static void QCBUILTIN PF_m_sys_openfiledialog(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	void *thread;
+	G_FLOAT(OFS_RETURN) = 0;
+	if (mp_dialog_open || !MP_FileDialogAvailable())
+		return;
+	thread = Sys_CreateThread("filedialog", MP_FileDialogThread, NULL, THREADP_NORMAL, 0);
+	if (!thread)
+		return;
+	Sys_DetachThread(thread);
+	mp_dialog_open = true;
+	G_FLOAT(OFS_RETURN) = 1;
+}
+
+#if defined(_WIN32) && !defined(WINRT)
+#include <shellapi.h>
+#endif
+// P2670: only these public HTTPS destinations. Neither QC, console text nor a server
+// supplies an address. The browser handles downloads; FTE never installs or executes them.
+static void QCBUILTIN PF_m_sys_dlss_link(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const char *url;
+	float which = G_FLOAT(OFS_PARM0);
+	G_FLOAT(OFS_RETURN) = 0;
+	if (which == 1)
+		url = "https://github.com/ProtoAus/ftequakers/tree/main/tools/dlss";
+	else if (which == 2)
+#ifdef _WIN32
+		url = "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Windows_x86_64/rel/nvngx_dlss.dll";
+#else
+		url = "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.9.16";
+#endif
+	else if (which == 3)
+		url = "https://d1oqksizpb0e3d.cloudfront.net/rtx-remix-ngx_sdk_dlnr@2.7z";
+	else
+		return;
+	if (COM_CheckParm("-nobrowse"))
+	{
+		Con_Printf("sys_dlss_link: %s (-nobrowse: not opened)\n", url);
+		G_FLOAT(OFS_RETURN) = 1;
+		return;
+	}
+	if (!mp_dlss_release || !Key_Dest_Has(kdm_menu) || cls.demoplayback)
+		return;
+	mp_dlss_release = false;
+#if defined(_WIN32) && !defined(WINRT)
+	G_FLOAT(OFS_RETURN) = (INT_PTR)ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL) > 32;
+#elif defined(__linux__) && !defined(ANDROID) && !defined(FTE_TARGET_WEB)
+	if (MP_InPath("xdg-open"))
+	{
+		pid_t pid = fork();
+		if (pid == 0)
+		{
+			execlp("xdg-open", "xdg-open", url, (char *)NULL);
+			_exit(127);
+		}
+		G_FLOAT(OFS_RETURN) = pid > 0;
+	}
+#endif
+	Con_Printf("sys_dlss_link: %s\n", url);
+}
+
+// P2703: float(float start) sys_fsr4_install: VK_FSR4_Install (vk_fsr.inc). It starts from a real click in the menu only.
+static void QCBUILTIN PF_m_sys_fsr4_install(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+#ifdef VKQUAKE
+	qboolean start = G_FLOAT(OFS_PARM0) == 1 && mp_dlss_release && Key_Dest_Has(kdm_menu) && !cls.demoplayback;
+	if (start)
+		mp_dlss_release = false;
+	G_FLOAT(OFS_RETURN) = qrenderer == QR_VULKAN ? VK_FSR4_Install(start) : 0;
+#else
+	G_FLOAT(OFS_RETURN) = 0;
+#endif
 }
 
 void MP_CoreDump_f(void)
@@ -3539,6 +4569,9 @@ static void MP_Profile_f(void)
 			Con_Printf("Enabled menuqc Profiling.\n");
 }
 
+#ifdef WEBCLIENT	//FTESurf Patch 1670: read-only; tells the menu a Download may start during a local game (cl_parse.c)
+static cvar_t cl_download_localgame = CVARFD("cl_download_localgame", "1", CVAR_NOSET|CVAR_NOSAVE, "Read-only: the menu's map downloads start during a local game too (from the web mirror).");
+#endif
 void MP_RegisterCvarsAndCmds(void)
 {
 	Cmd_AddCommand("coredump_menuqc", MP_CoreDump_f);
@@ -3556,11 +4589,18 @@ void MP_RegisterCvarsAndCmds(void)
 	Cvar_Register(&forceqmenu, MENUPROGSGROUP);
 	Cvar_Register(&pr_menu_coreonerror, MENUPROGSGROUP);
 	Cvar_Register(&pr_menu_memsize, MENUPROGSGROUP);
+#ifdef WEBCLIENT
+	Cvar_Register(&cl_download_localgame, MENUPROGSGROUP);
+#endif
 }
 
 qboolean MP_UsingGamecodeLoadingScreen(void)
 {
 	return menu_world.progs && mpfuncs.drawloading;
+}
+qboolean MP_Executing(void)
+{
+	return inmenuprogs > 0;
 }
 
 int MP_GetServerCategory(int index)
@@ -3630,6 +4670,8 @@ void MP_Draw(void)
 
 	inmenuprogs++;
 	PR_RunThreads(&menu_world);
+	if (mp_paste_chars)
+		MP_Paste_Flush();	/*Patch 667: a line that came late, or by the prompt's yes*/
 
 	pr_globals = PR_globals(menu_world.progs, PR_CURRENT);
 
@@ -3643,7 +4685,9 @@ void MP_Draw(void)
 			((float *)pr_globals)[OFS_PARM0+2] = 0;
 
 			((float *)pr_globals)[OFS_PARM1] = scr_disabled_for_loading;
+			Plug_NativeUI_Begin(menu_world.progs, 1);
 			PR_ExecuteProgram(menu_world.progs, mpfuncs.drawloading);
+			Plug_NativeUI_End(menu_world.progs);
 		}
 	}
 	else if (mpfuncs.draw)
@@ -3669,8 +4713,11 @@ void MP_Draw(void)
 			((float *)pr_globals)[OFS_PARM1+2] = 0;
 		}
 
+		Plug_NativeUI_Begin(menu_world.progs, 1);
 		PR_ExecuteProgram(menu_world.progs, mpfuncs.draw);
+		Plug_NativeUI_End(menu_world.progs);
 	}
+	mp_dlss_release = false;
 	inmenuprogs--;
 }
 

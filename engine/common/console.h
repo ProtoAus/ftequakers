@@ -106,6 +106,12 @@ extern conchar_t q3codemasks[MAXQ3COLOURS];
 #define CONL_NONOTIFY	(1u<<1)
 #define CONL_BREAKPOINT	(1u<<2)	//red
 #define CONL_EXECUTION	(1u<<3)	//yellow
+/*FTESurf Patch 242: this line was printed as an error or a warning, so the
+  notify overlay ages it with con_notifytime_error instead of con_notifytime.
+  Set in Con_PrintCon from the CON_ERROR / CON_WARNING marker the text already
+  begins with -- see the essay there for why that is the signal rather than a
+  new print level.  flags is an unsigned char and bits 0-3 were in use.*/
+#define CONL_ERROR		(1u<<4)
 typedef struct conline_s {
 	struct conline_s *older;
 	struct conline_s *newer;
@@ -130,12 +136,17 @@ enum
 	CB_SELECTED		= 7,	//selection ended (deferred until drawing to ensure selections happen properly)
 	CB_TAPPED		= 8,	//quick-tap ended (deferred until drawing to ensure selections happen properly)
 	CB_SCROLLBAR	= 9,	//nettest: dragging the window scrollbar thumb (absolute positioning)
+	CB_INPUTSEL		= 10,	//FTESurf Patch 1642: mouse1 held on the input line: the caret follows the mouse, selecting from inputanchor
+	CB_INPUTUP		= 11,	//FTESurf Patch 1642: ...released (finished at the next draw, so a quick click still lands)
+	CB_INPUTWORD	= 12,	//FTESurf Patch 1642: double-click on the input line: select the word (finished at the next draw)
 
 	//the flags part
+	CB_SIZETOP		= (1u<<27),	//FTESurf Patch 3001
 	CB_STALE		= (1u<<28),	//WAS held last frame - to make sure we still do stuff when released on the same frame.
 	CB_SIZELEFT		= (1u<<29),
 	CB_SIZERIGHT	= (1u<<30),
 	CB_SIZEBOTTOM	= (1u<<31),
+#define CB_SIZEANY (CB_SIZETOP|CB_SIZELEFT|CB_SIZERIGHT|CB_SIZEBOTTOM)
 };
 enum
 {
@@ -149,6 +160,7 @@ enum
 	CONF_NOWRAP			= 1u<<7,
 	CONF_KEEPSELECTION	= 1u<<8,	//there's text selected, keep it selected.
 	CONF_BACKSELECTION	= 1u<<9,	//a hint that the text was selected from the end
+	CONF_FROMCSQC		= 1u<<10,	//FTESurf: csprogs printed to, drew or fed input to it: its links are csprogs' own (keys.c)
 };
 typedef struct console_s
 {
@@ -172,6 +184,11 @@ typedef struct console_s
 	int notif_l;
 	float notif_fade;		// will be transparent for this long when fading
 	float notif_t;
+	float notif_t_err;		//FTESurf Patch 242: ...and this long for a CONL_ERROR line.
+	int notif_style;		//FTESurf Patch 242: 0 oldest-first, 1 newest-first, 2 newest-first from the bottom.
+	qboolean pendingerror;	//FTESurf Patch 242: the text being printed began with an error/warning
+							//marker, and the line it lands on is not finished yet.  Lives on the
+							//console rather than in a local because Con_Printf need not end in '\n'.
 	int maxlines;
 	conline_t *oldest;
 	conline_t *current;		// line where next message will be printed
@@ -203,8 +220,13 @@ typedef struct console_s
 	unsigned int	selstartoffset, selendoffset;
 	float mousedown[2];	//x,y position that the current buttons were clicked.
 	unsigned int buttonsdown;
+	int closekey;		//pointer key that armed CB_CLOSE
 	float mousecursor[2];	//x,y
 	float mousedowntime;	//time mouse1 last went down, to detect double-clicks
+	qboolean mouseoninput;	//FTESurf Patch 1642: the last draw put the input line under the mouse
+	int inputorigin;		//FTESurf Patch 1642: ...and drew its first character at this pixel x
+	int inputanchor;		//FTESurf Patch 1642: where a CB_INPUTSEL drag selects from; -1 = the press point
+	float wnd_restore[4];	//FTESurf Patch 3001: x y w h before the title bar was double-clicked; [2] 0 = none
 
 	struct console_s *next;
 } console_t;
@@ -223,6 +245,8 @@ extern	console_t	*con_chat;
 extern	unsigned char	*key_lines[CON_EDIT_LINES_MASK+1];
 extern	int		edit_line;
 extern	int		key_linepos;
+extern	int		key_selanchor;	//FTESurf Patch 1642: the input line's selection runs from here to key_linepos; -1 = none
+extern	double	key_caretmoved;	//FTESurf Patch 1642: realtime of the last edit or caret move
 extern	int		history_line;
 
 //extern int con_totallines;
@@ -240,6 +264,35 @@ void Con_History_Load(void);
 struct font_s;
 void Con_DrawOneConsole(console_t *con, qboolean focused, struct font_s *font, float fx, float fy, float fsx, float fsy, float lineagelimit);
 void Con_DrawConsole (int lines, qboolean noback);
+/*
+FTESurf Patch 211: the windowed console's two variable sizes, with ONE speller each.
+
+Both were bare 8/16/24 literals typed into console.c (which draws the bar and the
+scrollbar) and independently into keys.c (which decides where you clicked). They
+have to agree, and when they do not the failure is silent -- a title bar that
+draws at one height and is grabbable at another, with nothing in any log to say
+so. CON_WNDBORDER is the third size and is deliberately still a constant: it is
+the left inset, and it is the origin mousecursor[] is measured from, so it is
+layout rather than a hit target.
+
+FTESurf Patch 213 adds the third accessor. The resize grips used to be
+CON_WNDBORDER too, which is why they could not be widened without moving the
+text inset with them.
+*/
+int Con_WindowTitleHeight(void);	//title bar height, in virtual pixels
+int Con_WindowScrollWidth(void);	//scrollbar strip width, in virtual pixels
+int Con_WindowGripSize(void);		//right/bottom resize grips, in virtual pixels
+//FTESurf Patch 3001 (con_window_clean 2): any edge resizes, the typing line is a box of its own
+qboolean Con_WindowPlain(void);
+int Con_WindowInset(void);		//what the right and bottom edges take from the inside
+unsigned int Con_WindowEdge(struct console_s *w, float x, float y);	//CB_SIZE* under a point measured from the window's corner
+float Con_WindowTrackHeight(struct console_s *w);	//the scrollbar's, and the log's
+void Con_WindowMinSize(float *w, float *h);
+void Con_WindowSettled(struct console_s *w);	//a drag ended
+void Con_WindowFull(struct console_s *w);	//fill the screen, or go back
+int Con_CompletionRowAt(console_t *con, float x, float y);	//FTESurf Patch 846: popup row under a point
+int Con_CompletionPopupRows(console_t *con, float *x, float *y, float *rowh);
+#define CON_WNDBORDER 8
 void Con_ExpandConsoleSelection(console_t *con);
 char *Con_CopyConsole(console_t *con, qboolean nomarkup, qboolean onlyiflink, qboolean forceutf8);
 void Con_Print (const char *txt);
@@ -255,6 +308,9 @@ void VARGS Con_DLPrintf (int level, const char *fmt, ...) LIKEPRINTF(2);	//devel
 void VARGS Con_ThrottlePrintf (float *timer, int developerlevel, const char *fmt, ...) LIKEPRINTF(3); //for spammed warnings, so they don't spam prints with every single frame/call. the timer arg should be a static local.
 void VARGS Con_SafePrintf (const char *fmt, ...) LIKEPRINTF(1);
 void Con_Footerf(console_t *con, qboolean append, const char *fmt, ...) LIKEPRINTF(3); 
+void Con_InputShowAll(conchar_t *c, conchar_t *end);	//FTESurf: the input line, drawn and measured whole
+const char *Con_EscapeConsoleMarkup(const char *text, char *out, size_t outsize);
+const char *Con_LinkSafeName(const char *name, char *out, size_t outsize);	//FTESurf: a name inside a link the engine makes
 void Con_Clear_f (void);
 void Con_DrawNotify (void);
 void Con_ClearNotify (void);
@@ -287,4 +343,3 @@ void Con_NotifyBox (char *text);	// during startup for sound / cd warnings
 #else
 #define TRACE(x)
 #endif
-

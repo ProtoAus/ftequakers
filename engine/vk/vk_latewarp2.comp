@@ -1,0 +1,225 @@
+#version 450
+/*FTESurf Patch 2700: r_latewarp 2's picture on Vulkan, one dispatch a present. vk_latewarp2.inc drives it; the compiled
+  form is vk_latewarp2_spv.h:  tools/vk_latewarp2_spv.sh
+
+  The OpenGL presenter (gl/gl_latewarp2.c) lifts the picture into a depth mesh and draws it from the moved eye. A compute
+  queue draws no meshes, so this goes the other way: each pixel follows the line on which the drawn picture can hold what
+  it now sees, from the nearest thing out, and takes the first surface it meets. PASS 0 prepares that once a frame: the
+  nearest scenery in every 16-pixel tile, and in the whole picture. PASS 1 is the picture.
+  Rows run top-down here; the matrices are the engine's (GL clip space, y up, depth*2-1).*/
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(constant_id = 0) const int PASS = 1;
+
+layout(set = 0, binding = 0) uniform sampler2D s_scene;	//linear
+layout(set = 0, binding = 1) uniform sampler2D s_depth;	//nearest
+layout(set = 0, binding = 2) uniform sampler2D s_hud;
+layout(set = 0, binding = 3) uniform writeonly image2D o_image;
+layout(set = 0, binding = 4, r32f) uniform image2D i_tiles;
+layout(set = 0, binding = 5, std430) buffer nearest_s { uint nearest; };
+layout(set = 0, binding = 6, std140) uniform params_s
+{
+	mat4 u_warp;	//the 3x3 turn: display clip -> drawn clip, for any depth
+	mat4 u_back;	//turned and moved clip -> drawn clip
+	vec4 u_crop;	//xy: the share of the scene the display shows (r_latewarp_overscan); z: where the weapon ends in depth
+	ivec4 u_size;	//xy: display pixels; zw: tiles
+	ivec4 u_flags;	//x: 1 a scene; y: 1 hold the weapon; z: 1 follow the movement; w: 1 write sRGB
+};
+#define VMDEPTH (u_crop.z)
+#define TILE 16
+
+vec2 ndc2uv(vec2 p) { return vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5); }
+
+//scenery depth in clip space (-1..1); the weapon has hidden what lies there (hidden = true) unless it turns with the rest
+float scenery(vec2 uv, out bool hidden)
+{
+	float d = textureLod(s_depth, uv, 0.0).r;
+	hidden = false;
+	if (d < VMDEPTH)
+	{
+		hidden = u_flags.y != 0;
+		d = 1.0;
+	}
+	return d * 2.0 - 1.0;
+}
+
+void tiles()
+{
+	ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = textureSize(s_depth, 0);
+	ivec2 from, to, p;
+	float n = 1.0;
+	if (any(greaterThanEqual(t, u_size.zw)))
+		return;
+	//half a tile more on every side: a 16-pixel step that starts in a tile stays in what the tile knows of
+	from = max(ivec2((vec2(t) - 0.5) * vec2(size) / vec2(u_size.zw)), ivec2(0));
+	to = min(ivec2((vec2(t) + 1.5) * vec2(size) / vec2(u_size.zw)) + 1, size);
+	for (p.y = from.y; p.y < to.y; p.y += 2)
+		for (p.x = from.x; p.x < to.x; p.x += 2)
+		{
+			float d = texelFetch(s_depth, p, 0).r;
+			if (d >= VMDEPTH)
+				n = min(n, d);
+		}
+	imageStore(i_tiles, t, vec4(n * 2.0 - 1.0));
+	atomicMin(nearest, floatBitsToUint(n));
+}
+
+/*What the moved eye sees at this pixel, as a place in the drawn picture. A line of sight stays a straight line in the drawn
+  picture's (x, y, depth): it runs from a, as near as the nearest scenery drawn, to b, infinitely far.*/
+vec2 follow(vec2 p, vec2 turned)
+{
+	float n = uintBitsToFloat(nearest) * 2.0 - 1.0;
+	vec4 A = u_back * vec4(p, -1.0, 1.0), B = u_back * vec4(p, 1.0, 1.0);
+	vec3 a, b;
+	vec2 uva, uvb, best, pix, ts = vec2(u_size.zw);
+	float len, s, ds, last = 0.0, bestd = -2.0;
+	bool behind = false, hidden;
+	int i, k, count;
+	if (n >= 1.0 || B.w <= 0.0001)
+		return turned;	//nothing but sky, or a line that never enters the drawn picture
+	if (A.w <= 0.0001)
+	{	//the near end lies behind the drawn eye (moving back): start where the line enters in front of it
+		float t = (0.001 - A.w) / (B.w - A.w);
+		A = mix(A, B, t);
+	}
+	a = A.xyz / A.w;
+	b = B.xyz / B.w;
+	if (b.z - a.z <= 1e-7)
+		return clamp(ndc2uv(b.xy), 0.0, 1.0);	//clip depth grows along the line unless the turn is absurd
+	a = mix(a, b, clamp((n - 1e-4 - a.z) / (b.z - a.z), 0.0, 1.0));
+	uva = ndc2uv(a.xy);
+	uvb = ndc2uv(b.xy);
+	{	//only the part inside the picture can be looked at; nearer than its edge there is nothing to find
+		vec2 d = uvb - uva, inv = 1.0 / mix(d, vec2(1e-9), lessThan(abs(d), vec2(1e-9)));
+		vec2 t0 = (vec2(0.0) - uva) * inv, t1 = (vec2(1.0) - uva) * inv;
+		vec2 lo = min(t0, t1), hi = max(t0, t1);
+		float enter = max(max(lo.x, lo.y), 0.0), leave = min(min(hi.x, hi.y), 1.0);
+		if (enter >= leave)
+			return clamp(uvb, 0.0, 1.0);
+		s = enter;
+		pix = d * vec2(u_size.xy) / u_crop.xy;
+		len = length(pix);
+		if (len < 0.25)
+			return uvb;
+		count = clamp(int(ceil((leave - enter) * len / float(TILE))), 1, 48);
+		ds = (leave - enter) / float(count);
+	}
+	best = clamp(uvb, 0.0, 1.0);
+	float s0 = s;
+	float slope = max(b.z - a.z, 1e-9);	//clip depth over the whole line
+	last = s;
+	for (i = 0; i < count; i++, s += ds)
+	{
+		float e = s + ds, z1 = a.z + slope * e;
+		vec2 mid = mix(uva, uvb, s + 0.5 * ds);
+		//in front of everything around here: nothing to meet in this step
+		if (!behind && z1 < imageLoad(i_tiles, clamp(ivec2(mid * ts), ivec2(0), u_size.zw - 1)).r)
+		{
+			last = e;
+			continue;
+		}
+		for (k = 1; k <= 4; k++)
+		{
+			float t = s + ds * 0.25 * float(k), z = a.z + slope * t;
+			vec2 uv = mix(uva, uvb, t);
+			float d = scenery(uv, hidden);
+			if (!hidden && d > z)
+			{	//in front of what was drawn here (again)
+				behind = false;
+				last = t;
+				continue;
+			}
+			if (!behind)
+			{	//passed something since `last`: is it a surface met, or the edge of one passed behind?
+				float lo = last, hi = t, dh = d;
+				bool hh = hidden;
+				for (int j = 0; j < 5 && (hi - lo) * len > 0.4; j++)
+				{
+					float m = 0.5 * (lo + hi);
+					bool hm;
+					float dm = scenery(mix(uva, uvb, m), hm);
+					if (!hm && dm > a.z + slope * m)
+						lo = m;
+					else
+					{
+						hi = m;
+						dh = dm;
+						hh = hm;
+					}
+				}
+				//the depth it is off by, as pixels along the line: under two is the surface itself
+				if (!hh && (a.z + slope * hi - dh) / slope * len < 2.0)
+					return mix(uva, uvb, hi);
+				//behind it now. If the line never comes out again, what was seen just beside the thing stands in
+				behind = true;
+				lo = max(lo - 1.0 / len, s0);
+				best = mix(uva, uvb, lo);
+				bestd = scenery(best, hh);
+				if (hh)
+					bestd = -2.0;
+				continue;
+			}
+			else if (!hidden && (z - d) / slope * len < 2.0)
+				return uv;	//met from behind: the scenery past the edge
+			//never drawn: hidden by something nearer. The farthest thing seen on the way stands in
+			if (!hidden && d > bestd + 0.02 * (1.0 - bestd))
+			{
+				bestd = d;
+				best = uv;
+			}
+		}
+	}
+	if (!behind)
+		best = clamp(uvb, 0.0, 1.0);
+	return best;
+}
+
+vec3 tosrgb(vec3 c)
+{
+	c = clamp(c, 0.0, 1.0);
+	return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThanEqual(c, vec3(0.0031308)));
+}
+
+void picture()
+{
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	vec2 uv = (vec2(px) + 0.5) / vec2(u_size.xy);
+	vec3 col = vec3(0.0);
+	vec4 hud;
+	if (any(greaterThanEqual(px, u_size.xy)))
+		return;
+	hud = textureLod(s_hud, uv, 0.0);
+	if (u_flags.x != 0 && hud.a < 1.0)
+	{
+		vec2 center = (uv - 0.5) * u_crop.xy + 0.5, at;
+		bool hold = u_flags.y != 0;
+		if (hold && textureLod(s_depth, center, 0.0).r < VMDEPTH)
+			at = center;	//the weapon stays where it was drawn
+		else
+		{
+			vec2 p = vec2(center.x * 2.0 - 1.0, 1.0 - center.y * 2.0);
+			vec3 h = mat3(u_warp) * vec3(p, 1.0);
+			at = h.z > 0.001 ? ndc2uv(clamp(h.xy / h.z, -1.0, 1.0)) : center;
+			if (u_flags.z != 0)
+				at = follow(p, at);
+			if (hold && textureLod(s_depth, at, 0.0).r < VMDEPTH)
+			{	//what the weapon hid was never drawn: the scenery one step further along, or as drawn here
+				vec2 f = at + (at - center);
+				at = textureLod(s_depth, f, 0.0).r < VMDEPTH ? center : f;
+			}
+		}
+		col = textureLod(s_scene, at, 0.0).rgb;
+	}
+	col = hud.rgb + col * (1.0 - hud.a);
+	if (u_flags.w != 0)
+		col = tosrgb(col);
+	imageStore(o_image, px, vec4(col, 1.0));
+}
+
+void main()
+{
+	if (PASS == 0)
+		tiles();
+	else
+		picture();
+}

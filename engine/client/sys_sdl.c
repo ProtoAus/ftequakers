@@ -921,6 +921,8 @@ static void FS_OpenFilePicker_f(void)
 		{"Mods", "fmf"},
 		{"All Files", "*"},
 	};
+	if (Cmd_IsInsecure())
+		return;
 	SDL_ShowOpenFileDialog(FS_OpenFilePicked, NULL, sdlwindow, exts, countof(exts), NULL, true);
 }
 
@@ -1723,6 +1725,12 @@ void Sys_WaitOnThread(void *thread)
 {
 	SDL_WaitThread((SDL_Thread *)thread, NULL);
 }
+void Sys_DetachThread(void *thread)	//FTESurf Patch 1746
+{
+#if SDL_VERSION_ATLEAST(2,0,2)
+	SDL_DetachThread((SDL_Thread *)thread);
+#endif
+}
 
 
 /* Mutex calls */
@@ -1845,6 +1853,11 @@ qboolean Sys_ConditionWait(void *condv)
 	return true;
 }
 
+qboolean Sys_ConditionWaitMs(void *condv, unsigned int ms)
+{
+	return SDL_WaitConditionTimeout(((condvar_t *)condv)->cond, ((condvar_t *)condv)->mutex, ms);
+}
+
 qboolean Sys_ConditionSignal(void *condv)
 {
 	SDL_SignalCondition(((condvar_t *)condv)->cond);
@@ -1916,6 +1929,11 @@ qboolean Sys_UnlockConditional(void *condv)
 qboolean Sys_ConditionWait(void *condv)
 {
 	return !SDL_CondWait(((condvar_t *)condv)->cond, ((condvar_t *)condv)->mutex);
+}
+
+qboolean Sys_ConditionWaitMs(void *condv, unsigned int ms)
+{
+	return !SDL_CondWaitTimeout(((condvar_t *)condv)->cond, ((condvar_t *)condv)->mutex, ms);
 }
 
 qboolean Sys_ConditionSignal(void *condv)

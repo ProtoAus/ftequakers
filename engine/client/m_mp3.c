@@ -962,6 +962,8 @@ void Media_RemoveTrack(const char *fname)
 #if !defined(NOMEDIAMENU) && !defined(NOBUILTINMENUS)
 void M_Media_Add_f (void)
 {
+	if (Cmd_IsInsecure())
+		return;	//the local user's
 	char *fname = Cmd_Argv(1);
 
 	if (!loadedtracknames)
@@ -976,6 +978,8 @@ void M_Media_Add_f (void)
 }
 void M_Media_Remove_f (void)
 {
+	if (Cmd_IsInsecure())
+		return;	//the local user's
 	char *fname = Cmd_Argv(1);
 
 	if (Cmd_Argc() == 1)
@@ -2889,7 +2893,8 @@ double capturelastvideotime;	//time of last video frame
 int captureframe;
 fbostate_t capturefbo;
 int captureoldfbo;
-qboolean capturingfbo;
+qboolean capturingfbo;		//it draws into a target of its own size
+static int capturefilmwidth, capturefilmheight;
 texid_t	capturetexture;
 qboolean captureframeforce;
 
@@ -2931,6 +2936,7 @@ cvar_t capturesoundbits = CVAR("capturesoundbits", "16");
 cvar_t capturemessage = CVAR("capturemessage", "");
 cvar_t capturethrottlesize = CVARD("capturethrottlesize", "0", "If set, capturing will slow down significantly if there is less disk space available than this cvar (in mb). This is useful when recording a stream to (ram)disk while another program is simultaneously consuming frames.");
 qboolean recordingdemo;
+static qboolean capture_killedcards;	//FTESurf Patch 1747: Media_InitFakeSoundDevice shut the real ones
 
 media_encoder_funcs_t *currentcapture_funcs;
 void *currentcapture_ctx;
@@ -3055,6 +3061,514 @@ static media_encoder_funcs_t capture_raw =
 	capture_raw_end
 };
 #endif
+
+/*FTESurf Patch 1747: the ffmpeg program as an encoder. Frames go raw to its stdin (no shell: an argument vector),
+  audio to a raw file beside the output; at the end a thread waits for it and muxes the two (-c:v copy, AAC).
+  Everything it is told is numeric or from a fixed list: capture_outwidth/height (scaled, lanczos -- render
+  larger for supersampling), capture_blurframes (tmix: subframes merged per output frame, a shutter),
+  capture_outrate (fps: capturerate is the subframe rate when blurring), capture_codec and capture_crf.*/
+cvar_t capturefixed = CVARD("capturefixed", "0", "1: capture steps the game (and a listen server) by exactly 1/capturerate per frame outside demos too, and capturedemowidth/height render it offscreen. For video of replays.");
+static cvar_t capture_maxrate = CVARFD("capture_maxrate", "7680", CVAR_NOSET, "Maximum input rate for fixed-step FFmpeg capture (120 output fps times 64 subframes).");
+static cvar_t capture_hidehud = CVARD("capture_hidehud", "0", "Hide engine-drawn HUD overlays while recording fixed-step video. Does not control game-code HUD elements.");
+cvar_t capture_outwidth = CVARD("capture_outwidth", "0", "ffmpeg driver: scale frames to this width (0 = as rendered). Render larger (capturedemowidth) to supersample.");
+cvar_t capture_outheight = CVARD("capture_outheight", "0", "ffmpeg driver: scale frames to this height (0 = as rendered).");
+cvar_t capture_outrate = CVARD("capture_outrate", "0", "ffmpeg driver: the video's frame rate when capturerate is higher (motion blur subframes); 0 = capturerate.");
+cvar_t capture_blurframes = CVARD("capture_blurframes", "0", "ffmpeg driver: subframes averaged into each output frame (1 or 0 = no motion blur).");
+static cvar_t capture_snow_streaks = CVARFD("capture_snow_streaks", "-1", CVAR_ARCHIVE,
+	"Snow streaks in videos: -1 auto (off when blending subframes), 0 off, 1 use your normal setting. Applies at capture start.");
+static cvar_t capture_snow_streaks_off = CVARFD("capture_snow_streaks_off", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER,
+	"1 while video capture suppresses simulated snow streaks.");
+cvar_t capture_codec = CVARD("capture_codec", "h264", "ffmpeg driver: h264, h264_nvenc, hevc, hevc_nvenc or av1.");
+cvar_t capture_crf = CVARD("capture_crf", "16", "ffmpeg driver: quality, lower is better (x264/x265 crf, nvenc cq).");
+cvar_t capture_held = CVARFD("capture_held", "0", CVAR_NOSET, "1 while a capture is paused (a menu or the console is up): nothing is recorded and a forced clock does not run.");
+cvar_t capture_ffmpeg = CVARFD("capture_ffmpeg", "", CVAR_NOSET|CVAR_NOTFROMSERVER, "The ffmpeg program the ffmpeg capture driver found at startup (empty: none, so it is unavailable). Only shows it: changing this does not change the program.");
+cvar_t capture_ffmpeg_last = CVARFD("capture_ffmpeg_last", "", CVAR_NOSET, "The ffmpeg driver's last result: encoding <file>, saved <file> or failed <why>.");
+
+static qboolean FF_Exists(const char *path);
+//FTESurf P1977: the program a recording starts. Media_FFmpegFind sets it once, at startup; capture_ffmpeg
+//only shows it, because a forced cvar set (a server's lock, a map key) can change even a NOSET cvar.
+static char ffmpeg_path[MAX_OSPATH];
+static void Media_FFmpegSet(const char *path)
+{
+	Q_strncpyz(ffmpeg_path, path, sizeof(ffmpeg_path));
+	Cvar_ForceSet(&capture_ffmpeg, ffmpeg_path);
+}
+static void Media_FFmpegFind(void)
+{
+	char path[MAX_OSPATH];
+	const char *p, *sep;
+#ifdef _WIN32
+	const char *exe = "ffmpeg.exe";
+	const char delim = ';';
+#else
+	const char *exe = "ffmpeg";
+	const char delim = ':';
+#endif
+	Q_snprintfz(path, sizeof(path), "%s%s", com_gamepath, exe);
+	if (FF_Exists(path))
+	{
+		Media_FFmpegSet(path);
+		return;
+	}
+	for (p = getenv("PATH"); p && *p; p = sep?sep+1:NULL)
+	{
+		sep = strchr(p, delim);
+		Q_snprintfz(path, sizeof(path), "%.*s/%s", sep?(int)(sep-p):(int)strlen(p), p, exe);
+		if (FF_Exists(path))
+		{
+			Media_FFmpegSet(path);
+			return;
+		}
+		if (!sep)
+			break;
+	}
+	Media_FFmpegSet("");
+}
+
+#ifdef _WIN32
+typedef HANDLE ffpid_t;
+typedef HANDLE ffpipe_t;
+#define FF_NOPIPE NULL
+static void FF_Quote(char *out, size_t outsize, const char *arg)
+{	//one argument for CreateProcess' parser: quoted when it has a space (no argument here has a quote in it). No va(): threads.
+	qboolean q = !!strchr(arg, ' ');
+	if (q) Q_strncatz(out, "\"", outsize);
+	Q_strncatz(out, arg, outsize);
+	Q_strncatz(out, q?"\" ":" ", outsize);
+}
+static qboolean FF_Exists(const char *path)
+{
+	wchar_t w[MAX_OSPATH];
+	DWORD a;
+	if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, w, countof(w)))
+		return false;
+	a = GetFileAttributesW(w);
+	return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+static void FF_Remove(const char *path)
+{
+	wchar_t w[MAX_OSPATH];
+	if (MultiByteToWideChar(CP_UTF8, 0, path, -1, w, countof(w)))
+		DeleteFileW(w);
+}
+static qboolean FF_Spawn(const char **argv, ffpid_t *pid, ffpipe_t *in)
+{
+	char cmd[8192];
+	wchar_t *wcmd;
+	SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
+	STARTUPINFOW si;
+	PROCESS_INFORMATION pi;
+	HANDLE rd = NULL, wr = NULL;
+	int i;
+	*cmd = 0;
+	for (i = 0; argv[i]; i++)
+		FF_Quote(cmd, sizeof(cmd), argv[i]);
+	wcmd = malloc(sizeof(*wcmd)*8192);
+	if (!wcmd || !MultiByteToWideChar(CP_UTF8, 0, cmd, -1, wcmd, 8192) || (in && !CreatePipe(&rd, &wr, &sa, 1<<20)))
+	{
+		free(wcmd);
+		return false;
+	}
+	if (in)
+		SetHandleInformation(wr, HANDLE_FLAG_INHERIT, 0);
+	memset(&si, 0, sizeof(si));
+	si.cb = sizeof(si);
+	si.dwFlags = STARTF_USESTDHANDLES;
+	si.hStdInput = in?rd:GetStdHandle(STD_INPUT_HANDLE);
+	si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+	si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+	if (!CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+	{
+		if (in) {CloseHandle(rd); CloseHandle(wr);}
+		free(wcmd);
+		return false;
+	}
+	free(wcmd);
+	CloseHandle(pi.hThread);
+	if (in) {CloseHandle(rd); *in = wr;}
+	*pid = pi.hProcess;
+	return true;
+}
+static qboolean FF_Write(ffpipe_t p, const void *data, size_t len)
+{
+	DWORD w;
+	while (len)
+	{
+		if (!WriteFile(p, data, len > (1u<<30)?(1u<<30):(DWORD)len, &w, NULL) || !w)
+			return false;
+		data = (const char*)data + w;
+		len -= w;
+	}
+	return true;
+}
+static void FF_Close(ffpipe_t p) {CloseHandle(p);}
+static int FF_Wait(ffpid_t pid)
+{
+	DWORD code = 1;
+	WaitForSingleObject(pid, INFINITE);
+	GetExitCodeProcess(pid, &code);
+	CloseHandle(pid);
+	return code;
+}
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+extern char **environ;
+#ifdef __linux__
+int pipe2(int pipefd[2], int flags);	//glibc has it; its prototype wants _GNU_SOURCE before quakedef.h
+#else
+static int pipe2(int pipefd[2], int flags)	//no pipe2: close-on-exec just after (a narrow window)
+{
+	if (pipe(pipefd) < 0)
+		return -1;
+	fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+	fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+	return 0;
+}
+#endif
+/*sys_linux.c's SigChld reaps every child (wait3), so waitpid may find none and a status of 0 would read as success.
+  ffmpeg runs under sh, which writes its exit code to fd 3: a pipe only this process reads.*/
+typedef struct {pid_t pid; int status;} ffpid_t;
+typedef int ffpipe_t;
+#define FF_NOPIPE -1
+static qboolean FF_Spawn(const char **argv, ffpid_t *pid, ffpipe_t *in)
+{
+	int fds[2] = {-1, -1}, st[2] = {-1, -1}, n;
+	posix_spawn_file_actions_t fa;
+	const char *sh[48];
+	qboolean ok;
+	for (n = 0; argv[n] && n < 44; n++)
+		sh[n+3] = argv[n];
+	sh[0] = "/bin/sh"; sh[1] = "-c"; sh[2] = "\"$0\" \"$@\"; echo $? >&3"; sh[n+3] = NULL;
+	if (pipe2(st, O_CLOEXEC) < 0)
+		return false;
+	if (in && pipe2(fds, O_CLOEXEC) < 0)
+	{
+		close(st[0]); close(st[1]);
+		return false;
+	}
+	posix_spawn_file_actions_init(&fa);
+	if (in)	//stdin first: fds[0] may itself be 3 (a game started with fds closed); st[1] is never 0
+		posix_spawn_file_actions_adddup2(&fa, fds[0], 0);
+	else
+		posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+	posix_spawn_file_actions_adddup2(&fa, st[1], 3);
+	ok = !posix_spawn(&pid->pid, sh[0], &fa, NULL, (char *const*)sh, environ);
+	posix_spawn_file_actions_destroy(&fa);
+	close(st[1]);
+	pid->status = ok?st[0]:-1;
+	if (!ok)
+		close(st[0]);
+	if (in)
+	{
+		close(fds[0]);
+		if (!ok)
+			close(fds[1]);
+		else
+			*in = fds[1];
+	}
+	return ok;
+}
+static qboolean FF_Write(ffpipe_t p, const void *data, size_t len)
+{
+	while (len)
+	{
+		ssize_t w = write(p, data, len);
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w <= 0)
+			return false;
+		data = (const char*)data + w;
+		len -= w;
+	}
+	return true;
+}
+static void FF_Close(ffpipe_t p) {close(p);}
+static qboolean FF_Exists(const char *path) {return access(path, X_OK) == 0;}
+static void FF_Remove(const char *path) {remove(path);}
+static int FF_Wait(ffpid_t pid)
+{	//the code sh wrote; none (sh killed, or the pipe broke) is a failure, never success
+	char buf[16];
+	int got = 0, r, status;
+	//to the newline sh writes, not to EOF: a fork elsewhere in the game (no exec) may hold the write end for ever
+	while (got < (int)sizeof(buf)-1 && !memchr(buf, '\n', got)
+		&& ((r = read(pid.status, buf+got, sizeof(buf)-1-got)) > 0 || (r < 0 && errno == EINTR)))
+		if (r > 0)
+			got += r;
+	close(pid.status);
+	while (waitpid(pid.pid, &status, 0) < 0 && errno == EINTR)
+		;	//(ECHILD when SigChld took it first: the pipe above is the answer)
+	buf[got] = 0;
+	return (got && buf[0] >= '0' && buf[0] <= '9')?atoi(buf):127;
+}
+#endif
+
+struct capture_ffmpeg_ctx
+{
+	char out[MAX_OSPATH], tmpvideo[MAX_OSPATH], tmpaudio[MAX_OSPATH], ffmpeg[MAX_OSPATH];
+	int rate, outrate, blur, outw, outh, crf, frames;
+	char codec[16];
+	int sndkhz, sndchannels, sndbits;
+	vfsfile_t *audio;
+	qofs_t audiobytes;
+	qboolean started, failed;
+	ffpid_t pid;
+	ffpipe_t pipe;
+	enum uploadfmt fmt;
+	int width, height;
+	qboolean flip;
+};
+static void Media_FFmpegReport(void *ctx, void *data, size_t a, size_t b)
+{
+	Cvar_ForceSet(&capture_ffmpeg_last, data);
+	Con_Printf("capture: %s\n", (char*)data);
+	free(data);
+}
+static void *QDECL capture_ffmpeg_begin (char *streamname, int videorate, int width, int height, int *sndkhz, int *sndchannels, int *sndbits)
+{
+	struct capture_ffmpeg_ctx *ctx;
+	char name[MAX_QPATH];
+	if (!*ffmpeg_path)
+	{
+		Con_Printf("capture: ffmpeg was not found (install it, or put ffmpeg beside the game)\n");
+		return NULL;
+	}
+	ctx = calloc(1, sizeof(*ctx));	//freed on the finishing thread
+	Q_strncpyz(ctx->ffmpeg, ffmpeg_path, sizeof(ctx->ffmpeg));	//P1977: never the cvar
+	Q_strncpyz(name, streamname, sizeof(name));
+	if (!FS_SystemPath(name, FS_GAMEONLY, ctx->out, sizeof(ctx->out)) || !*COM_SkipPath(ctx->out))
+	{	//a file, not raw's frame folder (no FS_FixPath: it would add a slash)
+		free(ctx);
+		return NULL;
+	}
+	FS_CreatePath(ctx->out, FS_SYSTEM);	//its folders, up to the last slash
+	{	//unique: a capture to the same name while the last one still drains must not share its files
+		static unsigned int seq;
+		unsigned int tag = (unsigned int)(Sys_DoubleTime()*1000) ^ (++seq << 20);
+		Q_snprintfz(ctx->tmpvideo, sizeof(ctx->tmpvideo), "%s.%08x.video.mkv", ctx->out, tag);
+		Q_snprintfz(ctx->tmpaudio, sizeof(ctx->tmpaudio), "%s.%08x.audio.raw", ctx->out, tag);
+	}
+	ctx->rate = max(1, videorate);
+	ctx->outrate = bound(0, capture_outrate.ival, ctx->rate);
+	ctx->blur = bound(0, capture_blurframes.ival, 64);
+	ctx->outw = bound(0, capture_outwidth.ival, 16384) & ~1;
+	ctx->outh = bound(0, capture_outheight.ival, 16384) & ~1;
+	ctx->crf = bound(0, capture_crf.ival, 51);
+	Q_strncpyz(ctx->codec, capture_codec.string, sizeof(ctx->codec));
+	ctx->pipe = FF_NOPIPE;
+	if (*sndkhz)
+	{
+		*sndbits = 16;
+		*sndchannels = bound(1, *sndchannels, 2);
+		ctx->audio = FS_OpenVFS(ctx->tmpaudio, "wb", FS_SYSTEM);
+	}
+	if (ctx->audio)
+	{
+		ctx->sndkhz = *sndkhz;
+		ctx->sndchannels = *sndchannels;
+		ctx->sndbits = *sndbits;
+	}
+	else
+		*sndkhz = *sndchannels = *sndbits = 0;
+	Cvar_ForceSet(&capture_ffmpeg_last, va("encoding %s", name));
+	return ctx;
+}
+static qboolean capture_ffmpeg_start(struct capture_ffmpeg_ctx *ctx, int stride, int width, int height, enum uploadfmt fmt)
+{
+	const char *argv[64], *pixfmt;
+	char size[32], rate[16], crf[8], vf[512];
+	int n = 0, ow = ctx->outw, oh = ctx->outh;
+	switch(fmt)
+	{
+	case TF_BGR24:	pixfmt = "bgr24"; break;
+	case TF_RGB24:	pixfmt = "rgb24"; break;
+	case TF_BGRA32:	pixfmt = "bgra"; break;
+	case TF_RGBA32:	pixfmt = "rgba"; break;
+	case TF_BGRX32:	pixfmt = "bgr0"; break;
+	case TF_RGBX32:	pixfmt = "rgb0"; break;
+	default:
+		return false;
+	}
+	ctx->fmt = fmt;
+	ctx->width = width;
+	ctx->height = height;
+	ctx->flip = stride < 0;
+	if (!ow || !oh)
+	{
+		ow = width & ~1;
+		oh = height & ~1;
+	}
+	*vf = 0;
+	if (ctx->flip)
+		Q_strncatz(vf, "vflip,", sizeof(vf));
+	if (ow != width || oh != height)
+		Q_strncatz(vf, va("scale=%i:%i:flags=lanczos,", ow, oh), sizeof(vf));
+	if (ctx->blur > 1)
+		Q_strncatz(vf, va("tmix=frames=%i,", ctx->blur), sizeof(vf));
+	if (ctx->outrate && ctx->outrate < ctx->rate)
+		Q_strncatz(vf, va("fps=%i,", ctx->outrate), sizeof(vf));
+	Q_strncatz(vf, "format=yuv420p", sizeof(vf));
+	Q_snprintfz(size, sizeof(size), "%ix%i", width, height);
+	Q_snprintfz(rate, sizeof(rate), "%i", ctx->rate);
+	Q_snprintfz(crf, sizeof(crf), "%i", ctx->crf);
+	argv[n++] = ctx->ffmpeg;
+	argv[n++] = "-hide_banner"; argv[n++] = "-loglevel"; argv[n++] = "error"; argv[n++] = "-y";
+	argv[n++] = "-f"; argv[n++] = "rawvideo"; argv[n++] = "-pix_fmt"; argv[n++] = pixfmt;
+	argv[n++] = "-s"; argv[n++] = size; argv[n++] = "-r"; argv[n++] = rate; argv[n++] = "-i"; argv[n++] = "-";
+	argv[n++] = "-vf"; argv[n++] = vf;
+	if (!strcmp(ctx->codec, "h264_nvenc") || !strcmp(ctx->codec, "hevc_nvenc"))
+	{
+		argv[n++] = "-c:v"; argv[n++] = !strcmp(ctx->codec, "h264_nvenc")?"h264_nvenc":"hevc_nvenc";
+		argv[n++] = "-preset"; argv[n++] = "p7"; argv[n++] = "-rc"; argv[n++] = "vbr"; argv[n++] = "-cq"; argv[n++] = crf;
+		argv[n++] = "-b:v"; argv[n++] = "0";
+	}
+	else if (!strcmp(ctx->codec, "hevc"))
+	{
+		argv[n++] = "-c:v"; argv[n++] = "libx265"; argv[n++] = "-preset"; argv[n++] = "medium"; argv[n++] = "-crf"; argv[n++] = crf;
+		argv[n++] = "-tag:v"; argv[n++] = "hvc1";
+	}
+	else if (!strcmp(ctx->codec, "av1"))
+	{
+		argv[n++] = "-c:v"; argv[n++] = "libsvtav1"; argv[n++] = "-preset"; argv[n++] = "6"; argv[n++] = "-crf"; argv[n++] = crf;
+	}
+	else
+	{
+		argv[n++] = "-c:v"; argv[n++] = "libx264"; argv[n++] = "-preset"; argv[n++] = "medium"; argv[n++] = "-crf"; argv[n++] = crf;
+	}
+	argv[n++] = ctx->tmpvideo;
+	argv[n] = NULL;
+	if (!FF_Spawn(argv, &ctx->pid, &ctx->pipe))
+	{
+		Con_Printf("capture: could not start %s\n", ctx->ffmpeg);
+		return false;
+	}
+	Con_Printf("capture: ffmpeg %s %ix%i -> %ix%i, %i fps%s, %s\n", pixfmt, width, height, ow, oh,
+		(ctx->outrate && ctx->outrate < ctx->rate)?ctx->outrate:ctx->rate,
+		(ctx->blur > 1)?va(" (%i subframes a frame, %i blended)", ctx->rate/max(1,ctx->outrate), ctx->blur):"", ctx->codec);
+	return true;
+}
+static void QDECL capture_ffmpeg_video (void *vctx, int frame, void *data, int stride, int width, int height, enum uploadfmt fmt)
+{
+	struct capture_ffmpeg_ctx *ctx = vctx;
+	int bpp = (fmt == TF_BGR24 || fmt == TF_RGB24)?3:4;
+	int y, rowbytes = width*bpp;
+	const qbyte *row;
+	if (ctx->failed)
+		return;
+	if (!ctx->started)
+	{
+		ctx->started = true;
+		if (!capture_ffmpeg_start(ctx, stride, width, height, fmt))
+		{
+			ctx->failed = true;
+			Cvar_ForceSet(&capture_ffmpeg_last, va("failed %s (ffmpeg would not start)", COM_SkipPath(ctx->out)));
+			return;
+		}
+	}
+	if (width != ctx->width || height != ctx->height || fmt != ctx->fmt || (stride < 0) != ctx->flip)
+	{
+		Con_Printf("capture: the frame size changed mid-video (%ix%i): stopped\n", width, height);
+		ctx->failed = true;
+		return;
+	}
+	//the buffer's own order (SCR_ScreenShot's convention: a negative stride is bottom-up from the buffer's start);
+	//ffmpeg's vflip puts a bottom-up one right
+	if (abs(stride) == rowbytes)
+		ctx->failed = !FF_Write(ctx->pipe, data, (size_t)rowbytes*height);
+	else for (y = 0, row = data; y < height && !ctx->failed; y++, row += abs(stride))
+		ctx->failed = !FF_Write(ctx->pipe, row, rowbytes);
+	if (ctx->failed)
+		Con_Printf("capture: ffmpeg stopped taking frames (see its messages on the terminal)\n");
+	else
+		ctx->frames = frame+1;
+}
+static void QDECL capture_ffmpeg_audio (void *vctx, void *data, int bytes)
+{
+	struct capture_ffmpeg_ctx *ctx = vctx;
+	if (ctx->audio && VFS_WRITE(ctx->audio, data, bytes) == bytes)
+		ctx->audiobytes += bytes;
+}
+static int capture_ffmpeg_finish(void *vctx)
+{	//on its own thread: the encoder may take a while to drain a big video
+	struct capture_ffmpeg_ctx *ctx = vctx;
+	const char *argv[40];
+	char khz[16], ch[8], result[MAX_OSPATH+128];
+	int n = 0, code = 1;
+	if (ctx->started && ctx->pipe != FF_NOPIPE)
+	{
+		FF_Close(ctx->pipe);
+		code = FF_Wait(ctx->pid);
+	}
+	if (!ctx->started || code || ctx->failed)
+		Q_snprintfz(result, sizeof(result), "failed %s (%s after %i frames; anything encoded is left in %s)", COM_SkipPath(ctx->out),
+			ctx->failed?"stopped":"ffmpeg failed", ctx->frames, COM_SkipPath(ctx->tmpvideo));
+	else
+	{
+		argv[n++] = ctx->ffmpeg;
+		argv[n++] = "-hide_banner"; argv[n++] = "-nostdin"; argv[n++] = "-loglevel"; argv[n++] = "error"; argv[n++] = "-y";
+		argv[n++] = "-i"; argv[n++] = ctx->tmpvideo;
+		if (ctx->audiobytes)
+		{
+			Q_snprintfz(khz, sizeof(khz), "%i", ctx->sndkhz);
+			Q_snprintfz(ch, sizeof(ch), "%i", ctx->sndchannels);
+			argv[n++] = "-f"; argv[n++] = "s16le"; argv[n++] = "-ar"; argv[n++] = khz; argv[n++] = "-ac"; argv[n++] = ch;
+			argv[n++] = "-i"; argv[n++] = ctx->tmpaudio;
+			argv[n++] = "-map"; argv[n++] = "0:v"; argv[n++] = "-map"; argv[n++] = "1:a";
+			argv[n++] = "-c:a"; argv[n++] = "aac"; argv[n++] = "-b:a"; argv[n++] = "192k";	//no -shortest: it cut frames
+		}
+		argv[n++] = "-c:v"; argv[n++] = "copy";
+		if (!Q_strcasecmp(COM_GetFileExtension(ctx->out, NULL), ".mp4") || !Q_strcasecmp(COM_GetFileExtension(ctx->out, NULL), ".mov"))
+		{
+			argv[n++] = "-movflags"; argv[n++] = "+faststart";
+		}
+		argv[n++] = ctx->out;
+		argv[n] = NULL;
+		code = 1;
+		{
+			ffpid_t pid;
+			if (FF_Spawn(argv, &pid, NULL))
+				code = FF_Wait(pid);
+		}
+		if (code)
+			Q_snprintfz(result, sizeof(result), "failed %s (mux exit %i)", COM_SkipPath(ctx->out), code);
+		else
+			Q_snprintfz(result, sizeof(result), "saved %s (%i frames)", COM_SkipPath(ctx->out), ctx->frames);
+		if (!code)
+			FF_Remove(ctx->tmpvideo);
+	}
+	FF_Remove(ctx->tmpaudio);
+	COM_AddWork(WG_MAIN, Media_FFmpegReport, NULL, strdup(result), 0, 0);
+	free(ctx);
+	return 0;
+}
+static void QDECL capture_ffmpeg_end (void *vctx)
+{
+	struct capture_ffmpeg_ctx *ctx = vctx;
+	void *thread;
+	if (ctx->audio)
+		VFS_CLOSE(ctx->audio);
+	ctx->audio = NULL;
+	Con_Printf("capture: %i frames; finishing the video...\n", ctx->frames);
+	thread = Sys_CreateThread("ffmpegfinish", capture_ffmpeg_finish, ctx, THREADP_NORMAL, 0);
+	if (thread)
+		Sys_DetachThread(thread);
+	else
+		capture_ffmpeg_finish(ctx);
+}
+static media_encoder_funcs_t capture_ffmpeg_funcs =
+{
+	sizeof(media_encoder_funcs_t),
+	"ffmpeg",
+	"Pipes frames to the ffmpeg program (found on PATH or beside the game) and muxes the game's audio in. See capture_*.",
+	"mp4;mkv;mov;webm",
+	capture_ffmpeg_begin,
+	capture_ffmpeg_video,
+	capture_ffmpeg_audio,
+	capture_ffmpeg_end
+};
 #if defined(HAVE_API_VFW)
 
 /*screenshot capture*/
@@ -3410,7 +3924,7 @@ qboolean Media_PausedDemo (qboolean fortiming)
 
 	//capturedemo doesn't record any frames when the console is visible
 	//but that's okay, as we don't load any demo frames either.
-	if ((cls.demoplayback && Media_Capturing()))
+	if (((cls.demoplayback || capturefixed.ival) && Media_Capturing()))	//FTESurf Patch 1747: and a fixed live one
 		if (Key_Dest_Has(~kdm_game) || scr_con_current > 0 || (!fortiming&&!cl.validsequence))
 			return true;
 
@@ -3418,8 +3932,13 @@ qboolean Media_PausedDemo (qboolean fortiming)
 }
 
 static qboolean Media_ForceTimeInterval(void)
+{	//FTESurf Patch 1747: capturefixed forces it outside demos (a replay is not one)
+	return ((cls.demoplayback || capturefixed.ival) && Media_Capturing() && captureframeinterval>0 && !Media_PausedDemo(false));
+}
+
+qboolean Media_CaptureHideHud(void)
 {
-	return (cls.demoplayback && Media_Capturing() && captureframeinterval>0 && !Media_PausedDemo(false));
+	return capture_hidehud.ival && Media_ForceTimeInterval();
 }
 
 double Media_TweekCaptureFrameTime(double oldtime, double time)
@@ -3434,11 +3953,94 @@ double Media_TweekCaptureFrameTime(double oldtime, double time)
 }
 
 #ifdef VKQUAKE
-static void Media_CapturedFrame (void *data, qintptr_t bytestride, size_t width, size_t height, enum uploadfmt fmt)
+static void Media_CapturedFrame (void *ctx, void *data, qintptr_t bytestride, size_t width, size_t height, enum uploadfmt fmt, qboolean now)
 {
-	if (currentcapture_funcs)
+	if (currentcapture_funcs && data)
 		currentcapture_funcs->capture_video(currentcapture_ctx, offscreen_captureframe, data, bytestride, width, height, fmt);
 	offscreen_captureframe++;
+}
+#endif
+
+#if defined(GLQUAKE) || defined(VKQUAKE)
+// P2330: realtime is a simulation clock and can start hours into a session.
+// Count submitted input frames (including blur subframes) at their actual rate.
+static double capture_duration, capture_wall, capture_lastwall;
+
+// Use the size of the preview window, not the much larger render target. The
+// ordinary 8-pixel console font can shrink to 2 pixels when supersampling.
+static void Media_PreviewPanel(const char *title, const char *video, const char *eta, double fraction)
+{
+	const char *rows[] = {title, video, eta};
+	int i, longest = max(strlen(title), strlen(video));
+	float px, py, sx, sy, x, y, width, height, size;
+	if (eta) longest = max(longest, strlen(eta));
+	size = min(vid.pixelwidth / (float)(longest + 4), bound(12, vid.pixelheight / 60, 24));
+	sx = size * vid.width / vid.pixelwidth;
+	sy = size * vid.height / vid.pixelheight;
+	x = sx; y = sy;
+	width = (longest + 1.5f) * sx;
+	height = ((eta ? 3 : 2) * 1.4f + 1) * sy;
+	R2D_ImageColours(0.025f, 0.035f, 0.055f, 0.88f);
+	R2D_FillBlock(x, y, width, height);
+	if (fraction >= 0)
+	{
+		R2D_ImageColours(0.22f, 0.27f, 0.34f, 1);
+		R2D_FillBlock(x, y + height, width, sy * 0.25f);
+		R2D_ImageColours(0.25f, 0.85f, 1, 1);
+		R2D_FillBlock(x, y + height, width * min(1, fraction), sy * 0.25f);
+	}
+	for (i = 0; i < 3 && rows[i]; i++)
+	{
+		const char *s = rows[i];
+		R2D_ImageColours(1, i ? 1 : 0.6f, i ? 1 : 0.4f, 1);
+		Font_BeginScaledString(font_default, x + sx * 0.75f, y + sy * (0.65f + 1.4f * i), sx, sy, &px, &py);
+		while (*s)
+			px = Font_DrawScaleChar(px, py, CON_WHITEMASK, *s++);
+		Font_EndString(font_default);
+	}
+	R2D_ImageColours(1, 1, 1, 1);
+}
+
+static void Media_CaptureProgress(qboolean paused)
+{
+	double seconds = captureframe * captureframeinterval;
+	double fraction = -1, remaining, now = Sys_DoubleTime();
+	int done = (int)min(seconds, 2147483647.0);
+	char line[96];
+	const char *eta = NULL;
+
+	if (!paused && capture_lastwall && now > capture_lastwall)
+		capture_wall += now - capture_lastwall;
+	capture_lastwall = paused ? 0 : now;
+
+	if (capture_duration > 0)
+	{
+		int total = (int)ceil(capture_duration);
+		fraction = seconds / capture_duration;
+		Q_snprintfz(line, sizeof(line), "Video %d:%02d / %d:%02d  %d%%", done / 60, done % 60,
+			total / 60, total % 60, (int)min(100, 100 * fraction));
+	}
+	else
+	{
+		if (recordingdemo)
+			fraction = CL_DemoFileFraction();
+		Q_snprintfz(line, sizeof(line), "Video %d:%02d", done / 60, done % 60);
+		if (fraction >= 0)
+			Q_strncatz(line, va("  Demo file %d%%", (int)(100 * fraction)), sizeof(line));
+	}
+	if (!paused && fraction >= 0)
+	{
+		eta = "Estimating render time...";
+		if (fraction >= 1)
+			eta = "Finishing capture...";
+		else if (fraction > 0 && capture_wall >= 1 && captureframe >= 5)
+		{
+			remaining = ceil(capture_wall * (1 - fraction) / fraction);
+			if (remaining < 2147483647.0)
+				eta = va("Est. time left %d:%02d", (int)remaining / 60, (int)remaining % 60);
+		}
+	}
+	Media_PreviewPanel(paused ? "PAUSED" : "RECORDING OFFSCREEN", line, eta, fraction);
 }
 #endif
 
@@ -3490,7 +4092,7 @@ void Media_RecordFrame (void)
 			R2D_ImageColours(1, 1+0.2*sin(realtime), 1, 1);
 			R2D_Image(0, 0, vid.width, vid.height, 0, 1, 1, 0, pic);
 			R2D_ImageColours(1, 1, 1, 1);
-			Draw_FunString(0, 0, S_COLOR_RED"PAUSED");
+			Media_CaptureProgress(true);
 			if (R2D_Flush)
 				R2D_Flush();
 
@@ -3500,12 +4102,27 @@ void Media_RecordFrame (void)
 		}
 		else
 #endif
+#ifdef VKQUAKE
+		if (qrenderer == QR_VULKAN && VKVID_FilmShow(capturingfbo ? 1+0.2*sin(realtime) : 1) && capturingfbo)
+			Media_CaptureProgress(true);
+		else
+#endif
 			Draw_FunString((strlen(capturemessage.string)+1)*8, y, S_COLOR_RED "PAUSED");
 
-		if (captureframeforce)
+		if (captureframeforce && cls.demoplayback)
 			capturelastvideotime += captureframeinterval;
+		else if (capturefixed.ival && !cls.demoplayback)
+		{	//FTESurf Patch 1747: a live fixed capture holds: real time runs (nothing recorded) and the forced clock
+			//picks up from it on resume, one step on (re-anchored every paused frame, not once)
+			captureframeforce = false;
+			capturelastvideotime = realtime + captureframeinterval;
+		}
+		if (!capture_held.ival)
+			Cvar_ForceSet(&capture_held, "1");	//CSQC holds a replay on it (cl_vidrec.qc)
 		return;
 	}
+	if (capture_held.ival)
+		Cvar_ForceSet(&capture_held, "0");
 
 	//don't capture frames while we're loading.
 	if (cl.sendprespawn || (cls.state < ca_active && COM_HasWork()))
@@ -3515,7 +4132,7 @@ void Media_RecordFrame (void)
 	}
 
 //overlay this on the screen, so it appears in the film
-	if (*capturemessage.string)
+	if (*capturemessage.string && !Media_CaptureHideHud())
 	{
 		int y = vid.height -32-16;
 		if (y < scr_con_current) y = scr_con_current;
@@ -3525,6 +4142,12 @@ void Media_RecordFrame (void)
 	}
 
 	//time for another frame?
+	if (!captureframeforce && capturefixed.ival && !cls.demoplayback)
+	{	//FTESurf Patch 1747: a fixed live capture records only forced frames: the first after a pause is on the wall
+		//clock (the forcing starts next frame), so it is skipped and the forced clock anchored
+		capturelastvideotime = realtime + captureframeinterval;
+		goto skipframe;
+	}
 	if (!captureframeforce)
 	{
 		if (capturelastvideotime > realtime+1)
@@ -3619,7 +4242,7 @@ void Media_RecordFrame (void)
 #endif
 #ifdef VKQUAKE
 	if (qrenderer == QR_VULKAN)
-		VKVID_QueueGetRGBData(Media_CapturedFrame);
+		VKVID_FilmGrab(Media_CapturedFrame);
 	else
 #endif
 	{
@@ -3628,8 +4251,8 @@ void Media_RecordFrame (void)
 		buffer = VID_GetRGBInfo(&bytestride, &truewidth, &trueheight, &fmt);
 		if (buffer)
 		{
-			qbyte *firstrow = (bytestride<0)?buffer - bytestride*(trueheight-1):buffer;
-			currentcapture_funcs->capture_video(currentcapture_ctx, captureframe, firstrow, bytestride, truewidth, trueheight, fmt);
+			//FTESurf Patch 1747: the buffer's start with a negative stride, as the PBO path and SCR_ScreenShot take it
+			currentcapture_funcs->capture_video(currentcapture_ctx, captureframe, buffer, bytestride, truewidth, trueheight, fmt);
 			BZ_Free (buffer);
 		}
 		else
@@ -3671,7 +4294,7 @@ skipframe:
 		R2D_ImageColours(1, 1+0.2*sin(realtime), 1, 1);
 		R2D_Image(0, 0, vid.width, vid.height, 0, 1, 1, 0, pic);
 		R2D_ImageColours(1, 1, 1, 1);
-		Draw_FunString(0, 0, va(S_COLOR_RED"RECORDING OFFSCREEN %g", capturelastvideotime));
+		Media_CaptureProgress(false);
 		if (R2D_Flush)
 			R2D_Flush();
 
@@ -3679,6 +4302,11 @@ skipframe:
 		vid.framebuffer = capturetexture;
 		GL_Set2D(false);
 	}
+	else
+#endif
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN && VKVID_FilmShow(capturingfbo ? 1+0.2*sin(realtime) : 1) && capturingfbo)
+		Media_CaptureProgress(false);
 	else
 #endif
 		Draw_FunString((strlen(capturemessage.string)+1)*8, y, S_COLOR_RED"RECORDING");
@@ -3768,6 +4396,7 @@ void Media_InitFakeSoundDevice (int speed, int channels, int samplebits)
 	if (recordingdemo)
 	{
 		soundcardinfo_t *next;
+		capture_killedcards = true;
 		for (sc = sndcardinfo; sc; sc=next)
 		{
 			next = sc->next;
@@ -3858,31 +4487,9 @@ static void Media_FlushCapture(void)
 		}
 	}
 #endif
-#if 0//def VKQUAKE
-	if (pbo_format && qrenderer == QR_VULKAN)
-	{
-		int frame;
-		while (offscreen_captureframe < captureframe)
-		{
-			frame = offscreen_captureframe%countof(offscreen_queue);
-			qbyte *buffer;
-			qglBindBufferARB(GL_PIXEL_PACK_BUFFER_ARB, offscreen_queue[frame].pbo_handle);
-			buffer = qglMapBufferARB(GL_PIXEL_PACK_BUFFER_ARB, GL_READ_ONLY_ARB);
-			if (buffer)
-			{
-				currentcapture_funcs->capture_video(currentcapture_ctx, buffer, offscreen_captureframe, offscreen_queue[frame].width, offscreen_queue[frame].height, offscreen_queue[frame].format);
-				qglUnmapBufferARB(GL_PIXEL_PACK_BUFFER_ARB);
-			}
-			offscreen_captureframe++;
-		}
-
-		for (frame = 0; frame < countof(offscreen_queue); frame++)
-		{
-			if (offscreen_queue[frame].pbo_handle)
-				qglDeleteBuffersARB(1, &offscreen_queue[frame].pbo_handle);
-			memset(&offscreen_queue[frame], 0, sizeof(offscreen_queue[frame]));
-		}
-	}
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+		VKVID_FilmStop();
 #endif
 
 #ifdef GLQUAKE
@@ -3904,8 +4511,11 @@ void Media_StopRecordFilm_f (void)
 		S_ShutdownCard(capture_fakesounddevice);
 	capture_fakesounddevice = NULL;
 
-	if (recordingdemo)	//start up their regular audio devices again.
+	if (recordingdemo || capture_killedcards)	//start up their regular audio devices again.
 		S_DoRestart(false);
+	capture_killedcards = false;
+	Cvar_ForceSet(&capture_held, "0");
+	Cvar_ForceSet(&capture_snow_streaks_off, "0");
 
 	recordingdemo=false;
 
@@ -3916,27 +4526,46 @@ void Media_StopRecordFilm_f (void)
 
 	Cvar_ForceCallback(&vid_conautoscale);
 }
+//The target a recording draws into when its size is not the window's (0,0). Vulkan has one either way: a window can't be read back.
+static void Media_OpenFilm(int width, int height)
+{
+	capturingfbo = false;
+	if (width <= 0 || height <= 0)
+		width = height = 0;
+#ifdef GLQUAKE
+	if (width && qrenderer == QR_OPENGL && gl_config.ext_framebuffer_objects)
+	{
+		capturingfbo = true;
+		capturetexture = R2D_RT_Configure("$democapture", width, height, TF_BGRA32, RT_IMAGEFLAGS);
+		captureoldfbo = GLBE_FBO_Update(&capturefbo, FBO_RB_DEPTH|(Sh_StencilShadowsActive()?FBO_RB_STENCIL:0), &capturetexture, 1, r_nulltex, capturetexture->width, capturetexture->height, 0);
+	}
+#endif
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+	{	//FTESurf Patch 2840
+		capturetexture = VKVID_FilmStart(width, height);
+		capturingfbo = capturetexture != NULL;
+	}
+#endif
+	if (capturingfbo)
+	{
+		capturefilmwidth = width;
+		capturefilmheight = height;
+		vid.fbpwidth = capturetexture->width;
+		vid.fbpheight = capturetexture->height;
+		vid.framebuffer = capturetexture;
+	}
+}
+
 void Media_VideoRestarting(void)
 {
 	Media_FlushCapture();
 }
 void Media_VideoRestarted(void)
-{
-#ifdef GLQUAKE
-	if (capturingfbo && qrenderer == QR_OPENGL && gl_config.ext_framebuffer_objects)
-	{	//restore it how it was, if we can.
-		int w = capturefbo.rb_size[0], h = capturefbo.rb_size[1];
-		capturingfbo = true;
-		capturetexture = R2D_RT_Configure("$democapture", w, h, TF_BGRA32, RT_IMAGEFLAGS);
-		captureoldfbo = GLBE_FBO_Update(&capturefbo, FBO_RB_DEPTH|(Sh_StencilShadowsActive()?FBO_RB_STENCIL:0), &capturetexture, 1, r_nulltex, capturetexture->width, capturetexture->height, 0);
-		vid.fbpwidth = capturetexture->width;
-		vid.fbpheight = capturetexture->height;
-		vid.framebuffer = capturetexture;
-	}
-	else
-#endif
-		capturingfbo = false;
-
+{	//restore it how it was, if we can.
+	if (!currentcapture_funcs)
+		return;
+	Media_OpenFilm(capturingfbo ? capturefilmwidth : 0, capturingfbo ? capturefilmheight : 0);
 	if (capturingfbo)
 		Cvar_ForceCallback(&vid_conautoscale);
 }
@@ -3944,19 +4573,20 @@ static void Media_RecordFilm (char *recordingname, qboolean demo)
 {
 	int sndkhz, sndchannels, sndbits;
 	int i;
+	double rate;
 
 	Media_StopRecordFilm_f();
 
-	if (capturerate.value<=0)
+	if (!(capturerate.value > 0))
 	{
 		Con_Printf("Invalid capturerate\n");
 		capturerate.value = 15;
 	}
 
-	captureframeinterval = 1/capturerate.value;
-	if (captureframeinterval < 0.001)
-		captureframeinterval = 0.001;	//no more than 1000 images per second.
-	capturelastvideotime = realtime = 0;
+	if (demo)
+		capturelastvideotime = realtime = 0;
+	else	//FTESurf Patch 1747: a live game's clock is not reset under it
+		capturelastvideotime = realtime;
 
 	Con_ClearNotify();
 
@@ -4020,20 +4650,10 @@ static void Media_RecordFilm (char *recordingname, qboolean demo)
 
 	vid.fbpwidth = vid.pixelwidth;
 	vid.fbpheight = vid.pixelheight;
-	if (demo && capturewidth.ival && captureheight.ival)
-	{
-#ifdef GLQUAKE
-		if (qrenderer == QR_OPENGL && gl_config.ext_framebuffer_objects)
-		{
-			capturingfbo = true;
-			capturetexture = R2D_RT_Configure("$democapture", capturewidth.ival, captureheight.ival, TF_BGRA32, RT_IMAGEFLAGS);
-			captureoldfbo = GLBE_FBO_Update(&capturefbo, FBO_RB_DEPTH|(Sh_StencilShadowsActive()?FBO_RB_STENCIL:0), &capturetexture, 1, r_nulltex, capturewidth.ival, captureheight.ival, 0);
-			vid.fbpwidth = capturetexture->width;
-			vid.fbpheight = capturetexture->height;
-			vid.framebuffer = capturetexture;
-		}
-#endif
-	}
+	if (demo || capturefixed.ival)	//FTESurf Patch 1747: fixed live too
+		Media_OpenFilm(capturewidth.ival, captureheight.ival);
+	else
+		Media_OpenFilm(0, 0);
 
 	offscreen_format = TF_INVALID;
 #ifdef GLQUAKE_PBOS
@@ -4045,13 +4665,23 @@ static void Media_RecordFilm (char *recordingname, qboolean demo)
 			offscreen_format = TF_BGR24;
 	}
 #endif
-#ifdef VKQUAKE
-//	if (qrenderer == QR_VULKAN)
-//		offscreen_format = TF_BGRA32;	//use the native format, the driver won't do byteswapping for us.
+	// Use exactly the rate supplied to FFmpeg for simulation and audio time too.
+	// Other drivers keep their legacy timing and 1000 Hz limit.
+	rate = capturerate.value;
+	if (currentcapture_funcs == &capture_ffmpeg_funcs)
+		rate = (int)bound(1, rate, (demo || cls.demoplayback || capturefixed.ival) ? capture_maxrate.ival : 1000);
+	captureframeinterval = 1.0 / (currentcapture_funcs == &capture_ffmpeg_funcs ? rate : min(rate, 1000));
+	recordingdemo = demo;
+#if defined(GLQUAKE) || defined(VKQUAKE)
+	capture_lastwall = capture_wall = capture_duration = 0;
+	if (!demo && capturefixed.ival && Cvar_VariableValue("vidrec_ready") == 1)
+	{
+		double duration = Cvar_VariableValue("vidrec_duration");
+		if (duration > 0 && duration < 2147483647.0)
+			capture_duration = duration;
+	}
 #endif
 
-	recordingdemo = demo;
-	
 	if (!currentcapture_funcs->capture_begin)
 		currentcapture_ctx = NULL;
 	else
@@ -4071,7 +4701,7 @@ static void Media_RecordFilm (char *recordingname, qboolean demo)
 			recordingname = fname;
 		}
 
-		currentcapture_ctx = currentcapture_funcs->capture_begin(recordingname, capturerate.value, vid.fbpwidth, vid.fbpheight, &sndkhz, &sndchannels, &sndbits);
+		currentcapture_ctx = currentcapture_funcs->capture_begin(recordingname, rate, vid.fbpwidth, vid.fbpheight, &sndkhz, &sndchannels, &sndbits);
 	}
 	if (!currentcapture_ctx)
 	{
@@ -4080,8 +4710,18 @@ static void Media_RecordFilm (char *recordingname, qboolean demo)
 		Con_Printf("Unable to initialise capture driver\n");
 		Media_StopRecordFilm_f();
 	}
-	else if (sndkhz)
-		Media_InitFakeSoundDevice(sndkhz, sndchannels, sndbits);
+	else
+	{
+		// Use the encoder's actual shutter, not the requested input rate. A
+		// one-sample shutter or a PNG sequence never blends subframes. Leave
+		// the player's streak length and switch alone, even on capture failure.
+		qboolean blending = currentcapture_funcs == &capture_ffmpeg_funcs &&
+			((struct capture_ffmpeg_ctx *)currentcapture_ctx)->blur > 1;
+		if (!capture_snow_streaks.ival || (capture_snow_streaks.ival < 0 && blending))
+			Cvar_ForceSet(&capture_snow_streaks_off, "1");
+		if (sndkhz)
+			Media_InitFakeSoundDevice(sndkhz, sndchannels, sndbits);
+	}
 
 	Cvar_ForceCallback(&vid_conautoscale);
 }
@@ -4099,16 +4739,16 @@ static void Media_RecordFilm_f (void)
 		Con_Printf("\n");
 
 		Con_Printf("Current capture settings:\n");
-		Con_Printf(" ^[/capturedriver %s^]\n", capturedriver.string);
-		Con_Printf(" ^[/capturecodec %s^]\n", capturecodec.string);
-		Con_Printf(" ^[/capturedemowidth %s^]\n", capturewidth.string);
-		Con_Printf(" ^[/capturedemoheight %s^]\n", captureheight.string);
-		Con_Printf(" ^[/capturerate %s^]\n", capturerate.string);
-		Con_Printf(" ^[/capturesound %s^]\n", capturesound.string);
+		Con_Printf(" ^[/capturedriver %s%s^]\n", capturedriver.string, Cmd_LinkTag(capturedriver.string, NULL));
+		Con_Printf(" ^[/capturecodec %s%s^]\n", capturecodec.string, Cmd_LinkTag(capturecodec.string, NULL));
+		Con_Printf(" ^[/capturedemowidth %s%s^]\n", capturewidth.string, Cmd_LinkTag(capturewidth.string, NULL));
+		Con_Printf(" ^[/capturedemoheight %s%s^]\n", captureheight.string, Cmd_LinkTag(captureheight.string, NULL));
+		Con_Printf(" ^[/capturerate %s%s^]\n", capturerate.string, Cmd_LinkTag(capturerate.string, NULL));
+		Con_Printf(" ^[/capturesound %s%s^]\n", capturesound.string, Cmd_LinkTag(capturesound.string, NULL));
 		if (capturesound.value)
 		{
-			Con_Printf(" ^[/capturesoundchannels %s^]\n", capturesoundchannels.string);
-			Con_Printf(" ^[/capturesoundbits %s^]\n", capturesoundbits.string);
+			Con_Printf(" ^[/capturesoundchannels %s%s^]\n", capturesoundchannels.string, Cmd_LinkTag(capturesoundchannels.string, NULL));
+			Con_Printf(" ^[/capturesoundbits %s%s^]\n", capturesoundbits.string, Cmd_LinkTag(capturesoundbits.string, NULL));
 		}
 		return;
 	}
@@ -4128,7 +4768,7 @@ void Media_RecordDemo_f(void)
 	char *demoname = Cmd_Argv(1);
 	char *videoname = Cmd_Argv(2);
 
-	if (Cmd_FromGamecode())
+	if (Cmd_IsInsecure())	//FTESurf P1977: nor csqc (as capture), which picks the output and driver
 		return;
 
 	if (Cmd_Argc()<=1)
@@ -4171,6 +4811,7 @@ void Media_RecordDemo_f(void)
 void Media_CaptureDemoEnd(void) {}
 qboolean Media_PausedDemo(qboolean fortiming) {return false;}
 int Media_Capturing (void) { return 0; }
+qboolean Media_CaptureHideHud(void) { return false; }
 double Media_TweekCaptureFrameTime(double oldtime, double time) { return oldtime+time ; }
 void Media_RecordFrame (void) {}
 void Media_VideoRestarting(void) {}
@@ -5196,6 +5837,7 @@ void Media_Init(void)
 		Media_RegisterEncoder(NULL, &capture_null);
 	#endif
 	Media_RegisterEncoder(NULL, &capture_raw);
+	Media_RegisterEncoder(NULL, &capture_ffmpeg_funcs);	//FTESurf Patch 1747
 	#if defined(HAVE_API_VFW)
 		Media_RegisterEncoder(NULL, &capture_avi);
 	#endif
@@ -5215,6 +5857,21 @@ void Media_Init(void)
 	Cvar_Register(&capturethrottlesize,		"Video Capture Controls");
 	Cvar_Register(&capturesoundbits,		"Video Capture Controls");
 	Cvar_Register(&capturesoundchannels,	"Video Capture Controls");
+	Cvar_Register(&capturefixed,			"Video Capture Controls");	//FTESurf Patch 1747
+	Cvar_Register(&capture_maxrate,			"Video Capture Controls");
+	Cvar_Register(&capture_hidehud,			"Video Capture Controls");
+	Cvar_Register(&capture_outwidth,		"Video Capture Controls");
+	Cvar_Register(&capture_outheight,		"Video Capture Controls");
+	Cvar_Register(&capture_outrate,			"Video Capture Controls");
+	Cvar_Register(&capture_blurframes,		"Video Capture Controls");
+	Cvar_Register(&capture_snow_streaks,	"Video Capture Controls");
+	Cvar_Register(&capture_snow_streaks_off,	"Video Capture Controls");
+	Cvar_Register(&capture_codec,			"Video Capture Controls");
+	Cvar_Register(&capture_crf,				"Video Capture Controls");
+	Cvar_Register(&capture_ffmpeg,			"Video Capture Controls");
+	Cvar_Register(&capture_held,			"Video Capture Controls");
+	Cvar_Register(&capture_ffmpeg_last,		"Video Capture Controls");
+	Media_FFmpegFind();
 #endif
 
 #ifdef HAVE_MEDIA_DECODER

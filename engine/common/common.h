@@ -229,6 +229,7 @@ typedef struct
 {
 	link_t l;
 	void *ed;
+	float absmin[3], absmax[3];	//FTESurf Patch 2832: ed's, which only World_LinkEdict changes: most of a walk ends at the box, and each entity it went to for that was three more cache misses
 } areagridlink_t;
 #endif
 
@@ -447,7 +448,7 @@ int Q_strcasecmp (const char *s1, const char *s2);
 int Q_strstopcasecmp(const char *s1start, const char *s1end, const char *s2);
 int	Q_atoi (const char *str);
 float Q_atof (const char *str);
-void deleetstring(char *result, const char *leet);
+void deleetstring(char *result, size_t resultsize, const char *leet);	//cut at resultsize
 
 
 //============================================================================
@@ -569,6 +570,7 @@ extern char	com_homepath[MAX_OSPATH];
 #define qofs_ErrorValue() (~(qofs_t)0u)
 
 typedef struct searchpathfuncs_s searchpathfuncs_t;
+enum fs_origin_e {FSORIGIN_OPAQUE, FSORIGIN_DIRECTORY, FSORIGIN_OSFILE, FSORIGIN_MEMBER, FSORIGIN_MAP};
 typedef struct searchpath_s
 {
 	searchpathfuncs_t *handle;
@@ -585,6 +587,16 @@ typedef struct searchpath_s
 
 	struct searchpath_s *next;
 	struct searchpath_s *nextpure;
+
+	// Native constructor declarations; opaque unless explicitly populated.
+	quint64_t origin_id, origin_parent_id;
+	enum fs_origin_e origin_kind;
+	char origin_name[MAX_OSPATH];
+	char origin_root[MAX_OSPATH];
+	qboolean origin_policy_bound, origin_policy_private;
+	//FTESurf Patch 2748: the folders a package has files in, as a filter (fs.c FS_MayHold). Never known for a directory.
+	qboolean dirsknown;
+	unsigned int dirs[4096];
 } searchpath_t;
 typedef struct flocation_s{
 	struct searchpath_s	*search;			//used to say which filesystem driver to open the file from
@@ -605,13 +617,45 @@ struct vfsfile_s;
 #define FSLF_IGNORELINKS		(1u<<7) //ignore any pak/pk3 symlinks. system ones may still be followed.
 #define FSLF_QUIET				(1u<<8)	//don't spam warnings about any dodgy paths.
 
+#define FSLF_UNCACHED			(1u<<9)	//read-only introspection: bypass the name hash and asset harvest
+
 //if loc is valid, loc->search is always filled in, the others are filled on success.
 //standard return value is 0 on failure, or depth on success.
 int FS_FLocateFile(const char *filename, unsigned int flags, flocation_t *loc);
+qboolean FS_TASCheckOSOpen(const char *name, const char *mode);
+qboolean FS_TASCheckOSDataOpen(const char *name, const char *directory, const char *logical);
+struct vfsfile_s *FSSTDIO_OpenReadOnlyData(searchpathfuncs_t *handle, flocation_t *loc, const char *logical);
+void FS_TASNoteDirectory(searchpathfuncs_t *handle, const char *name);
+void FS_TASForgetDirectory(searchpathfuncs_t *handle);
+qboolean FS_TASNoteFileOpen(const char *name, int fd);
 qboolean FS_FileIsAddonOnly(const char *name);	//nettest: file's top hit is in a low-priority fs_load addon dir
 void FS_SetPreferHint(const char *spec);		//nettest (P26 Part 2): bias the NEXT locate to a game spec's resolved dir
 void FS_ClearPreferHint(void);					//nettest (P26 Part 2): stop biasing (call right after the BSP load)
+int FS_AddonState(const char *spec);			//ftesurf (Patch 480): 0 not installed, 1 installed, 2 mounted, -1 cannot tell
+typedef struct {char sha[65]; char xzsha[65]; qofs_t pk3bytes; qofs_t xzbytes; int needs;} goldsrcrow_t;	//FTESurf Patch 1656: a GoldSrc map package's catalogue row: the package's sha256, its .xz's, its size, games (1 Half-Life 2 CS 4 CZ)
+qboolean FS_GoldSrc_Row(const char *name, goldsrcrow_t *row);
+qboolean FS_GoldSrc_Package(const char *name, char *syspath, size_t syssize, qboolean *have);
+qboolean FS_GoldSrc_Involved(const char *map);
+qboolean FS_GoldSrc_Ready(const char *name);	//P1656: the package is here and is the catalogue's bytes
+void FS_GoldSrc_Reverify(void);	//P1656: a package was just written; forget cached verdicts	//P1656: a GoldSrc package is mounted now, or this map has one installed	//P1656: its file, downloads/goldsrc/<map>.pk3
+#define FS_GOLDSRC_LOCAL_INDEX "goldsrc/imported/catalog.txt"
+int FS_GoldSrc_Import(qboolean start);
+qboolean FS_GoldSrc_LocalReady(const char *name);
+void FS_AutoMountForMapEx(const char *mapname, qboolean localimports);
+#ifdef HAVE_CLIENT
+struct model_s;
+void QDECL FS_AutoMountMaterials(const struct model_s *world);
+#endif
+void FS_AutoMountForMap(const char *mapname);	//ftesurf (P175): mount this map's extra asset pack, per data/mapdeps.txt
+void FS_AutoUnmountStale(void);					//ftesurf (P184): give back packs the map now loading does not want. MUST be called only once the load is committed -- see the essay above FS_AutoUnmountStale
+void FS_LoadStats_Begin(void);					//ftesurf (P180): bracket a map load and report what it cost the filesystem
+void FS_LoadStats_Phase(const char *phase);
+void FS_LoadStats_End(const char *what);		//cvar_t is not declared this early, so fs_maploadhash is extern'd at its use site
+void FS_RehashIfStale(void);					//ftesurf (P180): rebuild the name hash if it was invalidated, without polling for external changes
+void FS_Cache_Tick(void);						//ftesurf (P186): drain a little of the asset-cache harvest. Called once per client frame; does nothing unless a harvest is armed and has settled.
 struct vfsfile_s *FS_OpenReadLocation(const char *fname, flocation_t *location);	//fname used for extension-based filters
+struct vfsfile_s *FS_OpenReadLocationRaw(const char *fname, flocation_t *location);	//logical name retained, no decompression filter
+struct vfsfile_s *FS_OpenReadLocationCode(const char *fname, flocation_t *location);	//explicit script/VM execution purpose
 #define WP_REFERENCE	1
 #define WP_FULLPATH		2
 #define WP_FORCE		4
@@ -667,8 +711,12 @@ typedef struct vfsfile_s
 #define VFS_TELL(vf) ((vf)->Tell(vf))
 #define VFS_GETLEN(vf) ((vf)->GetLen(vf))
 #define VFS_SEEK(vf,pos) ((vf)->Seek(vf,pos))
-#define VFS_READ(vf,buffer,buflen) ((vf)->ReadBytes(vf,buffer,buflen))
-#define VFS_WRITE(vf,buffer,buflen) ((vf)->WriteBytes(vf,buffer,buflen))
+//FTESurf: a negative count is an error, not a huge size_t (fread, fwrite and memcpy behind ReadBytes/WriteBytes would take
+//it as one). Static inline because plugins include this header and cannot link an engine symbol.
+fte_inlinestatic int VFS_ReadChecked(vfsfile_t *vf, void *buffer, int len) {return (len < 0)?VFS_ERROR_UNSPECIFIED:vf->ReadBytes(vf,buffer,len);}
+fte_inlinestatic int VFS_WriteChecked(vfsfile_t *vf, const void *buffer, int len) {return (len < 0)?VFS_ERROR_UNSPECIFIED:vf->WriteBytes(vf,buffer,len);}
+#define VFS_READ(vf,buffer,buflen) VFS_ReadChecked(vf,buffer,buflen)
+#define VFS_WRITE(vf,buffer,buflen) VFS_WriteChecked(vf,buffer,buflen)
 #define VFS_FLUSH(vf) do{if((vf)->Flush)(vf)->Flush(vf);}while(0)
 #define VFS_PUTS(vf,s) do{const char *t=s;(vf)->WriteBytes(vf,t,strlen(t));}while(0)
 char *VFS_GETS(vfsfile_t *vf, char *buffer, size_t buflen);
@@ -687,7 +735,8 @@ enum fs_relative{
 	FS_BASEGAMEONLY,	//fte/
 	FS_PUBGAMEONLY,		//$gamedir/ or qw/ but not fte/
 	FS_PUBBASEGAMEONLY,	//qw/ (fixme: should be the last non-private basedir)
-	FS_GAMEDOWNLOADS	//nettest P38: $gamedir_downloads/ - sibling of the active gamedir; client downloads land here so the gamedir stays pure.
+	FS_GAMEDOWNLOADS,	//nettest P38, ftesurf P330: $gamedir/downloads/ - inside the active gamedir; client downloads land here, in their own directory (was the <gamedir>_downloads sibling until P330 folded it in).
+	FS_GAMECACHE		//ftesurf P186, P330: $gamedir/cache/ - the runtime asset cache writes here so a map that needed a big Steam pack can be replayed without mounting it (was the <gamedir>_cache sibling until P330).
 };
 
 qboolean COM_WriteFile (const char *filename, enum fs_relative fsroot, const void *data, int len);
@@ -696,8 +745,10 @@ char *FS_AbbreviateSize(char *buf, size_t bufsize, qofs_t fsize);	//just formats
 
 void FS_FlushFSHashWritten(const char *fname);
 void FS_FlushFSHashRemoved(const char *fname);
+void FS_FlushFSHashSystem(const char *osname);	//FTESurf Patch 2748: a file was written by its system path
 void FS_FlushFSHashFull(void);	//too much/unknown changed...
 void FS_CreatePath(const char *pname, enum fs_relative relativeto);
+qboolean FS_PatternInDirectory(const char *fname);
 qboolean FS_Rename(const char *oldf, const char *newf, enum fs_relative relativeto);	//0 on success, non-0 on error
 qboolean FS_Rename2(const char *oldf, const char *newf, enum fs_relative oldrelativeto, enum fs_relative newrelativeto);
 qboolean FS_Remove(const char *fname, enum fs_relative relativeto);	//0 on success, non-0 on error
@@ -705,10 +756,14 @@ qboolean FS_RemoveTree(searchpathfuncs_t *pathhandle, const char *fname);
 qboolean FS_Copy(const char *source, const char *dest, enum fs_relative relativesource, enum fs_relative relativedest);
 //qboolean FS_NativePath(const char *fname, enum fs_relative relativeto, char *out, int outlen);	//if you really need to fopen yourself
 qboolean FS_SystemPath(const char *fname, enum fs_relative relativeto, char *out, int outlen);	//if you really need to fopen yourself
+// Main-thread OS-private directory constructor; callback resolves actual native roots.
+qboolean FS_ValidateExternalDirectory(qboolean (*outside)(const char *root, void *context), void *context);
 qboolean FS_DisplayPath(const char *fname, enum fs_relative relativeto, char *out, int outlen);	//retrieves a string for user display. prefixes may be masked for privacy.
 qboolean FS_WriteFile (const char *filename, const void *data, int len, enum fs_relative relativeto);
 void *FS_MallocFile(const char *filename, enum fs_relative relativeto, qofs_t *filesize);
+qboolean FS_SteamClientRoot(char *out, size_t outsize);	//FTESurf Patch 1739
 vfsfile_t *QDECL FS_OpenVFS(const char *filename, const char *mode, enum fs_relative relativeto);
+vfsfile_t *FS_OpenTableVFS(const char *name, qboolean unmapped);	//ftesurf (P1102): a data/map* table from the gamedir's own loose files only
 vfsfile_t *FS_OpenTemp(void);
 vfsfile_t *FS_OpenTCP(const char *name, int defaultport, qboolean assumetls);
 
@@ -746,6 +801,7 @@ qbyte *COM_LoadTempMoreFile (const char *path, size_t *fsize);	//allocates a lit
 searchpathfuncs_t *COM_IteratePaths (void **iterator, char *pathbuffer, int pathbuffersize, char *dirname, int dirnamesize);
 void COM_FlushFSCache(qboolean purge, qboolean domutex);	//a file was written using fopen
 qboolean FS_Restarted(unsigned int *since);
+unsigned int FS_ListGeneration(void);	//FTESurf Patch 846
 
 enum manifestdeptype_e
 {
@@ -851,6 +907,9 @@ struct gamepacks
 void COM_Gamedir (const char *dir, const struct gamepacks *packagespaths);
 qboolean FS_PathURLCache(const char *url, char *path, size_t pathsize);	//converts a url to something that can be shoved into a filesystem
 char *FS_GetGamedir(qboolean publicpathonly);
+const char *FS_GamedirAlias(const char *dir);	//FTESurf P1593
+const char *FS_GamedirWireName(const char *dir);	//FTESurf P1593
+qboolean FS_GamedirIdentityInstall(void);	//FTESurf P1593
 char *FS_GetManifestArgs(void);
 int FS_GetManifestArgv(const char **argv, int maxargs);
 
@@ -868,6 +927,9 @@ void FS_CloseMapPackFile (searchpathfuncs_t *archive);
 void COM_FlushTempoaryPacks(void);
 
 void COM_EnumerateFiles (const char *match, int (QDECL *func)(const char *fname, qofs_t fsize, time_t mtime, void *parm, searchpathfuncs_t *spath), void *parm);
+void PF_Pack_Frame(void);	//FTESurf Patch 2727, pr_bgcmd.c: saves gzipped in the background
+void PF_Pack_Shutdown(void);
+void PF_SavesCompact_f(void);
 void COM_EnumerateFilesReverse (const char *match, int (QDECL *func)(const char *fname, qofs_t fsize, time_t mtime, void *parm, searchpathfuncs_t *spath), void *parm);
 searchpathfuncs_t *FS_OpenPackByExtension(vfsfile_t *f, searchpathfuncs_t *parent, const char *filename, const char *pakname, const char *pakpathprefix);
 
@@ -915,6 +977,8 @@ typedef struct
 	} *keys;
 	size_t numkeys;
 	size_t totalsize;	//so we can limit userinfo abuse.
+	unsigned int *index;	//FTESurf Patch 2728: key names by hash, key number + 1 in each used slot. NULL while there are few keys.
+	unsigned int indexmask;	//slots - 1
 
 	void (*ChangeCB)(void *context, const char *key);	//usually calls InfoSync_Add on all the interested parties.
 	void *ChangeCTX;
@@ -988,6 +1052,16 @@ extern hashfunc_t hash_crc16;		//aka ccitt, required for qw's clc_move and vario
 extern hashfunc_t hash_crc16_lower;
 extern hashfunc_t hash_blake2b_256;	//quakers: the content-distribution manifest names every object by this hash. see common/blake2b.c
 #define hash_certfp hash_sha2_256	//This is the hash function we're using to compute *fp serverinfo. we can detect 1/2-256/2-512 by sizes, but we need consistency to avoid confusion in clientside things too.
+
+/*FTESurf Patch 417: Ed25519 (RFC 8032), in common/ed25519.c, for the run
+  receipt -- a player's key never leaves their machine, so the primitive has to
+  exist wherever the client runs and the TLS backends cannot supply it (gnutls
+  is Linux-only here, SChannel cannot sign, and Windows CNG has no Ed25519).
+  `sk` is the 64-byte NaCl layout, seed(32) || pubkey(32).  hash_sha2_512 above
+  is the hash it uses; this file is the curve and nothing else.*/
+void Ed25519_FromSeed(qbyte pk[32], qbyte sk[64], const qbyte seed[32]);
+void Ed25519_Sign(qbyte sig[64], const qbyte *m, size_t mlen, const qbyte sk[64]);
+qboolean Ed25519_Verify(const qbyte sig[64], const qbyte *m, size_t mlen, const qbyte pk[32]);
 //wrap a writable file so that VFS_CLOSE fails unless the bytes written match both the
 //expected size and the expected (hex) digest. lives in common/fs.c.
 vfsfile_t *FS_Hash_ValidateWrites(vfsfile_t *f, const char *fname, qofs_t needsize, hashfunc_t *hashfunc, const char *hash);
@@ -1028,6 +1102,10 @@ typedef enum {
 } logtype_t;
 void Log_String (logtype_t lognum, const char *s);
 void Con_Log (const char *s);
+void Log_Fatal (const char *text);	//FTESurf Patch 1417
+void Log_CrashPath (void);	//FTESurf Patch 2976
+void Log_CardLost (const char *what);	//FTESurf Patch 3017
+const char *Log_Crash (const char *what, const char *stack, const char **path);
 void Log_Init(void);
 void Log_ShutDown(void);
 #ifdef IPLOG

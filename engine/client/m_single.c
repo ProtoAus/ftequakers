@@ -868,7 +868,9 @@ static qboolean M_DemoKey(menucustom_t *control, emenu_t *menu, int key, unsigne
 					return true;
 				}
 
-				Cbuf_AddText(va("%s \"%s%s\"\n", info->command[extnum], (info->fs->fsroot==FS_SYSTEM)?"#":"", info->selected->name), RESTRICT_LOCAL);
+				//FTESurf P1971: a file's name can hold anything
+				if (!Cbuf_AddOutsideArg(info->command[extnum], va("%s%s", (info->fs->fsroot==FS_SYSTEM)?"#":"", info->selected->name), true, RESTRICT_LOCAL))
+					return true;
 				if (!shift_down)
 					M_RemoveMenu(menu);
 				return true;

@@ -305,7 +305,21 @@ IF(CMAKE_C_COMPILER_ID MATCHES "GNU")
 	#SET(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wno-unused-function")			#
 #	set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wswitch-enum")					#to warn about omitted enums despite default.
 
+	#FTESurf Patch 324: the Makefile pins this in BASE_CFLAGS and this file has to
+	#pin it too, because a CMake build shares none of that.  GCC's gnu-mode
+	#default fuses a*b+c into an FMA, which AArch64 can do in its base ISA and
+	#baseline x86-64 cannot, so the same source computes different collision
+	#arithmetic per target unless contraction is off.  See engine/Makefile.
+	SET(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -ffp-contract=off")
+
 	#might as well do this, public builds use the regular Makefile.
+	#FTESurf Patch 324, READ BEFORE COMPARING A CMAKE BUILD WITH ANY OTHER:
+	#-march=native makes the BUILD MACHINE'S ISA part of the output.  On a
+	#modern x86-64 host it grants FMA, which is precisely the instruction the
+	#line above exists to keep out of the comparison -- contraction off stops
+	#the compiler fusing, but -march=native still changes what it may emit
+	#elsewhere.  A binary built here is therefore NOT comparable with a shipped
+	#one, and must not be used as an arm of a determinism measurement.
 	IF(CMAKE_SYSTEM_PROCESSOR MATCHES "ppc64le" OR CMAKE_SYSTEM_PROCESSOR MATCHES "ppc64")
 		SET(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mcpu=native")
 	ELSE()
@@ -532,6 +546,7 @@ ELSEIF(UNIX AND NOT FTE_USE_SDL)	#linux(ish)
 
 		engine/client/cd_linux.c
 		engine/gl/gl_vidlinuxglx.c
+		engine/client/in_evdev.c
 		engine/gl/gl_videgl.c
 
 #		engine/gl/gl_vidrpi.c
@@ -692,6 +707,7 @@ SET(FTE_GL_FILES
 	engine/gl/gl_bloom.c
 	engine/gl/gl_draw.c
 	engine/gl/gl_rmain.c
+	engine/gl/gl_latewarp2.c
 	engine/gl/gl_rmisc.c
 	engine/gl/gl_rsurf.c
 	engine/gl/gl_screen.c
@@ -701,6 +717,8 @@ SET(FTE_GL_FILES
 SET(FTE_VK_FILES
 	engine/vk/vk_backend.c
 	engine/vk/vk_init.c
+	engine/vk/vk_fsr3.cpp
+	engine/vk/vk_fsr4.cpp
 )
 SET(FTE_QCVM_FILES
 	engine/qclib/comprout.c
@@ -742,6 +760,21 @@ SET(FTE_COMMON_FILES
 	engine/common/mathlib.c
 	engine/common/md4.c
 	engine/common/md5.c
+	engine/common/mover_crouch.c
+	engine/common/mover_eye.c
+	engine/common/mover_floor.c
+	engine/common/mover_forces.c
+	engine/common/mover_jump.c
+	engine/common/mover_keys.c
+	engine/common/mover_fly.c
+	engine/common/mover_ladder.c
+	engine/common/mover_swim.c
+	engine/common/mover_tick.c
+	engine/common/mover_travel.c
+	engine/common/pm_mover.c
+	engine/common/pm_mover_test.c
+	engine/common/pm_player.c
+	engine/common/pm_player_test.c
 	engine/common/net_chan.c
 	engine/common/net_ice.c
 	engine/common/net_wins.c
@@ -891,6 +924,7 @@ SET(FTE_SERVER_FILES
 #these files are only in the client
 SET(FTE_CLIENT_FILES
 	engine/client/cl_cam.c
+	engine/client/cl_discord.c
 	engine/client/cl_demo.c
 	engine/client/cl_ents.c
 	engine/client/cl_ignore.c
@@ -924,6 +958,7 @@ SET(FTE_CLIENT_FILES
 	engine/client/pr_csqc.c
 	engine/client/pr_menu.c
 	engine/client/r_2d.c
+	engine/client/r_latewarp.c
 	engine/client/r_d3.c
 	engine/client/r_part.c
 	engine/client/r_partset.c
@@ -936,6 +971,7 @@ SET(FTE_CLIENT_FILES
 	engine/client/snd_dma.c
 	engine/client/snd_mem.c
 	engine/client/snd_mix.c
+	engine/client/snd_vis.c
 	engine/client/snd_mp3.c
 	engine/client/snd_ov.c
 	engine/client/textedit.c
@@ -1590,6 +1626,8 @@ IF(FTE_PLUG_HL2)
 		plugins/hl2/img_vtf.c
 		plugins/hl2/mod_hl2.c
 		plugins/hl2/mod_vbsp.c
+		plugins/hl2/mapfx.c
+		plugins/hl2/mapfx_plug.c
 		plugins/hl2/mat_vmt.c
 	)
 	SET_TARGET_PROPERTIES(plug_hl2 PROPERTIES COMPILE_DEFINITIONS "FTEPLUGIN;MULTITHREAD;${FTE_LIB_DEFINES}")

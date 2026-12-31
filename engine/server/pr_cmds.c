@@ -41,6 +41,10 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #ifndef CLIENTONLY
 
 #include "pr_common.h"
+#include "pm_ag.h"
+#include "sv_held_file.h"
+#include "sv_held_session.h"
+#include "sv_held_session.h"
 
 //okay, so these are a quick but easy hack
 int PR_EnableEBFSBuiltin(const char *name, int binum);
@@ -48,6 +52,9 @@ int PR_CSQC_BuiltinValid(const char *name, int num);
 
 /*cvars for the gamecode only*/
 cvar_t	nomonsters = CVAR("nomonsters", "0");
+static cvar_t pr_gc_alloctrigger = CVARFD("pr_gc_alloctrigger", "131072", CVAR_NOSAVE, "Debug: game script memory cleanup starts after this many new strings. 0 off. Applies when the game loads.");
+qcgcstats_t sv_qcgcstats;	//FTESurf P2080: qclib keeps it (SV_PauseReads, SV_ClientQCAdmit)
+static cvar_t pr_gc_bytetrigger = CVARFD("pr_gc_bytetrigger", "16777216", CVAR_NOSAVE, "Debug: server script memory cleanup starts after this many bytes of new strings. 0 off. Applies when the game loads.");
 cvar_t	gamecfg = CVAR("gamecfg", "0");
 cvar_t	scratch1 = CVAR("scratch1", "0");
 cvar_t	scratch2 = CVAR("scratch2", "0");
@@ -311,6 +318,7 @@ pbool PDECL ED_CanFree (edict_t *ed)
 #endif
 
 	ed->xv->SendEntity = 0;
+	SV_ContactGateFreed(ed->entnum);	//FTESurf P1929
 	sv.csqcentversion[ed->entnum] += 1;
 
 #ifdef USERBE
@@ -336,6 +344,7 @@ static void ASMCALL StateOp (pubprogfuncs_t *prinst, float var, func_t func)
 		vars->nextthink = pr_global_struct->time+0.1;
 	vars->think = func;
 	vars->frame = var;
+	ED_WRITTEN(prinst, PROG_TO_EDICT(prinst, pr_global_struct->self));
 }
 #ifdef HEXEN2
 static void ASMCALL CStateOp (pubprogfuncs_t *prinst, float first, float last, func_t currentfunc)
@@ -350,6 +359,7 @@ static void ASMCALL CStateOp (pubprogfuncs_t *prinst, float first, float last, f
 	else
 		e->v->nextthink = pr_global_struct->time+0.1;
 	e->v->think = currentfunc;
+	ED_WRITTEN(prinst, e);
 
 	if (pr_global_ptrs->cycle_wrapped)
 		pr_global_struct->cycle_wrapped = false;
@@ -392,6 +402,7 @@ static void ASMCALL CWStateOp (pubprogfuncs_t *prinst, float first, float last, 
 	else
 		e->v->nextthink = pr_global_struct->time+0.1;
 	e->v->think = currentfunc;
+	ED_WRITTEN(prinst, e);
 
 	if (pr_global_ptrs->cycle_wrapped)
 		pr_global_struct->cycle_wrapped = false;
@@ -427,10 +438,15 @@ static void ASMCALL ThinkTimeOp (pubprogfuncs_t *prinst, edict_t *ed, float var)
 {
 	stdentvars_t *vars = ed->v;
 	vars->nextthink = pr_global_struct->time+var;
+	ED_WRITTEN(prinst, ed);
 }
 #endif
 
 static int SV_ParticlePrecache_Add(const char *pname);
+//FTESurf Patch 1259: PR_FindFunction ends in a linear scan of every global def, and ran once per
+//unknown key -- 2x170 ms of surf_eternity's spawn.  PR_SpawnInitialEntities looks it up once.
+static qboolean sv_unknownepair_cached;
+static func_t sv_unknownepair;
 static pbool PDECL SV_BadField(pubprogfuncs_t *inst, edict_t *foo, const char *keyname, const char *value)
 {
 	if (!strcmp(keyname, "traileffect"))
@@ -493,7 +509,7 @@ static pbool PDECL SV_BadField(pubprogfuncs_t *inst, edict_t *foo, const char *k
 	//"is not a field" warning — the QC code is responsible for
 	//ignoring keys it doesn't care about.
 	{
-		func_t hookfn = PR_FindFunction(inst, "ED_ParseUnknownEpair", PR_ANY);
+		func_t hookfn = (sv_unknownepair_cached && inst == svprogfuncs) ? sv_unknownepair : PR_FindFunction(inst, "ED_ParseUnknownEpair", PR_ANY);
 		if (hookfn)
 		{
 			globalvars_t *pr_globals = PR_globals(inst, PR_CURRENT);
@@ -565,6 +581,8 @@ static void PDECL PR_SSQC_Relocated(pubprogfuncs_t *pr, char *oldb, char *newb, 
 		if (svs.clients[i].team >= oldb && svs.clients[i].team < oldb+oldlen)
 			svs.clients[i].team += newb - oldb;
 	}
+	if (pr->user.tempstringbase >= oldb && pr->user.tempstringbase < oldb+oldlen)
+		pr->user.tempstringbase += newb - oldb;	//the tempstring pool (pr_tempstringcount) moved with the block
 }
 
 //int QCEditor (char *filename, int line, int nump, char **parms);
@@ -640,6 +658,16 @@ static void QDECL SVPR_Get_FrameState(world_t *w, wedict_t *ent, framestate_t *f
 	fstate->g[FST_BASE].lerpweight[0] = 1;
 	fstate->g[FST_BASE].endbone = ent->xv->basebone;
 
+	//nettest Patch 155: this builder fills the struct field by field rather than
+	//zeroing it, and its callers put a framestate_t on the STACK - so a new
+	//member left unwritten here is read as garbage, not as zero.  seqtime is
+	//"wall clock since the sequence changed", a notion this path does not have
+	//(QC drives .frame1time by hand for hitbox posing), so it takes the value
+	//the cross-fade used to read directly.  Behaviour is therefore byte-for-byte
+	//what it was before the field existed.
+	fstate->g[FS_REG].seqtime   = fstate->g[FS_REG].frametime[0];
+	fstate->g[FST_BASE].seqtime = fstate->g[FST_BASE].frametime[0];
+
 #if defined(SKELETALOBJECTS) || defined(RAGDOLL)
 	if (ent->xv->skeletonindex)
 		skel_lookup(w, ent->xv->skeletonindex, fstate);
@@ -652,6 +680,7 @@ static void QDECL SVPR_Event_Touch(world_t *w, wedict_t *s, wedict_t *o, trace_t
 	int oself = pr_global_struct->self;
 	int oother = pr_global_struct->other;
 
+	SV_HeldEffectAll();
 	if (trace)
 		set_trace_globals(w->progs, trace);
 
@@ -666,6 +695,7 @@ static void QDECL SVPR_Event_Touch(world_t *w, wedict_t *s, wedict_t *o, trace_t
 
 static void QDECL SVPR_Event_Think(world_t *w, wedict_t *s)
 {
+	SV_HeldEffectAll();
 	pr_global_struct->self = EDICT_TO_PROG(w->progs, s);
 	pr_global_struct->other = EDICT_TO_PROG(w->progs, w->edicts);
 	if (!s->v->think)
@@ -679,6 +709,7 @@ static qboolean QDECL SVPR_Event_ContentsTransition(world_t *w, wedict_t *ent, i
 	if (ent->xv->contentstransition)
 	{
 		void *pr_globals = PR_globals(w->progs, PR_CURRENT);
+		SV_HeldEffectAll();
 		pr_global_struct->self = EDICT_TO_PROG(w->progs, ent);
 		pr_global_struct->time = w->physicstime;
 		G_FLOAT(OFS_PARM0) = oldwatertype;
@@ -726,19 +757,65 @@ pbool PDECL PR_SSQC_CheckHeaderCrc(pubprogfuncs_t *inst, progsnum_t idx, int crc
 	}
 	return true;
 }
+/* Exact loaded bytes, not a later reopening of a mutable progs path. */
+static struct
+{
+	unsigned char digest[32];
+	char pending[MAX_QPATH];
+	void *vm;
+	unsigned int capturing, captured, valid;
+} held_progs_artifact;
+static uint64_t held_progs_epoch = 1;
+static void Held_ProgsInvalidate(void)
+{
+	memset(&held_progs_artifact,0,sizeof(held_progs_artifact));
+	if (held_progs_epoch) ++held_progs_epoch; /* Saturate unavailable on wrap. */
+}
+static int Held_ProgsAvailable(void)
+{
+	return held_progs_epoch && held_progs_artifact.valid && !held_progs_artifact.capturing &&
+		held_progs_artifact.vm == svprogfuncs && svprogfuncs &&
+		svs.gametype == GT_PROGS && progstype == PROG_QW &&
+		svs.numprogs == 1 && svs.progsnum[0] == 0;
+}
+int SV_HeldProgsFingerprint(unsigned char digest[32])
+{
+	if (!digest) return 0;
+	memset(digest,0,32);
+	if (!Held_ProgsAvailable()) return 0;
+	memcpy(digest,held_progs_artifact.digest,32);
+	return 1;
+}
+uint64_t SV_HeldProgsEpoch(void)
+{
+	return Held_ProgsAvailable() ? held_progs_epoch : 0;
+}
 static void *PDECL SSQC_PRReadFile (const char *path, qbyte *(PDECL *buf_get)(void *buf_ctx, size_t size), void *buf_ctx, size_t *size, pbool issource)
 {
 	flocation_t loc;
 	if (FS_FLocateFile(path, FSLF_IFFOUND, &loc))
 	{
 		qbyte *buffer = NULL;
-		vfsfile_t *file = FS_OpenReadLocation(path, &loc);
+		vfsfile_t *file = FS_OpenReadLocationCode(path, &loc);
 		if (file)
 		{
 			*size = loc.len;
 			buffer = buf_get(buf_ctx, *size);
 			if (buffer)
-				VFS_READ(file, buffer, *size);
+			{
+				int bytes = VFS_READ(file, buffer, *size);
+				if (held_progs_artifact.capturing && !issource && !strcmp(path,held_progs_artifact.pending))
+				{
+					int version = 0;
+					if (*size >= sizeof(version)) memcpy(&version,buffer,sizeof(version));
+					version = LittleLong(version);
+					if (*size > 0 && *size <= 64u*1024u*1024u && bytes == (int)*size &&
+						(version == 6 || version == 7) && !held_progs_artifact.captured &&
+						CalcHash(&hash_sha2_256,held_progs_artifact.digest,32,buffer,*size) == 32)
+						held_progs_artifact.captured = 1;
+					else held_progs_artifact.captured = 2;
+				}
+			}
 			VFS_CLOSE(file);
 		}
 		return buffer;
@@ -757,6 +834,7 @@ static int PDECL SSQC_PRFileSize (const char *path)
 
 void Q_SetProgsParms(qboolean forcompiler)
 {
+	Held_ProgsInvalidate();
 	progstype = PROG_NONE;
 	svprogparms.progsversion = PROGSTRUCT_VERSION;
 	svprogparms.ReadFile = SSQC_PRReadFile;//char *(*ReadFile) (char *fname, void *buffer, int *len);
@@ -792,8 +870,12 @@ void Q_SetProgsParms(qboolean forcompiler)
 	svprogparms.autocompile = PR_COMPILEIGNORE;//PR_COMPILECHANGED;//enum {PR_NOCOMPILE, PR_COMPILENEXIST, PR_COMPILECHANGED, PR_COMPILEALWAYS} autocompile;
 
 	svprogparms.gametime = &sv.time;
+	svprogparms.gcbytetrigger = pr_gc_bytetrigger.ival > 0 ? (size_t)pr_gc_bytetrigger.ival : 0;	//FTESurf P2080
+	svprogparms.gcalloctrigger = pr_gc_alloctrigger.ival > 0 ? (size_t)pr_gc_alloctrigger.ival : 0;
+	svprogparms.gcstats = &sv_qcgcstats;
 #ifdef MULTITHREAD
 	svprogparms.usethreadedgc = pr_gc_threaded.ival;
+	svprogparms.gcwritewatch = pr_gc_writewatch.ival;
 #endif
 
 	svprogparms.edicts = (edict_t**)&sv.world.edicts;
@@ -828,6 +910,7 @@ void PR_Deinit(void)
 {
 	int i;
 
+	SV_HeldSessionDropAll();
 	PR_ClearThreads(svprogfuncs);
 #ifdef VM_Q1
 	Q1QVM_Shutdown(true);
@@ -867,6 +950,17 @@ void PR_Deinit(void)
 	SpectatorConnect = 0;
 	SpectatorThink = 0;
 	SpectatorDisconnect = 0;
+}
+
+// FTESurf Patch 675: never treat an integer/vector export as a float pointer.
+static pvec_t *SV_FindCmdContextGlobal(const char *name)
+{
+	etype_t type = ev_void;
+	pvec_t *value = (pvec_t *)PR_FindGlobal(svprogfuncs, name, 0, &type);
+	if (!value || (type & 0xfff) != ev_float)
+		return NULL;
+	*value = 0;
+	return value;
 }
 
 void PR_LoadGlabalStruct(qboolean muted)
@@ -1015,8 +1109,22 @@ void PR_LoadGlabalStruct(qboolean muted)
 #undef globalvec
 #undef globalfunc
 
+#define cmdglobal(name) pr_globals->name = SV_FindCmdContextGlobal(#name)
+	cmdglobal(input_cmd_kind);
+	cmdglobal(input_cmd_sequence_lo);
+	cmdglobal(input_cmd_sequence_hi);
+	cmdglobal(input_cmd_msec);
+	cmdglobal(input_cmd_piece_msec);
+	cmdglobal(input_cmd_offset_msec);
+#undef cmdglobal
+
 	memset(&evalc_idealpitch, 0, sizeof(evalc_idealpitch));
 	memset(&evalc_pitch_speed, 0, sizeof(evalc_pitch_speed));
+
+	//FTESurf Patch 139: and the board/ramp telemetry's five, for exactly the
+	//same reason.  An evalc_t that outlives a progs load holds a pointer into
+	//the old field table; see the comment on SV_FS_ResetFieldCaches.
+	SV_FS_ResetFieldCaches();
 
 	if (pr_global_ptrs->serverid)
 		*pr_global_ptrs->serverid = svs.clusterserverid;
@@ -1130,6 +1238,7 @@ void PR_LoadGlabalStruct(qboolean muted)
 */
 	pr_teamfield = 0;
 
+	sv_unknownepair_cached = false;	//Patch 1259: a spawn that errored out must not leak into these progs
 	SpectatorConnect = PR_FindFunction(svprogfuncs, "SpectatorConnect", PR_ANY);
 	SpectatorDisconnect = PR_FindFunction(svprogfuncs, "SpectatorDisconnect", PR_ANY);
 	SpectatorThink = PR_FindFunction(svprogfuncs, "SpectatorThink", PR_ANY);
@@ -1285,7 +1394,21 @@ static progsnum_t AddProgs(const char *name)
 
 //	svprogparms.autocompile = PR_COMPILECHANGED;
 
+	Held_ProgsInvalidate();
+	if (!svs.numprogs)
+	{
+		held_progs_artifact.capturing = 1;
+		Q_strncpyz(held_progs_artifact.pending,name,sizeof(held_progs_artifact.pending));
+	}
 	num = PR_LoadProgs (svprogfuncs, name);
+	if (held_progs_artifact.capturing && held_progs_artifact.captured == 1 && num == 0)
+	{
+		held_progs_artifact.valid = 1;
+		held_progs_artifact.vm = svprogfuncs;
+	}
+	held_progs_artifact.capturing = 0;
+	held_progs_artifact.captured = 0;
+	memset(held_progs_artifact.pending,0,sizeof(held_progs_artifact.pending));
 	sv.world.usesolidcorpse = (progstype != PROG_H2);
 	if (!i && num != -1)
 	{
@@ -1381,12 +1504,22 @@ static progsnum_t AddProgs(const char *name)
 
 static void PR_Decompile_f(void)
 {
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
 	if (!svprogfuncs)
 	{
 		Q_SetProgsParms(false);
 		PR_Configure(svprogfuncs, PR_ReadBytesString(pr_ssqc_memsize.string), MAX_PROGS, 0);
 	}
 
+	if (!svprogfuncs->Decompile)
+	{
+		Con_Printf("Decompilation is not available\n");
+		return;
+	}
 
 	if (Cmd_Argc() == 1)
 		svprogfuncs->Decompile(svprogfuncs, "qwprogs.dat");
@@ -1400,6 +1533,16 @@ static void PR_Compile_f(void)
 	double time = Sys_DoubleTime();
 	const char *argv[64] = {"", "-src", pr_sourcedir.string, "-srcfile", "progs.src"};
 
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
+	if (Cmd_Argc() > (int)countof(argv))
+	{
+		Con_Printf("Too many compiler arguments\n");
+		return;
+	}
 	if (Cmd_Argc()>2)
 	{
 		for (argc = 0; argc < Cmd_Argc(); argc++)
@@ -1494,6 +1637,11 @@ static void PR_BreakPoint_f(void)
 	char *filename = Cmd_Argv(1);
 	int line = atoi(Cmd_Argv(2));
 
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
 	if (!svprogfuncs)
 	{
 		Con_Printf("Start the server first\n");
@@ -1518,6 +1666,11 @@ static void PR_WatchPoint_f(void)
 	if (!*variable)
 		variable = NULL;
 
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
 	if (!svprogfuncs)
 	{
 		Con_Printf("Start the server first\n");
@@ -1551,6 +1704,8 @@ static void PR_WatchPoint_f(void)
 
 static void PR_SSProfile_f(void)
 {
+	if (Cmd_IsInsecure())
+		return;
 	if (svprogfuncs && svprogfuncs->DumpProfile)
 		if (!svprogfuncs->DumpProfile(svprogfuncs, !atof(Cmd_Argv(1))))
 			Con_Printf("Enabled ssqc profiling. Re-execute %s to see the results.\n", Cmd_Argv(0));
@@ -1570,6 +1725,11 @@ static void PR_SSPoke_f(void)
 
 static void PR_SSCoreDump_f(void)
 {
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
 	if (!svprogfuncs)
 	{
 		Con_Printf("Progs not running, you need to start a server first\n");
@@ -1630,6 +1790,8 @@ void PR_Init(void)
 	Cvar_Register(&pr_imitatemvdsv, cvargroup_progs);
 
 	Cvar_Register(&pr_maxedicts, cvargroup_progs);
+	Cvar_Register(&pr_gc_bytetrigger, cvargroup_progs);	//FTESurf P2080
+	Cvar_Register(&pr_gc_alloctrigger, cvargroup_progs);
 	Cvar_Register(&pr_no_playerphysics, cvargroup_progs);
 	Cvar_Register(&pr_no_parsecommand, cvargroup_progs);
 
@@ -1758,7 +1920,8 @@ struct spawnents_s
 	func_t SV_OnEntityPreSpawnFunction;		//dp's more clumsy crap
 	func_t SV_OnEntityNoSpawnFunction;	//dp's more clumsy crap
 	func_t SV_OnEntityPostSpawnFunction;	//dp's more clumsy crap
-	const char *spawnwarned[32];
+	char spawnwarned[32][64];	//FTESurf: own copies (cut to 63 bytes), never pointers into entity text that ED_Free can release
+	unsigned int nspawnwarned;
 };
 static void PDECL PR_DoSpawnInitialEntity(pubprogfuncs_t *progfuncs, struct edict_s *ed, void *vctx, const char *start, const char *end)
 {
@@ -1879,19 +2042,21 @@ static void PDECL PR_DoSpawnInitialEntity(pubprogfuncs_t *progfuncs, struct edic
 		else
 		{
 			//only warn on the first occurence of the classname, don't spam.
-			int i;
+			unsigned int i;
+			char cn[sizeof(ctx->spawnwarned[0])];
+			Q_strncpyz(cn, eclassname, sizeof(cn));	//FTESurf: a map's classname, kept and printed at most 63 bytes
 			if (svs.numprogs)
-				for (i = 0; i < countof(ctx->spawnwarned); i++)
+			{
+				for (i = 0; i < ctx->nspawnwarned; i++)
+					if (!strcmp(ctx->spawnwarned[i], cn))
+						break;
+				if (i == ctx->nspawnwarned && i < countof(ctx->spawnwarned))
 				{
-					if (!ctx->spawnwarned[i])
-					{
-						Con_Printf("Couldn't find spawn function for %s\n", eclassname);
-						ctx->spawnwarned[i] = eclassname;
-						break;
-					}
-					else if (!strcmp(ctx->spawnwarned[i], eclassname))
-						break;
+					Con_Printf("Couldn't find spawn function for %s\n", cn);
+					Q_strncpyz(ctx->spawnwarned[i], cn, sizeof(ctx->spawnwarned[i]));
+					ctx->nspawnwarned++;
 				}
+			}
 			ED_Free(progfuncs, ed);
 		}
 	}
@@ -1961,7 +2126,12 @@ void PR_SpawnInitialEntities(const char *file)
 	ctx.fulldata = PR_FindGlobal(svprogfuncs, "__fullspawndata", PR_ANY, NULL);
 
 	if (svprogfuncs)
+	{
+		sv_unknownepair = PR_FindFunction(svprogfuncs, "ED_ParseUnknownEpair", PR_ANY);	//Patch 1259
+		sv_unknownepair_cached = true;
 		sv.world.edict_size = PR_LoadEnts(svprogfuncs, file, &ctx, NULL, PR_DoSpawnInitialEntity, NULL);
+		sv_unknownepair_cached = false;
+	}
 	else
 		sv.world.edict_size = 0;
 }
@@ -3091,6 +3261,7 @@ void PF_setmodel_Internal (pubprogfuncs_t *prinst, edict_t *e, const char *m)
 
 	prinst->SetStringField(prinst, e, &e->v->model, m, true);
 	e->v->modelindex = i;
+	ED_WRITTEN(prinst, e);
 
 	// if it is an inline model, get the size information for it
 	if (m && (m[0] == '*' || (*m&&progstype == PROG_H2)))
@@ -6458,6 +6629,71 @@ char *PF_infokey_Internal (int entnum, const char *key)
 			value = "2.40";
 		else if (!strcmp(key, "modelname"))	//for compat with mvdsv.
 			value = sv.modelname;
+		/*
+		  ftesurf Patch 321: the map hash, to QC, on BOTH sides of the comparison.
+
+		  The engine has always had the numbers -- SVQW_PreSpawn_f stores what the
+		  client claimed in host_client->checksum, and the world model carries what
+		  the server loaded -- but the only consumer was sv_mapcheck's kick, which
+		  is a refusal and not a fact.  A ranked run wants the fact: it must be able
+		  to record "this run was set on a copy of the map that was not ours" and
+		  demote quietly, on the TF_NOJOURNAL/TF_NORULESET/TF_NOPROFILE precedent,
+		  WITHOUT throwing the player off the server.
+
+		  Hex, fixed width, and deliberately a STRING on both sides.  QC must compare
+		  these with strcmp and never with stof: a QC float has a 24-bit mantissa and
+		  a checksum is 32 bits, so ~255 of every 256 distinct hashes are not
+		  representable and a numeric compare would report equal for maps that
+		  differ.  That is the %g truncation trap of build 66 (R4) in a form where
+		  the failure is silent AND says "clean".
+
+		  NOT published into svs.info, unlike *csprogs.  Serverinfo reaches every
+		  client, and handing a patched client the expected answer is exactly what
+		  it would need to echo one back.  The honest client never needs to be told:
+		  it computes the hash from the bytes it loaded.
+
+		  A ZERO CHECKSUM IS REPORTED AS UNKNOWN ("") AND NEVER AS THE HASH 0, on
+		  BOTH subjects, and this is the line that keeps the patch deployable.  A
+		  model loader that sets no checksum leaves the field at the zero
+		  Mod_FindName's memset put there, so zero means "nobody computed one" --
+		  which is a different fact from any hash, and the odds of a real map
+		  folding its md4 to exactly 0 are 2^-32.
+
+		  Without it the deploy order would demote the entire player base.  The
+		  client half of this fix lives in the hl2 PLUGIN, which only reaches a
+		  player in a client release, while the server half lands on the lobbies
+		  the day it is built.  In that window a patched server would hold a real
+		  hash and every unpatched client would claim 0, so a straight comparison
+		  would mark EVERY RUN BY EVERY PLAYER as set on a foreign map until they
+		  updated -- the LB_MAX lead-time trap again, in the direction that
+		  accuses.  Reported as unknown, the check simply stays dormant per client
+		  and switches itself on as each one updates.
+		*/
+		else if (!strcmp(key, "*puzzle_slots"))
+		{
+			// One snapshot (and predicted world) per connection. Keep the
+			// shared-world fallback if a map change brought a split group.
+			int i;
+			value = "1";
+			for (i = 0; i < sv.allocated_client_slots; i++)
+				if (svs.clients[i].controlled)
+				{
+					value = "split";
+					break;
+				}
+		}
+		else if (!strcmp(key, "*mapcrc"))
+		{
+			value = ov;
+			if (!sv.world.worldmodel || sv.world.worldmodel->loadstate != MLS_LOADED)
+				value = "";	//no map loaded.
+			else if (!sv.world.worldmodel->checksum)
+				value = "";	//see below: zero is UNKNOWN, never a hash.
+			else
+				sprintf(ov, "%08x", (unsigned int)sv.world.worldmodel->checksum);
+		}
+		else if (!strcmp(key, "*pmhold"))
+			value = "1";	//FTESurf Patch 380: SV_RunCmd honours .run_pmhold. An older engine says "".
 		else
 		{
 			if ((value = InfoBuf_ValueForKey(&svs.info, key)) == NULL || !*value)
@@ -6521,6 +6757,47 @@ char *PF_infokey_Internal (int entnum, const char *key)
 					break;
 				}
 			}
+		}
+		else if (!strcmp(key, "*mapcrc"))
+		{
+			/*
+			  ftesurf Patch 321: what THIS client says its copy of the map hashes to.
+
+			  Three states, and they are three different facts, so they must not
+			  collapse into one:
+			    - "" because the client has not reached the map-check stage yet.  A
+			      run cannot start before spawn, so QC only ever sees this if it
+			      asks early; reading it as a mismatch would fault every connect.
+			    - "" because the client is on a protocol that never sends one.
+			      SVNQ_PreSpawn_f stores ~0u precisely so this case is marked, and
+			      says so itself: "sv_mapcheck cannot be enforced on player %s".
+			      An unknown is a hole in the certification, NOT a wrong map -- the
+			      same distinction TF_NOJOURNAL draws for a missing .hid.
+			    - a hash, which is a claim and nothing more: the client computed it.
+			      It catches an unmodified client that loaded different bytes (T2),
+			      which is the tier this pins.  A patched client can say anything,
+			      and that is T4's problem, not this key's.
+			*/
+			if (controller->prespawn_stage <= PRESPAWN_MAPCHECK ||
+				controller->checksum == ~0u || !controller->checksum)
+				value = "";	//not yet asked / a protocol that never says / no loader hash
+			else
+				sprintf(ov, "%08x", (unsigned int)controller->checksum);
+		}
+		else if (!strncmp(key, "*pmpin", 6) || !strncmp(key, "*pmstate", 8))
+		{
+			/* FTESurf Patch 346: what the mover was handed on this client's last
+			   move (*pmpinN) and the movement's state it carried out of it
+			   (*pmstateN), as name=value %.9g text in <=240-char chunks; "" past
+			   the last chunk, and always "" before the engine has published
+			   (pmepoch 0).  Answered here so an unknown key can never fall
+			   through to the client's own userinfo below. */
+			char text[2048];
+			qboolean st = !strncmp(key, "*pmstate", 8);
+			*ov = 0;
+			if (pl->pmepoch && (st ? SV_PMStateTextForModel(&pl->pmsrc, (int)pl->pmpin[1], text, sizeof(text))
+			                       : SV_PMPinText(pl->pmpin, text, sizeof(text))))
+				SV_PMTextChunk(text, atoi(key + (st?8:6)), ov, sizeof(ov));
 		}
 		else if (!strcmp(key, "challenge"))
 			sprintf(ov, "%u", pl->challenge);
@@ -6678,6 +6955,24 @@ static void QCBUILTIN PF_infokey_blob (pubprogfuncs_t *prinst, struct globalvars
 		G_INT(OFS_RETURN) = blobsize;
 }
 
+
+/* Only the hosting game's SVQC can request a lobby switch. Its account command
+   owns authorization; never expose this builtin to CSQC, menus or console text. */
+static void QCBUILTIN PF_sv_lobbymode_switch (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	extern const char *SV_LobbyModeSwitch(const char *sel);
+	const char *why = (prinst == sv.world.progs) ? SV_LobbyModeSwitch(PR_GetStringOfs(prinst, OFS_PARM0)) : "not the server's game code";
+	if (why)
+		Con_Printf("lobbymode_switch refused: %s\n", why);
+	G_FLOAT(OFS_RETURN) = !why;
+}
+
+static void QCBUILTIN PF_sv_lobbyrace_change (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	extern qboolean SV_LobbyRaceChange(const char *race, const char *map);
+	G_FLOAT(OFS_RETURN) = (prinst == sv.world.progs) &&
+		SV_LobbyRaceChange(PR_GetStringOfs(prinst, OFS_PARM0), PR_GetStringOfs(prinst, OFS_PARM1));
+}
 
 static void QCBUILTIN PF_sv_serverkeystring (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
@@ -9002,7 +9297,10 @@ static void QCBUILTIN PF_StopSound(pubprogfuncs_t *prinst, struct globalvars_s *
 	edict_t		*entity = G_EDICT(prinst, OFS_PARM0);
 	int			channel = G_FLOAT(OFS_PARM1);
 
-	SVQ1_StartSound (NULL, (wedict_t*)entity, channel, NULL, 1, 0, 0, 0, CF_SV_RELIABLE);
+	unsigned flags = CF_SV_RELIABLE;
+	if (prinst->callargc > 2 && ((int)G_FLOAT(OFS_PARM2) & CF_SV_UNICAST))
+		flags |= CF_SV_UNICAST;
+	SVQ1_StartSound (NULL, (wedict_t*)entity, channel, NULL, 1, 0, 0, 0, flags);
 }
 
 static void QCBUILTIN PF_RegisterTEnt(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
@@ -10313,6 +10611,7 @@ static void QCBUILTIN PF_runclientphys(pubprogfuncs_t *prinst, struct globalvars
 	AddAllLinksToPmove(&sv.world, (wedict_t*)ent);
 
 	SV_PreRunCmd();
+	pmove.momlimit = pmove.momslide = 0;	pmove.momcool = 0;	//FTESurf Patch 882: no trigger state here
 
 	while(msecs)	//break up longer commands
 	{
@@ -11138,7 +11437,423 @@ static void QCBUILTIN PF_promptchoice_qex(pubprogfuncs_t *prinst, struct globalv
 #else
 	#define D(p,d) p,d
 #endif
+/*
+  FTESurf Patch 419: REAL ENTROPY FOR THE SERVER GAMECODE.
+
+  QuakeC `random()` is `(rand()&0x7fff)/32768` (pr_bgcmd.c) and `rand()` is
+  seeded once per process.  Two things in this mod need better than that: the
+  per-run nonce (Patch 416) and the randomized start offset (`run_startjitter`),
+  whose whole purpose is that a run cannot be planned against a known start --
+  and whose value is PUBLISHED to four decimals in every recording's header, so
+  each printed offset names its own draw to within one count.
+
+  `Sys_RandomBytes` is the same source the master-server challenge code uses
+  (sv_master.c), present on both platforms (sv_sys_unix.c, sv_sys_win.c).  It
+  can fail, and both builtins say so rather than quietly falling back -- the
+  gamecode decides what to do about it, because only the gamecode knows whether
+  the caller needed entropy or just a number.
+*/
+/* Fixed four-argument native source/control/close ABI. Pure op0 never opens a
+ * file or grants a namespace. An ordinary creator lease alone cannot publish. */
+static qboolean PF_HeldScalar(pubprogfuncs_t *prinst, edict_t *ent, const char *name, float *out)
+{
+	eval_t *v = prinst->GetEdictFieldValue(prinst, ent, name, ev_float, NULL);
+	unsigned int bits;
+	if (!v) return false;
+	memcpy(&bits, &v->_float, sizeof(bits));
+	if ((bits & 0x7f800000u) == 0x7f800000u) return false;
+	*out = v->_float;
+	return true;
+}
+static const char *PF_HeldString(pubprogfuncs_t *prinst, edict_t *ent, const char *name)
+{
+	eval_t *v = prinst->GetEdictFieldValue(prinst, ent, name, ev_string, NULL);
+	return v ? PR_GetString(prinst, v->string) : NULL;
+}
+static void QCBUILTIN PF_held_metadata(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	edict_t *ent;
+	client_t *client;
+	cvar_t *enabled, *recording, *port;
+	eval_t *fhfield;
+	const char *generationarg, *payload, *rid, *fieldsource, *generation, *p, *profile;
+	char expected[MAX_QPATH], ordinaryroot[MAX_QPATH], identity[160], native_generation[33], native_payload[2*MAX_OSPATH];
+	float op, slot, serial, stream, fh, buf, mode, cap, partlob, phase;
+	unsigned int opbits;
+	int index, handle, selection;
+	vfsfile_t *file;
+	held_file_ticket_t *ticket = NULL;
+	held_source_owner_t owner;
+
+	RETURN_TSTRING("unsupported");
+	if (prinst != svprogfuncs || prinst->callargc != 4) return;
+	op = G_FLOAT(OFS_PARM1);
+	memcpy(&opbits, &op, sizeof(opbits));
+	if ((opbits & 0x7f800000u) == 0x7f800000u) return;
+	if (op == 0)
+	{
+		RETURN_TSTRING(SV_HeldSessionAvailable() ? "aircell1:1":"off");
+		return;
+	}
+	if (op == 6 && sizeof(void*) == 8)
+	{
+		cvar_t *root = Cvar_FindVar("sv_held_staging");
+		int removed;
+		ent = G_EDICT(prinst,OFS_PARM0);
+		generationarg = PR_GetStringOfs(prinst,OFS_PARM2);
+		payload = PR_GetStringOfs(prinst,OFS_PARM3);
+		/* Policy maintenance, never a client/source/publication capability. */
+		if (!ent || ent->entnum || !generationarg || !payload || strlen(generationarg) >= MAX_QPATH ||
+			(strcmp(payload,"map") && strcmp(payload,"all")) ||
+			(!strcmp(payload,"all") && *generationarg) || (!strcmp(payload,"map") && !*generationarg)) return;
+		removed = SV_HeldFileSweep(root ? root->string : "",generationarg);
+		if (removed < 0)
+		{
+			Con_Printf(CON_ERROR "held recovery retention ERROR; expiry incomplete, new held collection disabled\n");
+			RETURN_TSTRING("error");
+		}
+		else RETURN_TSTRING("ok");
+		return;
+	}
+	if ((op != 1 && op != 2 && op != 3 && op != 4 && op != 5) || sizeof(void*) != 8) return;
+	ent = G_EDICT(prinst, OFS_PARM0);
+	if (!ent) return;
+	index = ent->entnum - 1;
+	if (index < 0 || index >= sv.allocated_client_slots) return;
+	client = &svs.clients[index];
+	if (client->edict != ent || client->state != cs_spawned || client->userid <= 0) return;
+	generationarg = PR_GetStringOfs(prinst,OFS_PARM2); payload = PR_GetStringOfs(prinst,OFS_PARM3);
+	if (!generationarg || !payload || strlen(generationarg) >= sizeof(native_generation) || strlen(payload) >= sizeof(native_payload)) return;
+	Q_strncpyz(native_generation,generationarg,sizeof(native_generation)); Q_strncpyz(native_payload,payload,sizeof(native_payload));
+	generationarg = native_generation; payload = native_payload;
+	if (op != 1)
+	{
+		if (strlen(generationarg) != 32) return;
+		if (op == 2)
+		{
+			if (!strcmp(payload,"entry"))
+			{
+				selection = SV_HeldSessionSelect(client,generationarg);
+				if (selection != 1) return; /* Failed12 is already privacy-latched. */
+			}
+			if (SV_HeldSessionEvent(client,generationarg,payload)) RETURN_TSTRING("ok");
+		}
+		else if (op == 3)
+		{
+			if (SV_HeldSessionRequestClose(client,generationarg)) RETURN_TSTRING("pending");
+		}
+		else if (op == 4)
+		{
+			if (SV_HeldSessionAbort(client,generationarg)) RETURN_TSTRING("off");
+		}
+		else RETURN_TSTRING(SV_HeldSessionFinalize(client,generationarg,payload));
+		return;
+	}
+	if (*generationarg)
+	{
+		if (SV_HeldSessionBegin(client,generationarg,payload)) RETURN_TSTRING("pending");
+		return;
+	}
+	enabled = Cvar_FindVar("rec_held_metadata"); recording = Cvar_FindVar("rec_enable");
+	if (!enabled || !recording || client->spectator) return;
+	memcpy(&opbits,&enabled->value,sizeof(opbits));
+	if ((opbits & 0x7f800000u) == 0x7f800000u || enabled->value != 1) return;
+	memcpy(&opbits,&recording->value,sizeof(opbits));
+	if ((opbits & 0x7f800000u) == 0x7f800000u || recording->value == 0) return;
+	if (!PF_HeldScalar(prinst, ent, "run_t_slot", &slot) || slot < 0 || slot >= 2048 || (unsigned int)slot != slot ||
+	    !PF_HeldScalar(prinst, ent, "run_t_state", &phase) || phase != 2 ||
+	    !PF_HeldScalar(prinst, ent, "rec_rec_serial", &serial) || serial < 1 || serial > 16777215 || (unsigned int)serial != serial ||
+	    !PF_HeldScalar(prinst, ent, "rec_rec_stream", &stream) || stream != 1 ||
+	    !PF_HeldScalar(prinst, ent, "rec_rec_fh", &fh) || fh != -1 ||
+	    !PF_HeldScalar(prinst, ent, "rec_rec_buf", &buf) || buf != -1 ||
+	    !PF_HeldScalar(prinst, ent, "rec_rec_partlob", &partlob) || (partlob != 1 && partlob != 2) ||
+	    !PF_HeldScalar(prinst, ent, "rec_hm_mode", &mode) || mode != 0 ||
+	    !PF_HeldScalar(prinst, ent, "rec_hm_cap", &cap) || cap != 1) return;
+	generation = PF_HeldString(prinst, ent, "rec_hm_generation");
+	fieldsource = PF_HeldString(prinst, ent, "rec_hm_source");
+	rid = PF_HeldString(prinst, ent, "rec_rec_rid");
+	if (!generation || *generation || !fieldsource || !rid || !*rid || strlen(rid) > 95) return;
+	for (p = rid; *p; ++p)
+		if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || *p == '-')) return;
+	profile = PF_HeldString(prinst, ent, "rec_agprofile");
+	if (!profile) profile = ""; // unchanged QC may omit the additive namespace field
+	if (strcmp(profile, InfoBuf_ValueForKey(&svs.info, "*movementprofile")) ||
+		(*profile && !PM_ProfileByIdentity(profile))) return;
+	if (*profile) Q_snprintfz(ordinaryroot, sizeof(ordinaryroot), "data/experimental/%s/parts/", profile);
+	else Q_strncpyz(ordinaryroot, "data/parts/", sizeof(ordinaryroot));
+	if (partlob == 1)
+	{
+		port = Cvar_FindVar("sv_port");
+		if (!port || !*port->string || strlen(port->string) > 5) return;
+		for (p = port->string; *p; ++p) if (*p < '0' || *p > '9') return;
+		Q_snprintfz(expected, sizeof(expected), "%sp%s-%u.rec", ordinaryroot, port->string, (unsigned int)slot);
+	}
+	else
+		Q_snprintfz(expected, sizeof(expected), "%s%u.rec", ordinaryroot, (unsigned int)slot);
+	Q_snprintfz(identity, sizeof(identity), "%s %u", rid, (unsigned int)serial);
+	if (*generationarg || strcmp(fieldsource, expected) || strcmp(payload, identity)) return;
+	fhfield = prinst->GetEdictFieldValue(prinst, ent, "rec_rec_fh", ev_float, NULL);
+	if (!fhfield) return;
+	file = SV_HeldFileCreate(expected, &ticket);
+	if (!file) return;
+	memset(&owner, 0, sizeof(owner));
+	owner.vm = prinst; owner.client_uid = client->userid; owner.entity_index = ent->entnum;
+	owner.record_slot = (unsigned int)slot; owner.serial = (unsigned int)serial;
+	Q_strncpyz(owner.record, rid, sizeof(owner.record));
+	handle = SV_HeldFileSetOwner(ticket, &owner) ? PR_QCFile_From_WriteStream(prinst, expected, file) : -1;
+	if (handle < 0)
+	{
+		qboolean closed = VFS_CLOSE(file);
+		SV_HeldFileRetire(ticket, closed);  /* Only this newly created empty source. */
+		return;
+	}
+	fhfield->_float = handle;
+	SV_HeldFileRetire(ticket, false);      /* VM stream alone owns ordinary source. */
+	RETURN_TSTRING("off");               /* Source allocated; NO metadata admission. */
+}
+
+static void QCBUILTIN PF_fs_randomhex (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	static const char hexd[] = "0123456789abcdef";
+	qbyte buf[64];
+	char out[sizeof(buf)*2+1];
+	int n = G_FLOAT(OFS_PARM0);
+	int i;
+
+	if (n < 1)
+		n = 1;
+	if (n > (int)sizeof(buf))
+		n = sizeof(buf);
+	if (!Sys_RandomBytes(buf, n))
+	{
+		RETURN_TSTRING("");
+		return;
+	}
+	for (i = 0; i < n; i++)
+	{
+		out[i*2+0] = hexd[(buf[i] >> 4) & 15];
+		out[i*2+1] = hexd[buf[i] & 15];
+	}
+	out[n*2] = 0;
+	RETURN_TSTRING(out);
+}
+
+static void QCBUILTIN PF_fs_randomf (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	qbyte buf[4];
+	unsigned int v;
+
+	if (!Sys_RandomBytes(buf, sizeof(buf)))
+	{
+		G_FLOAT(OFS_RETURN) = -1;
+		return;
+	}
+	v = (buf[0]<<24) | (buf[1]<<16) | (buf[2]<<8) | buf[3];
+	/*24 bits into the float's 24-bit mantissa: every value is exact, and the
+	  result is uniform on [0,1) with a step of 1/16777216 -- 512x finer than
+	  random()'s 1/32768, which is the step that made an offset name its draw.*/
+	G_FLOAT(OFS_RETURN) = (float)(v >> 8) / 16777216.0f;
+}
+
+// Trusted server VM only: a fresh Source movement epoch, not a queue flush or
+// eligibility decision. QC must first fence old input and close the old attempt.
+// A zero-duration decoded QW command supplies the per-seat ordered boundary;
+// synthetic repeats, timestamp input and calls outside that context fail closed.
+static void QCBUILTIN PF_sourcepractice_reset(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	edict_t *ent;
+	eval_t *carry;
+	globalptrs_t *g = pr_global_ptrs;
+	extern cvar_t pm_physicsmode;
+	G_FLOAT(OFS_RETURN) = 0;
+	if (prinst != svprogfuncs || prinst->callargc != 1 || !host_client || !g)
+		return;
+	ent = G_EDICT(prinst, OFS_PARM0);
+	if (ent != host_client->edict || ent != sv_player || host_client->state != cs_spawned ||
+		host_client->controller || host_client->controlled || // shared QC action queues are not per-seat
+		host_client->protocol != SCP_QUAKEWORLD ||
+		(host_client->fteprotocolextensions2 & PEXT2_VRINPUTS) ||
+		sv_nqplayerphysics.ival || pm_physicsmode.ival != PHYSMODE_SOURCE || sv.gamespeed != 1 ||
+		PR_FindFunction(svprogfuncs, "SV_RunClientCommand", PR_ANY))
+		return;
+	if (!g->input_cmd_kind || !g->input_cmd_msec || !g->input_cmd_piece_msec ||
+		!g->input_cmd_offset_msec || *g->input_cmd_kind != 1 || *g->input_cmd_msec != 0 ||
+		*g->input_cmd_piece_msec != 0 || *g->input_cmd_offset_msec != 0 ||
+		pr_global_struct->input_buttons != 0 || pr_global_struct->input_impulse != 0 ||
+		!VectorCompare(pr_global_struct->input_movevalues, vec3_origin) ||
+		ent->v->movetype != MOVETYPE_WALK || !(ent->v->health > 0))
+		return;
+	// Entire carried struct, as on a fresh connection: no list of hidden speed
+	// sources to maintain. Cumulative clocks/counters and other seats stay intact.
+	memset(&host_client->pmsrc, 0, sizeof(host_client->pmsrc));
+	host_client->jump_held = false;
+	// QC can re-arm before the normal post-move mirror publication. Publish
+	// this derived zero now so SV_ClockSec never sees the previous fraction.
+	carry = prinst->GetEdictFieldValue(prinst, ent, "run_movecarry", ev_float, NULL);
+	if (carry)
+		carry->_float = 0;
+	G_FLOAT(OFS_RETURN) = 1;
+}
+
+// P1129: trusted VM working metadata, no network/file/evidence transport.
+static void QCBUILTIN PF_bank_gravity_source(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	if (prinst != svprogfuncs || prinst->callargc != 4) return;
+	SV_BankGravityBind(G_EDICT(prinst, OFS_PARM0), G_INT(OFS_PARM1),
+		G_INT(OFS_PARM2), G_FLOAT(OFS_PARM3));
+}
+
+/* P1827: trusted server VM only. CHECK is non-mutating; APPLY is a gameplay
+ * restore, not a verifier grant. No console/client-writable transport. */
+static void QCBUILTIN PF_pm_snapshot(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+ char out[SV_PMSNAPSHOT_TEXT];
+ float operation;
+ G_INT(OFS_RETURN)=0;
+ if(prinst!=svprogfuncs || prinst->callargc!=3) return;
+ operation=G_FLOAT(OFS_PARM2);
+ if(!(operation>=0 && operation<=2 && floorf(operation)==operation)) return;
+ if(SV_PMSnapshot(G_EDICT(prinst,OFS_PARM0),PR_GetString(prinst,G_INT(OFS_PARM1)),(int)operation,out,sizeof(out)))
+  RETURN_TSTRING(out);
+}
+
+// P1929: the game uses the same admission as the native mover.
+static void QCBUILTIN PF_portalpractice(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = prinst == svprogfuncs && prinst->callargc == 1 &&
+		SV_ContactPortalsAllowed((wedict_t*)G_EDICT(prinst, OFS_PARM0));
+}
+static void QCBUILTIN PF_portalowned(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = prinst == svprogfuncs && prinst->callargc == 2 &&
+		SV_ContactGateOwned((wedict_t*)G_EDICT(prinst, OFS_PARM0), (wedict_t*)G_EDICT(prinst, OFS_PARM1));
+}
+static void QCBUILTIN PF_portalshare(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float on = G_FLOAT(OFS_PARM2);
+	G_FLOAT(OFS_RETURN) = prinst == svprogfuncs && prinst->callargc == 3 && (on == 0 || on == 1) &&
+		SV_ContactShareSet((wedict_t*)G_EDICT(prinst, OFS_PARM0), (wedict_t*)G_EDICT(prinst, OFS_PARM1), on == 1);
+}
+static void QCBUILTIN PF_portalshareowner(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	wedict_t *owner = NULL;
+	if (prinst == svprogfuncs && prinst->callargc == 1)
+		owner = SV_ContactShareOwner((wedict_t*)G_EDICT(prinst, OFS_PARM0));
+	G_INT(OFS_RETURN) = owner ? EDICT_TO_PROG(prinst, owner) : 0;
+}
+static void QCBUILTIN PF_portalgate(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	edict_t *ent;
+	G_FLOAT(OFS_RETURN) = false;
+	if (prinst != svprogfuncs || prinst->callargc != 2)
+		return;
+	ent = G_EDICT(prinst, OFS_PARM0);
+	if (!ED_ISFREE(ent) && ent->v->solid == SOLID_NOT)
+		G_FLOAT(OFS_RETURN) = SV_ContactGateSet((wedict_t*)ent, (wedict_t*)G_EDICT(prinst, OFS_PARM1));
+}
+
+// P1061: bounded VM-only handles, not a string/file checkpoint parser.
+static void QCBUILTIN PF_tas_rewind(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float slot, token, op;
+	G_FLOAT(OFS_RETURN) = 0;
+	if (prinst != svprogfuncs || prinst->callargc != 4) return;
+	slot = G_FLOAT(OFS_PARM1); token = G_FLOAT(OFS_PARM2); op = G_FLOAT(OFS_PARM3);
+	if (!(slot >= 0 && slot <= 4000 && floorf(slot) == slot) ||
+		!(token >= 0 && token <= 16000000 && floorf(token) == token) ||
+		!(op >= 0 && op <= 3 && floorf(op) == op)) return;
+	G_FLOAT(OFS_RETURN) = SV_TASRewind(G_EDICT(prinst, OFS_PARM0), slot, token, op);
+}
+
+// P1065: movement-only input words and bounded staging, trusted server VM only.
+static void QCBUILTIN PF_tas_input(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float slot, token, field;
+	VectorClear(G_VECTOR(OFS_RETURN));
+	if (prinst != svprogfuncs || prinst->callargc != 4) return;
+	slot = G_FLOAT(OFS_PARM1); token = G_FLOAT(OFS_PARM2); field = G_FLOAT(OFS_PARM3);
+	if (!(slot >= 0 && slot < 4000 && floorf(slot) == slot) ||
+		!(token >= 1 && token <= 16000000 && floorf(token) == token) ||
+		!(field >= 0 && field <= 4 && floorf(field) == field)) return;
+	SV_TASInput(G_EDICT(prinst, OFS_PARM0), slot, token, field, G_VECTOR(OFS_RETURN));
+}
+
+static void QCBUILTIN PF_tas_tape(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float op;
+	G_FLOAT(OFS_RETURN) = 0;
+	if (prinst != svprogfuncs || prinst->callargc != 7) return;
+	op = G_FLOAT(OFS_PARM1);
+	if (!(op >= 0 && op <= 10 && op != 7 && floorf(op) == op)) return;
+	G_FLOAT(OFS_RETURN) = SV_TASTape(G_EDICT(prinst, OFS_PARM0), op,
+		G_FLOAT(OFS_PARM2), G_FLOAT(OFS_PARM3), G_VECTOR(OFS_PARM4),
+		G_VECTOR(OFS_PARM5), G_FLOAT(OFS_PARM6));
+}
+
+// P1443: n ticks of tas_tape rows (7 floats) through the mover from the paused body, nothing
+// kept but the buffers; 13 floats a tick out. The two buffers must not overlap (rows are read as ticks
+// are written; P1449 FOLLOW/AIM rows get their computed words written back).
+void *PR_PointerToNative_MoInvalidate(pubprogfuncs_t *inst, pint_t ptr, size_t offset, size_t datasize);
+static void QCBUILTIN PF_tas_rollout(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float nf = G_FLOAT(OFS_PARM2);
+	int n;
+	char *in, *out;
+	G_FLOAT(OFS_RETURN) = -1;
+	if (prinst != svprogfuncs || (prinst->callargc != 4 && prinst->callargc != 6 && prinst->callargc != 7 && prinst->callargc != 8)) return;	// P1449: 6 = an aim point and gain, 7 = and the face; P1466: 8 = and the lead
+	if (!(nf >= 1 && nf <= 2048 && floorf(nf) == nf)) return;
+	n = (int)nf;
+	in = PR_PointerToNative_MoInvalidate(prinst, G_INT(OFS_PARM1), 0, (size_t)n*7*sizeof(float));
+	out = PR_PointerToNative_MoInvalidate(prinst, G_INT(OFS_PARM3), 0, (size_t)n*13*sizeof(float));
+	if (!in || !out || (in < out + (size_t)n*13*sizeof(float) && out < in + (size_t)n*7*sizeof(float))) return;
+	G_FLOAT(OFS_RETURN) = SV_TASRollout(G_EDICT(prinst, OFS_PARM0), (float*)in, n, (float*)out,
+		(prinst->callargc >= 6) ? G_VECTOR(OFS_PARM4) : NULL, (prinst->callargc >= 6) ? G_FLOAT(OFS_PARM5) : 0,
+		(prinst->callargc >= 7) ? G_VECTOR(OFS_PARM6) : NULL, (prinst->callargc == 8) ? G_FLOAT(OFS_PARM7) : 0.5);
+}
+
+/* FTESurf Patch 1467: tas_rollout_batch(player, rows, ticks, out, count, params, aimgain, aimface) */
+static void QCBUILTIN PF_tas_rollout_batch(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float nf = G_FLOAT(OFS_PARM2), cf = G_FLOAT(OFS_PARM4);
+	int n, count;
+	char *in, *out, *params;
+	size_t isz, osz, psz;
+	G_FLOAT(OFS_RETURN) = -1;
+	if (prinst != svprogfuncs || prinst->callargc != 8) return;
+	if (!(nf >= 1 && nf <= 2048 && floorf(nf) == nf) || !(cf >= 1 && cf <= 256 && floorf(cf) == cf)) return;
+	n = (int)nf; count = (int)cf;
+	isz = (size_t)count*n*7*sizeof(float); osz = (size_t)count*n*13*sizeof(float); psz = (size_t)count*5*sizeof(float);
+	in = PR_PointerToNative_MoInvalidate(prinst, G_INT(OFS_PARM1), 0, isz);
+	out = PR_PointerToNative_MoInvalidate(prinst, G_INT(OFS_PARM3), 0, osz);
+	params = PR_PointerToNative_MoInvalidate(prinst, G_INT(OFS_PARM5), 0, psz);
+	if (!in || !out || !params) return;
+	if ((in < out + osz && out < in + isz) || (in < params + psz && params < in + isz) || (out < params + psz && params < out + osz)) return;
+	G_FLOAT(OFS_RETURN) = SV_TASRolloutBatch(G_EDICT(prinst, OFS_PARM0), (float*)in, n, (float*)out, count, (float*)params,
+		G_FLOAT(OFS_PARM6), VectorCompare(G_VECTOR(OFS_PARM7), vec3_origin) ? NULL : G_VECTOR(OFS_PARM7));
+}
+
+/* P1592: QC asks which run-leaf word the held close expects before naming a resumed run. */
+static void QCBUILTIN PF_rec_tagword(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float tag = G_FLOAT(OFS_PARM0);
+	RETURN_CSTRING(tag >= 1 && tag <= 6 && (unsigned int)tag == tag ? SV_HeldRunTagWord((unsigned int)tag) : "");
+}
+
 static BuiltinList_t BuiltinList[] = {				//nq	qw		h2		ebfs
+	{"rec_tagword", PF_rec_tagword, 0, 0, 0, 0, D("string(float tag)", "The run-leaf tag word the held recording close expects first for a QC RT_* tag (\"\" outside 1..6). RT_SHADOW (3) reads \"segmented\"; the close also accepts the legacy \"shadow\".")},
+	{"sourcepractice_reset", PF_sourcepractice_reset, 0, 0, 0, 0, D("float(entity player)", "Trusted server VM: reset this current player's complete Source carry and jump latch at a neutral zero-duration decoded QW command. No world/transport/counter reset or eligibility grant; unsupported contexts return0.")},
+	{"tas_input", PF_tas_input, 0, 0, 0, 0, D("vector(entity player, float slot, float token, float field)", "TAS checkpoint input: availability0, moves1, signed angle words2, compact jump/duck/walk mask3, editor mode/amount/follow4. Not hardware evidence or file import.")},
+	{"tas_rollout_batch", PF_tas_rollout_batch, 0, 0, 0, 0, D("float(entity player, float *rows, float ticks, float *out, float count, float *params, float aimgain, vector aimface)", "FTESurf Patch 1467: count tas_rollout candidates of ticks rows each (rows count*ticks*7 floats, out count*ticks*13) from the same paused TAS body, on sv_tas_threads worker threads. params: 5 floats a candidate -- its aim point x y z and aimlead, and on return the ticks it ran (tas_rollout's value). aimgain 0: no aim; aimface '0 0 0': no face. A candidate a worker cannot finish (a model to load, a portal) runs on the main thread, as do all where threads cannot run. Returns how many workers ran, or tas_rollout's negative reason.")},
+	{"tas_rollout", PF_tas_rollout, 0, 0, 0, 0, D("float(entity player, float *rows, float ticks, float *out, optional vector aim, optional float aimgain, optional vector aimface, optional float aimlead)", "P1443: what ticks rows of tas_tape words (fwd side up, pitch yaw roll, buttons; 7 floats a row) would do from the paused TAS body, nothing kept but the buffers (P1449 FOLLOW/PITCHV/AIM row bits 256/512/1024 write their computed words back; aim, aimgain, aimface and P1466's aimlead, 0..0.9 of the distance set back along the face, 0.5 unset, steer AIM rows; P1466 row bit 2048 adds a wall clipped on any tick as out[7] bit 2, and like the others is cleared from each row that runs): 13 floats a tick (origin, velocity, onground, ducked, contact kind, contact normal, the first entity per-command QC could act on, negated when before the tick). Returns the ticks run, or a negative reason it cannot start.")},
+	{"tas_tape", PF_tas_tape, 0, 0, 0, 0, D("float(entity player, float op, float a, float b, vector moves, vector angles, float buttons)", "TAS-only movement authoring: cancel0, validate1, preflight2, begin3, put4, arm5, status6, plan-cap8, plan-set9, controller-set10(mode,turn amount). No transport/world restore or human eligibility.")},
+	{"pm_snapshot", PF_pm_snapshot, 0, 0, 0, 0, D("string(entity player, string data, float operation)", "Complete native ordinary-save snapshot: GET0, non-mutating CHECK1, atomic APPLY2. No world/counter rollback or verification grant.")},
+	{"portalowned", PF_portalowned, 0, 0, 0, 0, D("float(entity gate, entity player)", "Whether this gate belongs to this client in the native registry (FTESurf P1929).")},
+	{"portalshare", PF_portalshare, 0, 0, 0, 0, D("float(entity owner, entity guest, float on)", "Set or revoke a session-local gun traversal grant after consent.")},
+	{"portalshareowner", PF_portalshareowner, 0, 0, 0, 0, D("entity(entity guest)", "Return the current session's portal share owner, or world.")},
+	{"portalpractice", PF_portalpractice, 0, 0, 0, 0, D("float(entity player)", "Whether the native mover admits practice portal guns for this player (FTESurf P1929).")},
+	{"portalgate", PF_portalgate, 0, 0, 0, 0, D("float(entity gate, entity player)", "Registers a SOLID_NOT practice gate for its owning player's mover only. Freeing it unregisters it (FTESurf P1929).")},
+	{"tas_rewind", PF_tas_rewind, 0, 0, 0, 0, D("float(entity player, float slot, float token, float op)", "Bounded native movement checkpoints: TAS capture0/probe1/apply2; loopback-only live-base capture3 at slot4000. Apply still requires paused TAS. Transient map/connection-bound handles; no world/counter or human-proof restore.")},
+	{"bank_gravity_source", PF_bank_gravity_source, 0, 0, 0, 0, D("void(entity player, entity source, int attempt, float bad)", "Server VM runtime gravity provenance. No entity fields, file persistence or evidence transport.")},
 	{"fixme",			PF_Fixme,			0,		0,		0,		0,	D("void()", "Some builtin that should never be called. Ends the game with some weird message.")},
 
 #ifndef SERVERONLY
@@ -11499,7 +12214,7 @@ static BuiltinList_t BuiltinList[] = {				//nq	qw		h2		ebfs
 	{"precache_file4",	PF_precache_file,	0,		0,		103,	0},
 	{"dowhiteflash",	PF_h2whiteflash,	0,		0,		104,	0}, //localcmd("wf\n")
 	{"updatesoundpos",	PF_h2updatesoundpos,0,		0,		105,	0},
-	{"stopsound",		PF_StopSound,		0,		0,		106,	0,	D("void(entity ent, float channel)", "Terminates playback of sounds on the specified entity-channel. CHAN_AUTO should not be used.")},
+	{"stopsound",		PF_StopSound,		0,		0,		106,	0,	D("void(entity ent, float channel, optional float flags)", "Stop an entity channel other than CHAN_AUTO. SOUNDFLAG_UNICAST addresses msg_entity and its spectators.") },
 
 	//shanjaq's fork of uhexen2... listed here to avoid confusion with other builtins.
 	{"set_extra_flags",	PF_Ignore,			0,		0,		107,	0, D("void(string model, float flags)", "You should probably use .traileffectnum/r_effect instead."), true},
@@ -11509,7 +12224,7 @@ static BuiltinList_t BuiltinList[] = {				//nq	qw		h2		ebfs
 	{"precache_model5",	PF_precache_model,	0,		0,		116,	0},//please don't use...
 	{"precache_sound5",	PF_precache_sound,	0,		0,		117,	0},
 #else
-	{"stopsound",		PF_StopSound,		0,		0,		0,		0,	D("void(entity ent, float channel)", "Terminates playback of sounds on the specified entity-channel. CHAN_AUTO should not be used.")},
+	{"stopsound",		PF_StopSound,		0,		0,		0,		0,	D("void(entity ent, float channel, optional float flags)", "Stop an entity channel other than CHAN_AUTO. SOUNDFLAG_UNICAST addresses msg_entity and its spectators.") },
 #endif
 
 	{"tracebox",		PF_traceboxdp,		0,		0,		0,		90,	D("void(vector start, vector mins, vector maxs, vector end, float nomonsters, entity ent)", "Exactly like traceline, but a box instead of a uselessly thin point. Acceptable sizes are limited by bsp format, q1bsp has strict acceptable size values.")},
@@ -11549,6 +12264,7 @@ static BuiltinList_t BuiltinList[] = {				//nq	qw		h2		ebfs
 	{"fclose",			PF_fclose,			0,		0,		0,		111, D("void(filestream fhandle)", "Closes a file handle returned from fopen. Should be called once for every successful call to fopen, files left open may result in warning messages, double closes are definitely bad too obviously.")},	// (FRIK_FILE)
 	{"fgets",			PF_fgets,			0,		0,		0,		112, D("string(filestream fhandle)", "Reads a single line out of the file. The new line character is not returned as part of the string. Returns the null string on EOF (use `if not(thereturnedstring)` to easily test for this, which distinguishes it from the empty string which is returned if the line being read is blank.")},	// (FRIK_FILE)
 	{"fputs",			PF_fputs,			0,		0,		0,		113, D("void(filestream fhandle, string s, optional string s2, optional string s3, optional string s4, optional string s5, optional string s6, optional string s7)", "Writes the given string(s) into the file. For compatibility with fgets, you should ensure that the string is terminated with a \\n - this will not otherwise be done for you. It is up to the engine whether dos or unix line endings are actually written.")},	// (FRIK_FILE)
+	{"file_sha256_step", PF_file_sha256_step, 0, 0, 0, 0, D("string(filestream handle, int budget)", "Hashes a FILE_READSTREAM handle incrementally; file lengths above 2147483647 bytes fail terminally before hashing. Budget must be 1..65536 bytes; larger values are rejected, not clamped. Returns empty while in progress, 64 lowercase SHA256 hex on completion, or ! on error. Starts at cursor zero and checks cursor and length each step. Reads or explicit seeks interrupt an active hash; errors are terminal until close. Completion frees the context and leaves the cursor at EOF; explicitly seek before reading. Length checks do not detect same-size mutations or freeze file content.")},
 	{"fread",			PF_fread,			0,		0,		0,		0,	 D("int(filestream fhandle, void *ptr, int size, optional int offset)", "Reads binary data out of the file. Returns truncated lengths if the read exceeds the length of the file.")},
 	{"fwrite",			PF_fwrite,			0,		0,		0,		0,	 D("int(filestream fhandle, void *ptr, int size, optional int offset)", "Writes binary data out of the file.")},
 	{"fseek",			PF_fseek32,			0,		0,		0,		0,	 D("#define ftell fseek //c compat\nint(filestream fhandle, optional int newoffset)", "Changes the current position of the file, if specified. Returns prior position, in bytes.")},
@@ -11828,6 +12544,8 @@ static BuiltinList_t BuiltinList[] = {				//nq	qw		h2		ebfs
 	{"addentities",		PF_Fixme,	0,		0,		0,		301,	D("void(float mask)", "Walks through all entities effectively doing this:\n if (ent.drawmask&mask){ if (!ent.predaw()) addentity(ent); }\nIf mask&MASK_DELTA, non-csqc entities, particles, and related effects will also be added to the rentity list.\n If mask&MASK_STDVIEWMODEL then the default view model will also be added.")},// (EXT_CSQC)
 	{"addentity",		PF_Fixme,	0,		0,		0,		302,	D("void(entity ent)", "Copies the entity fields into a new rentity for later rendering via addscene.")},// (EXT_CSQC)
 	{"addentity_lighting",PF_Fixme,	0,		0,		0,		0,		D("void(entity ent, vector lightdir, vector lightavg, vector lightrange, int reserved1=0,void*reserved2=0)", "Copies the entity fields into a new rentity for later rendering via addscene, but with explicit lighting info.")},
+	{"addentity_lightingorigin",PF_Fixme, 0, 0, 0, 0, D("float(entity ent, vector samplepoint)", "Submits an ordinary model with an explicit world lighting sample point, evaluated at normal render time. Returns 1 when submitted, or 0 for invalid input, a missing model, a full scene or a viewmodel (use addentity as fallback). Physical placement, baked-prop lookup and dynamic-light attenuation are unchanged. Check availability with checkbuiltin.")},
+	{"addentity_lightingoffset",PF_Fixme, 0, 0, 0, 0, D("float(entity ent, vector translation, vector axisX, vector axisY, vector axisZ)", "Submits an ordinary model sampling world lighting at translation + axisX*point.x + axisY*point.y + axisZ*point.z, where point is its physical origin + (0,0,24). Columns affect lighting sampling only, evaluated at normal render time. Returns 1 when submitted; 0 requests ordinary addentity fallback (including viewmodels). Inputs and result must be finite. Check availability with checkbuiltin. QC resolves helper references and origin/offset precedence; this does not specify closed Source renderer behavior.")},
 	{"removeentity",	PF_Fixme,	0,		0,		0,		0,		D("void(entity ent)", "Undoes all addentities added to the scene from the given entity, without removing ALL entities (useful for splitscreen/etc, readd modified versions as desired).")},
 	{"addtrisoup_simple",PF_Fixme,	0,		0,		0,		0,		D("typedef float vec2[2];\ntypedef float vec3[3];\ntypedef float vec4[4];\ntypedef struct trisoup_simple_vert_s {vec3 xyz;vec2 st;vec4 rgba;} trisoup_simple_vert_t;\nvoid(string texturename, int flags, struct trisoup_simple_vert_s *verts, int *indexes, int numindexes)", "Adds the specified trisoup into the scene as additional geometry. This permits caching geometry to reduce builtin spam. Indexes are a triangle list (so eg quads will need 6 indicies to form two triangles). NOTE: this is not going to be a speedup over polygons if you're still generating lots of new data every frame.")},
 	{"setproperty",		PF_Fixme,	0,		0,		0,		303,	D("#define setviewprop setproperty\nfloat(float property, ...)", "Allows you to override default view properties like viewport, fov, and whether the engine hud will be drawn. Different VF_ values have slightly different arguments, some are vectors, some floats.")},// (EXT_CSQC)
@@ -11928,11 +12646,13 @@ static BuiltinList_t BuiltinList[] = {				//nq	qw		h2		ebfs
 	{"getqueuedaudio",PF_Fixme,	0,		0,		0,		0,		D("float()", "Returns the number of seconds of audio that is still pending.")},
 	{"registercommand",	PF_sv_registercommand,0,0,	0,		352,	D("void(string cmdname, optional string desc)", "Register the given console command, for easy console use.\nConsole commands that are later used will invoke CSQC_ConsoleCommand/m_consolecommand/ConsoleCmd according to module.")},//(EXT_CSQC)
 	{"wasfreed",		PF_WasFreed,0,		0,		0,		353,	D("float(entity ent)", "Quickly check to see if the entity is currently free. This function is only valid during the half-second non-reuse window, after that it may give bad results. Try one second to make it more robust.")},//(EXT_CSQC) (should be availabe on server too)
+	{"lobbymode_switch", PF_sv_lobbymode_switch, 0, 0, 0, 0, D("float(string mode)", "SVQC only: select a known movement profile and reload the current map. The server game code must authorize the request first.")},
+	{"lobbyrace_change", PF_sv_lobbyrace_change, 0, 0, 0, 0, D("float(string mode, string map)", "SVQC only: queue one public lobby map with the named ruleset.")},
 	{"serverkey",		PF_sv_serverkeystring,0,0,	0,		354,	D("string(string key)", "Look up a key in the server's public serverinfo string. If the key contains binary data then it will be truncated at the first null.")},//
 	{"serverkeyfloat",	PF_sv_serverkeyfloat,0,0,	0,		0,		D("float(string key, optional float assumevalue)", "Version of serverkey that returns the value as a float (which avoids tempstrings).")},//
 	{"serverkeyblob",	PF_sv_serverkeyblob,0,0,	0,		0,		D("int(string key, optional void *ptr, int maxsize)", "Version of serverkey that returns data as a blob (ie: binary data that may contain nulls). Returns the full blob size, even if truncated (pass maxsize=0 to query required storage).")},//
 	{"setserverkey",	PF_setserverkey,0,	0,		0,		0,		D("void(string key, void *ptr, optional int size)", "Changes the server's serverinfo.")},//
-	{"getentitytoken",	PF_Fixme,	0,		0,		0,		355,	D("string(optional string resetstring)", "Grab the next token in the map's entity lump.\nIf resetstring is not specified, the next token will be returned with no other sideeffects.\nIf empty, will reset from the map before returning the first token, probably {.\nIf not empty, will tokenize from that string instead.\nAlways returns tempstrings.")},//;
+	{"getentitytoken",	PF_Fixme,	0,		0,		0,		355,	D("string(optional string resetstring, optional string classes)", "Grab the next token in the map's entity lump.\nIf resetstring is not specified, the next token will be returned with no other sideeffects.\nIf empty, will reset from the map before returning the first token, probably {.\nIf not empty, will tokenize from that string instead.\nWith an empty resetstring, classes names the entities to return (separated by spaces, a trailing * matches any ending, @named, @brush and @io match any with a targetname, a brush model or an output); others may be skipped. The map's first entity is always returned.\nAlways returns tempstrings.")},//;
 	{"findfont",		PF_Fixme,	0,		0,		0,		356,	D("float(string s)", "Looks up a named font slot. Matches the actual font name as a last resort.")},//;
 	{"loadfont",		PF_Fixme,	0,		0,		0,		357,	D("float(string fontname, string fontmaps, string sizes, float slot, optional float fix_scale, optional float fix_voffset)", "too convoluted for me to even try to explain correct usage. Try drawfont = loadfont(\"\", \"cour\", \"16\", -1, 0, 0); to switch to the courier font (optimised for 16 virtual pixels high) ('cour' requires mscorefonts installed in linux). Additionally you can add \"outline=1\" as an extra token in the sizes string, to have more readable outlined fonts.")},
 
@@ -11981,6 +12701,7 @@ static BuiltinList_t BuiltinList[] = {				//nq	qw		h2		ebfs
 	{"memalloc",		PF_memalloc,		0,		0,		0,		384,	D("__variant*(int size)", "Allocate an arbitary block of memory")},
 	{"memrealloc",		PF_memrealloc,		0,		0,		0,		0,		D("__variant*(void *oldptr, int newsize)", "Allocate a new block of memory to replace an old one.")},
 	{"memfree",			PF_memfree,			0,		0,		0,		385,	D("void(__variant *ptr)", "Frees a block of memory that was allocated with memfree")},
+	{"memnostrings",	PF_memnostrings,	0,		0,		0,		0,		D("float(__variant *ptr)", "The script's promise that this memalloc block never holds a string: the string collector skips it. Returns 1 if it does.")},	//FTESurf Patch 2774: the server's too
 	{"memcmp",			PF_memcmp,			0,		0,		0,		0,		D("int(__variant *dst, __variant *src, int size, optional int dstoffset, int srcoffset)", "Compares two blocks of memory. Returns 0 if equal.")},
 	{"memcpy",			PF_memcpy,			0,		0,		0,		386,	D("void(__variant *dst, __variant *src, int size, optional int dstoffset, int srcoffset)", "Copys memory from one location to another")},
 	{"memfill8",		PF_memfill8,		0,		0,		0,		387,	D("void(__variant *dst, int val, int size, optional int offset)", "Sets an entire block of memory to a specified value. Pretty much always 0.")},
@@ -12234,6 +12955,8 @@ static BuiltinList_t BuiltinList[] = {				//nq	qw		h2		ebfs
 	{"soundupdate",		PF_Fixme,			0,		0,		0,		0,		D("float(entity e, float channel, string newsample, float volume, float attenuation, float pitchpct, float flags, float timeoffset)", "Changes the properties of the current sound being played on the given entity channel. newsample may be empty, and will be ignored in this case. timeoffset is relative to the current position (subtract the result of getsoundtime for absolute positions). Negative volume can be used to stop the sound. Return value is a fractional value based upon the number of audio devices that could be updated - test against TRUE rather than non-zero.")},
 	{"getsoundtime",	PF_Ignore,			0,		0,		0,		533,	D("float(entity e, float channel)", "Returns the current playback time of the sample on the given entity's channel. Beware CHAN_AUTO (in csqc, channels are not limited by network protocol).")},
 	{"getchannellevel",	PF_Ignore,			0,		0,		0,		0,		D("float(entity e, float channel)", "Reports how load the sound's sample is at its current offset.")},
+	{"snd_getvis",		PF_Ignore,			0,		0,		0,		0,		D("float(float *out, float count)", "FTESurf. Fills out[0..min(count,16)-1] with an analysis of the software mix (music, sfx and voice at their volume cvars, before snd_fx_lowpass), lined up with what is audible: 0-2 bass/mid/treb (band energy over its long-term average: 1 = typical, 0 = silent), 3-5 bass_att/mid_att/treb_att (smoothed), 6-7 vol/vol_att, 8-10 beat/beat_bass/beat_treb (1 at an onset, decaying with a 0.15s time constant), 11 rms (absolute, 0..1), 12 analysis clock in seconds (changes when a new analysis ran), 13 available, 14-15 reserved. Returns the number of floats written. Everything is 0 (available=0) when there is nothing to analyse: snd_vis 0, no sound device, or the OpenAL output (which bypasses the software mixer; s_al_disable 1 fixes that).")},
+	{"snd_visimage",	PF_Ignore,			0,		0,		0,		0,		D("float(string imagename, float bands)", "FTESurf. Writes a bands x 2 RGBA8 image for shaders to use as $rt:imagename, updated only when the analysis has moved on. Row 0 (texture2D at v=0.25): R = smoothed level of log-spaced bands from 30 Hz to 16 kHz, in dB with adaptive gain (0..1), G = peak-hold, B = unsmoothed level. Row 1 (v=0.75): the analysis window's waveform, -1..1 mapped to 0..1 in RGB, oldest sample at u=0. bands is clamped to 16..512; 0 means 256. Returns 1 if the image holds current data, 0 if the analysis is unavailable (the image is then flat).")},
 	{"soundlength",		PF_Ignore,			0,		0,		0,		534,	D("float(string sample)", "Provides a way to query the duration of a sound sample, allowing you to set up a timer to chain samples.")},
 	{"buf_loadfile",	PF_buf_loadfile,	0,		0,		0,		535,	D("float(string filename, strbuf bufhandle)", "Appends the named file into a string buffer (which must have been created in advance). The return value merely says whether the file was readable.")},
 	{"buf_writefile",	PF_buf_writefile,	0,		0,		0,		536,	D("float(filestream filehandle, strbuf bufhandle, optional float startpos, optional float numstrings)", "Writes the contents of a string buffer onto the end of the supplied filehandle (you must have already used fopen). Additional optional arguments permit you to constrain the writes to a subsection of the stringbuffer.")},
@@ -12301,9 +13024,24 @@ static BuiltinList_t BuiltinList[] = {				//nq	qw		h2		ebfs
 
 	//wrath extras...
 	{"fcopy",			PF_fcopy,			0,		0,		0,		650,	D("float(string src, string dst)",	"Equivelent to fopen+fread+fwrite+fclose from QC (ie: reads from $gamedir/data/ or $gamedir, but always writes to $gamedir/data/ )")},
+	{"fcopyrange",		PF_fcopyrange,		0,		0,		0,		0,	D("int(string src, int ofs, int len, string dst, float append)", "FTESurf Patch 375: copies len bytes of src from ofs onto dst (appended, or replacing it). Returns the bytes copied or -1.")},
+	{"buf_readlines",	PF_buf_readlines,	0,		0,		0,		0,	D("float(filestream fh, strbuf buf, float max, optional float limit)", "FTESurf Patch 2749: appends lines of a file opened FILE_READ to a buffer, max (0: all) at the most. With a limit, up to the first line that is blank or whose number is above it. Returns how many.")},
+	{"buf_matchfile",	PF_buf_matchfile,	0,		0,		0,		0,	D("float(string filename, strbuf buf, float count)", "FTESurf Patch 2749: true when the file is exactly the first count rows of the buffer.")},
+	{"buf_digestchain",	PF_buf_digestchain,	0,		0,		0,		0,	D("string(strbuf buf, float first, float count, string h, optional strbuf marks, optional float step)", "FTESurf Patch 2749: h = digest_hex(\"SHA256\", h, \"\\n\", row) over count rows from first; marks[n/step] gets it after each row n that is a multiple of step.")},
+	{"buf_tally",		PF_buf_tally,		0,		0,		0,		0,	D("string(strbuf buf, float first, float count, string words)", "FTESurf Patch 2749: how many rows begin with each of words (one a line; a row counts for the first that fits) and the last such row's index or -1: \"n last n last ...\".")},
+	{"buf_diffcols",	PF_buf_diffcols,	0,		0,		0,		0,	D("string(strbuf buf, float first, float count, string word, float cols, float a, float b, float n)", "FTESurf Patch 2749: of the rows that begin with word and have cols words: how many, the last's index, how many whose words a..a+n-1 and b..b+n-1 differ as numbers, the first of those's index; -1 for none. \"\" when a row holds more than plain numbers and words.")},
+	{"fappendrange",	PF_fappendrange,	0,		0,		0,		0,	D("int(filestream fh, string src, int ofs, int len)", "FTESurf Patch 375: appends len bytes of src from ofs to an open FILE_WRITESTREAM. Returns the bytes copied or -1.")},
 	{"frename",			PF_frename,			0,		0,		0,		651,	D("float(string src, string dst)",	"Renames the file, returning 0 on success. Both paths are relative to the data/ subdir.")},
 	{"fremove",			PF_fremove,			0,		0,		0,		652,	D("float(string fname)",	"Deletes the named file - path is relative to data/ subdir, like fopen's FILE_WRITE. Returns 0 on success.")},
+//FTESurf Patch 419: the server VM gets the OS entropy the master-server code
+//already uses.  Numbered 0, so the gamecode reaches them by NAME (`#0:fs_...`)
+//and no FTE builtin number is claimed.
+	{"held_metadata", PF_held_metadata, 0, 0, 0, 0, D("string(entity player, float op, string generation, string payload)", "FTESurf internal recorder ABI. Capability remains off until complete held capture/replay is available; op1 can allocate an ordinary create-new source without metadata admission.")},
+	{"fs_randomhex",	PF_fs_randomhex,	0,		0,		0,		0,		D("string(float bytes)",	"FTESurf: `bytes` of OS entropy as lowercase hex, or \"\" if the OS refused. 1..64.")},
+	{"fs_randomf",		PF_fs_randomf,		0,		0,		0,		0,		D("float()",				"FTESurf: a uniform float in [0,1) from OS entropy, or -1 if the OS refused.")},
 	{"fexists",			PF_fexists,			0,		0,		0,		653,	D("float(string fname)",	"Returns true if it exists inside the default writable path. Use whichpack for greater portability.")},
+	{"fwritepathstatus", PF_fwritepathstatus, 0, 0, 0, 0, D("float(string fname)", "FTESurf: uncached write-path status: 0 confirmed absent, 1 occupied, -1 error. Not an atomic reservation; exclude external writers.")},
+
 	{"rmtree",			PF_rmtree,			0,		0,		0,		654,	D("float(string path)",		"Dangerous, but sandboxed to data/")},
 	{"walkmovedist",	PF_walkmovedist,	0,		0,		0,		655,	D("DEP float(float yaw, float dist, optional float settraceglobals)", "Attempt to walk the entity at a given angle for a given distance.\nif settraceglobals is set, the trace_* globals will be set, showing the results of the movement.\nThis function will trigger touch events."), true},
 	{"timescale",		PF_Fixme,			0,		0,		0,		656,	"DEP void(float f)" STUB},
@@ -13071,6 +13809,8 @@ void PR_DumpPlatform_f(void)
 #elif defined(NOQCDESCRIPTIONS) && NOQCDESCRIPTIONS > 1
 	Con_Printf("This command is not available in this build, sorry.\n");
 #else
+	if (Cmd_IsInsecure())
+		return;	//writes source files
 	//eg: pr_dumpplatform -FFTE -TCS -O csplat
 
 	/*const char *keywords[] =
@@ -14063,6 +14803,7 @@ void PR_DumpPlatform_f(void)
 
 		{"FILE_STREAM",			"const float", ALL, D("The filename is a tcp:// or tls:// network scheme that should be used instead of direct file access. Such file handles should be read as binary with fread instead of using fgets, in order to distinguish between empty-line, eof, and would-block - the qc is responsible for periodically checking if new data is available while being aware that ANY response may be received a single byte at a time."), -1},
 		{"FILE_READ",			"const float", ALL, D("The file may be read via fgets to read a single line at a time."), FRIK_FILE_READ},
+		{"FILE_READSTREAM", "const float", ALL, D("Read-only unmapped loose file from the writable gamedir (home then install), without a whole-file QC buffer. No packed files, file: URIs or fallback roots. Supports fgets, fread, fseek, fsize and file_sha256_step; writes and resizing are refused. Retains FILE_READ path sandbox rules."), FRIK_FILE_READSTREAM},
 		{"FILE_APPEND",			"const float", ALL, D("Like FILE_WRITE, but writing starts at the end of the file."), FRIK_FILE_APPEND},
 		{"FILE_WRITE",			"const float", ALL, D("fputs will be used to write to the file."), FRIK_FILE_WRITE},
 		{"FILE_READNL",			"const float", ALL, D("Like FILE_READ, except newlines are not special. fgets reads the entire file into a tempstring."), FRIK_FILE_READNL},

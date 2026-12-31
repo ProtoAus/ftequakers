@@ -475,6 +475,7 @@ void R_Clutter_Purge(void)
 {
 	size_t i, j;
 	cluttersector_t *sect;
+	CL_WorldMesh_Purge();	//FTESurf Patch 2717: freed and made again when these are
 	if (!qrenderer)
 		return;
 	for (i = 0; i < sizeof(cluttersector)/sizeof(cluttersector[0]); i++)
@@ -600,7 +601,7 @@ static void QDECL R_ParticleSystem_Callback(struct cvar_s *var, char *oldvalue)
 }
 
 cvar_t r_decal_noperpendicular = CVARD("r_decal_noperpendicular", "1", "When enabled, decals will not be generated on planes at a steep angle from clipped decal orientation.");
-cvar_t r_decal_lightmap = CVARD("r_decal_lightmap", "0", "Apply the surface lightmap per-pixel to adddecal() decals (Q1/HL world only), so a decal is lit like the surface it sits on. Adddecal render path only (r_*_renderer 0 in the nettest mod). 0 = decal uses its vertex colour as today.");
+cvar_t r_decal_lightmap = CVARD("r_decal_lightmap", "0", "Light decals like the surface they sit on. Quake and Half-Life maps only. 0 off, 1 on.");
 cvar_t r_rockettrail = CVARFC("r_rockettrail", "1", CVAR_SEMICHEAT, R_Rockettrail_Callback);
 cvar_t r_grenadetrail = CVARFC("r_grenadetrail", "1", CVAR_SEMICHEAT, R_Grenadetrail_Callback);
 #ifndef PSET_CLASSIC
@@ -610,6 +611,8 @@ cvar_t r_particledesc	= CVARAF("r_particledesc",		"",			"r_particlesdesc",	CVAR_
 cvar_t r_particlesystem = CVARFC("r_particlesystem",	IFMINIMAL("classic", "script"), CVAR_SEMICHEAT|CVAR_ARCHIVE, R_ParticleSystem_Callback);
 cvar_t r_particledesc = CVARAF("r_particledesc",		"classic",	"r_particlesdesc", CVAR_SEMICHEAT|CVAR_ARCHIVE);
 #endif
+//FTESurf Patch 272: see R_Particles_KillAllEffects in p_script.c.
+cvar_t r_part_keepuser = CVARFD("r_part_keepuser", "1", CVAR_SEMICHEAT, "Effects parsed by an r_part command with an EMPTY namespace (console, exec, a CSQC localcmd exec, or a server-stuffed block: config \"\", loaded 2) survive r_particledesc callbacks, which the engine forces on every map load to pick up per-map sets. They still go with vid_restart, an r_particlesystem change, or being redefined. 0 restores the old behaviour, where every callback unloaded every effect; a server that disallows semicheats forces 0, as it does for r_particledesc itself. Effects parsed inside `r_part namespace X` belong to set X and are reset with it, as before.");
 extern cvar_t r_bouncysparks;
 extern cvar_t r_part_rain;
 extern cvar_t r_bloodstains;
@@ -642,6 +645,7 @@ static struct partalias_s
 } *partaliaslist;
 
 void P_ParticleEffect_f(void);
+void P_ParticleFile_f(void);
 static void P_ParticleEffectAlias_f(void);
 
 void P_InitParticleSystem(void)
@@ -655,6 +659,7 @@ void P_InitParticleSystem(void)
 
 	//particles
 	Cvar_Register(&r_particledesc, particlecvargroupname);
+	Cvar_Register(&r_part_keepuser, particlecvargroupname);	//FTESurf Patch 272
 	Cvar_Register(&r_bouncysparks, particlecvargroupname);
 	Cvar_Register(&r_part_rain, particlecvargroupname);
 
@@ -684,6 +689,7 @@ void P_InitParticleSystem(void)
 	//always registered to suck up stray r_part commands even when the scripted system is not active.
 #ifdef PSET_SCRIPT
 	Cmd_AddCommand("r_part", P_ParticleEffect_f);
+	Cmd_AddCommandD("r_partfile", P_ParticleFile_f, "Internal: parses a queued particle set file.");	//FTESurf P1972
 #endif
 	Cmd_AddCommand("r_partredirect", P_ParticleEffectAlias_f);
 
@@ -787,6 +793,19 @@ void P_Shutdown(void)
 	pe = NULL;
 
 	R_Clutter_Purge();
+}
+
+//FTESurf Patch 272: see PScript_LoadedCensus in p_script.c.  Callable from
+//anywhere on the client (prototype in common/particles.h); a no-op unless the
+//scripted system is the live one.
+void P_LoadedCensus(const char *where)
+{
+#ifdef PSET_SCRIPT
+	if (developer.ival < 2)	//the per-frame path ends here: one compare, no call into p_script.c.
+		return;
+	if (pe == &pe_script)
+		PScript_LoadedCensus(where);
+#endif
 }
 
 //traces against renderable entities

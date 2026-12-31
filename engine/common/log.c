@@ -92,6 +92,12 @@ void Log_String (logtype_t lognum, const char *s)
 	if (!log_enable[lognum].value)
 		return;
 
+	//Patch 609: Cvar_Shutdown NULLs every .string and leaves .value, so the test above
+	//still passes after it. The Windows server's Sys_Error logs AFTER SV_Error's
+	//SV_Shutdown and faulted on the next line (crashaddr: Log_String+0x46).
+	if (!log_name[lognum].string)
+		return;
+
 	if (log_name[lognum].string[0])
 		f = log_name[lognum].string;
 	else
@@ -116,11 +122,14 @@ void Log_String (logtype_t lognum, const char *s)
 			if (log_timestamps.ival)
 			{
 				time_t unixtime = time(NULL);
-				int bufferspace = utf8+sizeof(utf8)-1-t;
-				if (bufferspace > 0)
+				struct tm *tm = localtime(&unixtime);
+				char stamp[64];
+				size_t stamplen = tm?strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S ", tm):0;
+				//all of it or none of it: a failed strftime's output isn't terminated, so never measure it
+				if (stamplen && stamplen < (size_t)(utf8+sizeof(utf8)-1-t))
 				{
-					strftime(t, bufferspace, "%Y-%m-%d %H:%M:%S ", localtime(&unixtime));
-					t += strlen(t);
+					memcpy(t, stamp, stamplen);
+					t += stamplen;
 				}
 			}
 			log_newline[lognum] = false;
@@ -221,8 +230,141 @@ void Log_String (logtype_t lognum, const char *s)
 	}
 }
 
+//FTESurf Patch 1421: the last CON_TAIL console lines in fixed memory, for Log_Fatal's record.  No disk and no
+//file a server's CSQC could read while the game runs (P1418 review 1 refused an always-on log for both).
+//Written on the main thread only (prints from workers are queued to it); a torn line is harmless.
+#define CON_TAIL	64
+#define CON_TAILW	160
+static char con_tail[CON_TAIL][CON_TAILW];
+static unsigned int con_tail_n;	//lines completed
+static size_t con_tail_len;		//length of the line being built, con_tail[con_tail_n % CON_TAIL]
+
+static void Con_TailAdd (const char *s)
+{
+	char *l;
+	for (; *s; s++)
+	{
+		l = con_tail[con_tail_n % CON_TAIL];
+		if (*s == '\n')
+		{
+			l[con_tail_len] = 0;
+			con_tail_n++;
+			con_tail_len = 0;
+		}
+		else if ((unsigned char)*s >= ' ' && con_tail_len < CON_TAILW - 1)
+			l[con_tail_len++] = *s;
+	}
+	con_tail[con_tail_n % CON_TAIL][con_tail_len] = 0;
+}
+
+//Typed commands (echoed with ']', in blue "^4" since P1644) and anything that names a secret stay out of a record that may be sent on.
+static qboolean Con_TailSecret (const char *l)
+{
+	return *l == ']' || (l[0] == '^' && l[1] == '4') || Q_strcasestr(l, "password") || Q_strcasestr(l, "key=") ||
+	       Q_strcasestr(l, "token") || Q_strcasestr(l, "secret") || Q_strcasestr(l, "wosr1_") || Q_strcasestr(l, "rcon");
+}
+
+//The record of a session that ended in an error: what happened, the engine, a crash's stack, the console's last lines.
+//Fixed memory and no locks: Log_Crash runs in a signal handler.
+static qboolean log_fatal;	//the first error is the one to report
+static char log_fatalrec[CON_TAIL * CON_TAILW + 8192];
+static void Log_FatalRecord (const char *line, const char *stack)
+{
+	char *rec = log_fatalrec;
+	unsigned int k, first;
+	size_t o;
+	Q_snprintfz(rec, sizeof(log_fatalrec), "%sengine %s\n%s== the last console lines (typed commands and lines naming a "
+	            "password, key=, token or secret left out)\n", line, version_string(), stack);
+	o = strlen(rec);	//Q_snprintfz returns whether it truncated, not a length
+	first = (con_tail_n >= CON_TAIL - 1) ? con_tail_n - (CON_TAIL - 1) : 0;
+	for (k = first; k <= con_tail_n && o < sizeof(log_fatalrec) - CON_TAILW - 2; k++)
+	{
+		const char *l = con_tail[k % CON_TAIL];
+		if (*l && !Con_TailSecret(l))
+		{
+			Q_snprintfz(rec + o, sizeof(log_fatalrec) - o, "%s\n", l);
+			o += strlen(rec + o);
+		}
+	}
+}
+
+//FTESurf Patch 1417: Sys_Error showed its text in the dialog and nowhere else.  Into the console log (when on)
+//and data/crash/error.txt, before the shutdown, so the next start can report it (P1418).  P1421: with the
+//engine's version and the console's last lines.
+void Log_Fatal (const char *text)
+{
+	char line[1100];
+	if (log_fatal || !FS_GameIsInitialised())	//a second Sys_Error from inside this must not recurse
+		return;
+	log_fatal = true;
+	Q_snprintfz(line, sizeof(line), "Sys_Error: %s\n", text);
+	Log_String(LOG_CONSOLE, line);
+	Log_FatalRecord(line, "");
+	FS_WriteFile("data/crash/error.txt", log_fatalrec, strlen(log_fatalrec), FS_GAMEONLY);
+}
+
+//FTESurf Patch 2976: the same record for a crash (a bad address, an abort), which no error text comes with.  The
+//caller writes the returned text to *path itself, with nothing that allocates.  Log_CrashPath finds that path ahead
+//of time; a crash before the end of Host_Init has it found here.  Asked twice, without and then with the stack:
+//walking a broken stack can crash too, and the first record then stands.
+static char log_crashpath[MAX_OSPATH];
+void Log_CrashPath (void)
+{
+	if (!FS_GameIsInitialised() || !FS_SystemPath("data/crash/error.txt", FS_GAMEONLY, log_crashpath, sizeof(log_crashpath)))
+		*log_crashpath = 0;
+}
+const char *Log_Crash (const char *what, const char *stack, const char **path)
+{
+	static char line[512];
+	static qboolean mine;
+	char dir[MAX_OSPATH], *sl;
+	int i;
+	if (log_fatal && !mine)
+		return NULL;
+	log_fatal = mine = true;
+	if (!*log_crashpath)
+		Log_CrashPath();
+	if (!*log_crashpath)
+		return NULL;
+	Q_strncpyz(dir, log_crashpath, sizeof(dir));
+	for (i = 0; i < 2; i++)
+	{	//data/crash, then data: the first can only be made after the second
+		if ((sl = strrchr(dir, '/')))
+			*sl = 0;
+	}
+	Sys_mkdir(dir);
+	Q_strncpyz(dir, log_crashpath, sizeof(dir));
+	if ((sl = strrchr(dir, '/')))
+		*sl = 0;
+	Sys_mkdir(dir);
+	Q_snprintfz(line, sizeof(line), "Sys_Error: the game crashed: %s, %s, map %s\n", what,
+#ifdef HAVE_CLIENT
+		qrenderer == QR_VULKAN ? "Vulkan" : qrenderer == QR_OPENGL ? "OpenGL" : "no renderer",
+#else
+		"server",
+#endif
+		(host_mapname.string && *host_mapname.string) ? host_mapname.string : "none");	//NULL once Cvar_Shutdown ran
+	Log_FatalRecord(line, stack);
+	*path = log_crashpath;
+	return log_fatalrec;
+}
+
+//FTESurf Patch 3017: the graphics card stopped and the video restarts: the same record, but the game goes on, so a crash
+//after this may still replace it. what: the card's last work, or "".
+void Log_CardLost (const char *what)
+{
+	char line[512];
+	if (log_fatal || !FS_GameIsInitialised())
+		return;
+	Q_snprintfz(line, sizeof(line), "Sys_Error: the graphics card stopped and was restarted: %s, map %s\n", *what ? what : "no details",
+		(host_mapname.string && *host_mapname.string) ? host_mapname.string : "none");
+	Log_FatalRecord(line, "");
+	FS_WriteFile("data/crash/error.txt", log_fatalrec, strlen(log_fatalrec), FS_GAMEONLY);
+}
+
 void Con_Log (const char *s)
 {
+	Con_TailAdd(s);	//FTESurf Patch 1421
 	Log_String(LOG_CONSOLE, s);
 }
 
@@ -569,6 +711,11 @@ static void IPLog_Dump_f(void)
 {
 	char displaypath[MAX_OSPATH];
 	const char *fname = Cmd_Argv(1);
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
 	if (FS_DisplayPath(fname, FS_GAMEONLY, displaypath, sizeof(displaypath)))
 		Q_strncpyz(displaypath, fname, sizeof(displaypath));
 	IPLog_Merge_File(fname);	//merge from the existing file, so that we're hopefully more robust if multiple processes are poking the same file.
@@ -765,6 +912,10 @@ qboolean CertLog_ConnectOkay(const char *hostname, void *cert, size_t certsize, 
 
 	if (certlog_curprompt)
 		return false;
+	//FTESurf Patch 1114: a download thread (threaded map downloads, uri_get) refuses an
+	//untrusted or expired cert rather than write knowncerts.txt or prompt off the main thread.
+	if (!Sys_IsMainThread())
+		return false;
 	COM_AssertMainThread("CertLog_ConnectOkay");
 
 	if (!certlog_inited)
@@ -774,7 +925,7 @@ qboolean CertLog_ConnectOkay(const char *hostname, void *cert, size_t certsize, 
 	if (!l && !trusted)
 	{	//cert is new, but we don't care about full trust. don't bother to prompt when the user doesn't much care.
 		//(but do pin so we at least know when its MITMed after the fact)
-		Con_Printf(CON_WARNING"Auto-Pinning certificate for %s."CON_DEFAULT" ^[/seta %s 2^]+ for actual security.\n", hostname, net_enable_dtls.name);
+		Con_Printf(CON_WARNING"Auto-Pinning certificate for %s."CON_DEFAULT" ^[/seta %s 2%s^]+ for actual security.\n", hostname, net_enable_dtls.name, Cmd_LinkTag(NULL, NULL));
 		if (certsize)
 			Base64_EncodeBlockURI(digest, CalcHash(&hash_certfp, digest, sizeof(digest), cert, certsize), fp, sizeof(fp));
 		else
@@ -830,7 +981,7 @@ qboolean CertLog_ConnectOkay(const char *hostname, void *cert, size_t certsize, 
 		return false;	//can't connect yet...
 	}
 	else if (!l->trusted)
-		Con_Printf(CON_WARNING"Server certificate for %s was previously auto-pinned."CON_DEFAULT" ^[/seta %s 2^]+ for actual security.\n", hostname, net_enable_dtls.name);
+		Con_Printf(CON_WARNING"Server certificate for %s was previously auto-pinned."CON_DEFAULT" ^[/seta %s 2%s^]+ for actual security.\n", hostname, net_enable_dtls.name, Cmd_LinkTag(NULL, NULL));
 	return true;
 }
 #endif

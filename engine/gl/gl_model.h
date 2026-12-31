@@ -79,6 +79,7 @@ typedef unsigned char boneidx_t;
 typedef boneidx_t bone_vec4_t[4];
 
 struct doll_s;
+struct srcragdoll_s;	//FTESurf Patch 2309: com_mesh.h
 void rag_uninstanciateall(void);
 void rag_flushdolls(qboolean force);
 void rag_freedoll(struct doll_s *doll);
@@ -166,6 +167,7 @@ typedef struct batch_s
 		{
 			unsigned int ebobatch;		//temporal scene cache stuff, basically just a simple index so we don't have to deal with shader sort values when generating new index lists.
 			unsigned int shadowbatch;	//a unique index to accelerate shadowmesh generation (dlights, yay!)
+			unsigned int sortsequence;	//immutable first surface + 1; zero for other batch producers
 //		} bmodel;
 //		struct
 //		{
@@ -407,10 +409,24 @@ typedef struct
 #define SURF_UNDERWATER		0x00080
 #define SURF_DONTWARP		0x00100
 //#define SURF_BULLETEN		0x00200
+//FTESurf Patch 268 D1: per-LIGHTSTYLE lightmap stride, as EXTRA bytes per luxel beyond the
+//lightmap format's own (0 = the classic one luxel set per style).  A Source map holds for a
+//face with a normal map 4 luxel sets per style (one flat, and one for each of the three
+//directions light is stored from, in the order [style][set][luxel]), some
+//compilers write a second, non-lightmap 4-byte record after each style's sets (2/5 maps),
+//and nine BSP v21 maps append ns*luxels bytes AFTER all styles, which no walk touches --
+//Surf_BuildLightMap has to skip only what sits BETWEEN styles to reach the
+//NEXT style's flat map.  Written by the map loader
+//(plugins/hl2/mod_vbsp.c VBSP_ProbeLightmapStride, after a per-map size proof), read only
+//by engine/client/r_surf.c.  Bits 9-13 were unused by every loader and both plugins.
+#define SURF_LMSTRIDE_SHIFT	9
+#define SURF_LMSTRIDE_MASK	0x03e00	//0..31 extra bytes per luxel per style
+#define SURF_LMPAD			0x04000	//FTESurf Patch 1275: its lightmap block has a one-texel copy of its edge around it (vmt bicubic)
 #define SURF_NOFLAT			0x08000
 #define SURF_DRAWALPHA		0x10000
 #define SURF_NODRAW			0x20000	//set on non-vertical halflife water submodel surfaces
 #define SURF_DETACHED		0x40000	//face not coplanar with the node it is filed under (misc_external_mesh bake); mark visible before the world walk so it does not pop
+#define SURF_DISPLACEMENT	0x80000	//FTESurf Patch 2303: a Source displacement (HL2 plugin); batched apart (BEF_DISPLACEMENT) for r_wireframe_displacements
 
 // !!! if this is changed, it must be changed in asm_draw.h too !!!
 typedef struct
@@ -619,6 +635,7 @@ typedef struct fragmentdecal_s fragmentdecal_t;
 void Fragment_ClipPoly(fragmentdecal_t *dec, int numverts, float *inverts, shader_t *surfshader);
 size_t Fragment_ClipPlaneToBrush(vecV_t *points, size_t maxpoints, void *planes, size_t planestride, size_t numplanes, vec4_t face);
 void Mod_ClipDecal(struct model_s *mod, vec3_t center, vec3_t normal, vec3_t tangent1, vec3_t tangent2, float size, unsigned int surfflagmask, unsigned int surflagmatch, void (*callback)(void *ctx, vec3_t *fte_restrict points, size_t numpoints, shader_t *shader), void *ctx);
+void Mod_ClipDecalDisplacements(struct model_s *mod, vec3_t center, vec3_t normal, vec3_t tangent1, vec3_t tangent2, float size, void (*callback)(void *ctx, vec3_t *fte_restrict points, size_t numpoints, shader_t *shader), void *ctx);	//FTESurf Patch 772
 extern const struct msurface_s *Mod_Decal_CurrentSurface;	//nettest: surface of the in-progress decal fragment (r_decal_lightmap); set by Mod_ClipDecal's clipper, read by CL_AddDecal_Callback
 
 void Q1BSP_MarkLights (dlight_t *light, dlightbitmask_t bit, mnode_t *node);
@@ -641,6 +658,7 @@ typedef struct mspriteframe_s
 	qboolean xmirror;
 	qboolean lit;
 	shader_t *shader;
+	shader_t *beamshader;	//same image, additive+unmasked, for CSQC beam ribbons
 	image_t *image;
 } mspriteframe_t;
 
@@ -1176,7 +1194,126 @@ typedef struct model_s
 	//use the single hull above. Each entry is one convex piece; their union = a concave shape.
 	int			numhulls;
 	convhull_t	*convhulls;
+	//FTESurf Patch 888: the collision tree mover 9 traces instead of this model's, for a .phy
+	//hull whose old 16-bit indices wrapped (BIH_Trace swaps).  In memgroup; NULL = this one.
+	struct model_s *phyfixed;
+	//FTESurf Patch 1440: a Source MDL's bodyparts (fteplug_hl2 fills them; zero for every other format). A surface
+	//with geomset g < MAX_GEOMSETS and geomcount[g] set is drawn while (entity body / geombase[g]) % geomcount[g]
+	//is its geomid: one number holds the choice for every bodypart. APPEND-ONLY like the fields above.
+	unsigned int	geombase[32];	//MAX_GEOMSETS (client/render.h)
+	unsigned short	geomcount[32];
+	//FTESurf Patch 1713: a second shape of a brush submodel, which the hl2 plugin builds for some entities (func_brush, doors,
+	//rotators...): boxes of movement numbers from 15 meet it instead of this model's brushes, lines keep the brushes.  A twin
+	//in memgroup with its own tree in its own group, like phyfixed; NULL = none.  APPEND-ONLY like the fields above.
+	struct model_s *vphysalt;
+	//FTESurf Patch 1717: the world's light sample for a Source MDL (MDLF_SOURCEPITCH): the hl2 plugin's VMT shaders
+	//ramp it by hl2_lt_fold's half-lambert, which LightPointValues' split does not fit.  NULL = LightPointValues for
+	//every model.  APPEND-ONLY like the fields above.
+	void (*LightPointFold)(struct model_s *model, const vec3_t point, vec3_t res_diffuse, vec3_t res_ambient, vec3_t res_dir);
+	//FTESurf Patch 1748: brushes the hl2 plugin rebuilt for mover 16 (BIH_BRUSHPAIR); 0 = the map moves as mover 15,
+	//and SV_PMSrcVer pins 15.  farfixknown: a plugin that saw pm_sourceversion >= 16 counted them (an older plugin
+	//leaves both 0, and its far brushes keep mover 15's collision).  APPEND-ONLY likewise.
+	unsigned int	farfixbrushes;
+	qboolean		farfixknown;
+	//FTESurf Patch 1911: the world batches given a mesh since the last top-level Surf_PopChains.  A loader that notes them
+	//(the hl2 plugin's VBSP_EMIT_SURF, through Surf_ChainNote) sets chainnoted, and a view's push/pop then resets those
+	//batches alone instead of walking every batch of the world (bhop_canals: 4-5% of the main thread, all cache misses).
+	//The engine sizes the arrays in memgroup (Surf_PushChains); chainmark is indexed by a batch's ebobatch (Patch 2146, was
+	//sortsequence-1; chainmarks, the old bound, is kept 0) and holds chaingen while it is listed; chainoverflow sends the
+	//frame back to whole walks.  APPEND-ONLY like the fields above.
+	struct batch_s	**chainbatches;
+	unsigned int	*chainmark;
+	unsigned int	numchainbatches, maxchainbatches, chainmarks, chaingen;
+	qboolean		chainnoted, chainoverflow;
+	//FTESurf Patch 1917: set by the engine around its LightPointFold call for a model the vmt shaders will light with the
+	//live cascade sun (gl_alias.c R_ModelFoldNoSun): the hl2 plugin then leaves the sun out of the fold, so the fold's
+	//directional term is the map's own lights and the shader keeps it.  APPEND-ONLY like the fields above.
+	qboolean		lightfoldnosun;
+	//FTESurf Patch 1919: Source's lighting state for a model at a point (hl2 plugin, VBSP_LightPointSource): fills out
+	//with SRCLIGHT_VEC4S vec4s in vertexlit.glsl's e_srclight layout (client/render.h), linear light, world axes; nosun
+	//leaves the sun to the live cascades.  false = no state there.  NULL = none.  APPEND-ONLY like the fields above;
+	//the plugin sets it only on an exe answering plugmodeltail1919_name.
+	qboolean		(*LightPointSource)(struct model_s *model, const vec3_t point, qboolean nosun, float *out);
+	//FTESurf Patch 2150: static props the hl2 plugin gave a scaled hull for mover 19; 0 = the map moves as mover 18, and the
+	//server records 18 there (SV_SourceVersion).  scaledknown: a plugin answering plugmodeltail2150_name counted them (an
+	//older one leaves both 0, and its props keep colliding at scale 1).  scaledtree: those hulls, as a second tree (its
+	//cnodes, bounded by its mins/maxs) that com_bih.c walks after this model's own whenever bih_oldscale is clear; the
+	//props' scale-1 leaves stay in this model's tree, unmoved (BIH_MODELSCALED), so older pins replay on the same tree.
+	//Its struct is in this model's memgroup, its nodes and twins in its own (Mod_PurgeModel frees both).  APPEND-ONLY.
+	unsigned int	scaledprops;
+	qboolean		scaledknown;
+	struct model_s	*scaledtree;
+	//FTESurf Patch 2293: the world lightmap of the first lit face on start..end (hl2 plugin, VBSP_LightPointLightmap),
+	//0..255 like getlight; false = none there.  NULL = none.  APPEND-ONLY; set only on an exe answering
+	//plugmodeltail2293_name.  CSQC getlight(org, 1) reads it.
+	qboolean		(*LightPointLightmap)(struct model_s *model, const vec3_t start, const vec3_t end, vec3_t res);
+	//FTESurf Patch 2309: a Source MDL's ragdoll from its .phy (hl2 plugin; com_mesh.h srcragdoll_t); false = none (no .phy,
+	//one solid, unreadable).  NULL = none.  APPEND-ONLY; set only on an exe answering plugmodeltail2309_name.
+	//skel_ragupdate "dollsource" reads it.
+	qboolean		(*SourceRagdoll)(struct model_s *model, struct srcragdoll_s *out);
+	//FTESurf Patch 2307: r_blendsort 1's order across materials (r_surf.c Surf_BlendRuns). blendmark[ebobatch] (0..blendmarks-1)
+	//is set for a SHADER_SORT_BLEND world batch; the hl2 plugin's VBSP_EMIT_SURF then appends that batch to blendlog in walk
+	//order, front to back (Surf_BlendNote). The engine owns both and each view's range; blendlogoverflow abandons the view's
+	//log. APPEND-ONLY; the plugin writes them only on an exe answering plugmodeltail2307_name.
+	unsigned char	*blendmark;
+	struct batch_s	**blendlog;
+	unsigned int	blendmarks, numblendlog, maxblendlog;
+	qboolean		blendlogoverflow;
 } model_t;
+
+#ifndef SERVERONLY
+typedef struct { vec3_t mins, maxs; } contactbounds_t;
+const contactbounds_t *Mod_ContactBounds(const model_t *mod);
+#endif
+
+//FTESurf Patch 1911: a world batch about to take its first mesh of this view; lists it once per top-level view.
+//FTESurf Patch 2146: keyed by ebobatch, which the engine numbers 0..maxchainbatches-1 (Surf_ChainPrepare). It was keyed by
+//sortsequence, which a lightmap split copies into the new batch (Mod_Batches_SplitLightmaps' `*nb = *batch`), so of a parent
+//and child filled in one view only the first was listed: the other kept its meshes past the pop and grew every frame up to
+//its guard (stale surfaces through walls, real ones dropped: Patch 1926).  chainmarks stays 0 for a plugin with the old
+//inline, whose notes then overflow (whole walks); a new plugin on an older engine sees ebobatch -1 and overflows too.
+static inline void Surf_ChainNote(model_t *m, struct batch_s *b)
+{
+	unsigned int k = b->user.bmodel.ebobatch;
+	if (k >= m->maxchainbatches)
+		m->chainoverflow = qtrue;	//not a world batch Mod_Batches made: whole walks this frame (qtrue: C++ plugins include this)
+	else if (m->chainmark[k] != m->chaingen)
+	{
+		m->chainmark[k] = m->chaingen;
+		if (m->numchainbatches < m->maxchainbatches)
+			m->chainbatches[m->numchainbatches++] = b;
+		else
+			m->chainoverflow = qtrue;
+	}
+}
+
+//FTESurf Patch 2856: a view's see-through draws, back to front (client/r_blendtree.h)
+enum {BLENDORDER_BLEND, BLENDORDER_ADDITIVE, BLENDORDER_NEAREST,	//an entity's batch, as it stands in that sort's list
+	BLENDORDER_WORLD, BLENDORDER_GLASS};	//a batch of its own; and one of Refract glass
+typedef struct blendorder_s
+{
+	unsigned int count;
+	struct batch_s **list;	//NULL at the end
+	unsigned char *kind;
+	unsigned char *copy;	//1: takes a new screen copy. 2: and all drawn from it to the next copy is inside rect
+	int (*rect)[4];	//left, top, right, bottom in the view's framebuffer pixels
+} blendorder_t;
+blendorder_t *Surf_BlendOrder(struct batch_s **world, struct batch_s **things, struct batch_s ***ordered);
+void Surf_BlendOrderFree(blendorder_t *o);
+void Surf_BlendKeepMesh(struct batch_s *batch);
+
+//FTESurf Patch 2307: a world batch just given a mesh by the walk; logged when it is a blended one (see model_t.blendmark).
+static inline void Surf_BlendNote(model_t *m, struct batch_s *b)
+{
+	unsigned int k = b->user.bmodel.ebobatch;
+	if (k < m->blendmarks && m->blendmark[k])
+	{
+		if (m->numblendlog < m->maxblendlog)
+			m->blendlog[m->numblendlog++] = b;
+		else
+			m->blendlogoverflow = qtrue;
+	}
+}
 
 #define MDLF_EMITREPLACE     0x0001 // particle effect engulphs model (don't draw)
 #define MDLF_EMITFORWARDS    0x0002
@@ -1191,6 +1328,15 @@ typedef struct model_s
 #define MDLF_EZQUAKEFBCHEAT  0x0400 // this is a blatent cheat, one that can disadvantage us fairly significantly if we don't support it.
 #define MDLF_NOLERP		     0x0800 // doesn't lerp, ever. for dodgy models that don't scale to nothingness before jumping.
 #define MDLF_RECALCULATERAIN 0x1000 // particles changed, recalculate any sky polys
+#define MDLF_SOURCEBSP      0x2000 // Patch 538: VBSP-only water appearance (fg_new also includes CoD/Doom).
+#define MDLF_SOURCEPITCH    0x4000 // Patch 1027: a Source studio model, drawn with Source's pitch (cl_ents.c)
+#define MDLF_SOURCEHDR      0x10000 // Patch 1764: a Source map drawn with its HDR lighting (r_autoexposure applies only here)
+#define MDLF_SOURCEWIDEMEMO 0x200000 // P2669: world has the large exact model-light memo for baseline warming
+#define MDLF_SOURCEHASHDR   0x100000 // Patch 2403: HDR lighting exists, even if hl2_favour_ldr selects LDR
+#define MDLF_SOURCELOD      0x20000 // Patch 1810: a Source studio model whose surfaces' mindist/maxdist are VTX switch points
+#define MDLF_GOLDSRCBSP     0x40000 // BSP30 on disk; fg_halflife can also be inferred for Quake BSPs
+#define MDLF_LMPADDED       0x8000 // Patch 1275: its lightmap blocks have the border bicubic sampling needs (Surf_NewMap tells the shaders)
+#define MDLF_QUAKELMPSKIN   0x80000 // Patch 2294: an MD5 skinned from the Quake remaster's 8-bit .lmp beside it (r_quake_nearest)
 
 //============================================================================
 #endif	// __MODEL__

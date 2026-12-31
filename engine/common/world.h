@@ -191,6 +191,7 @@ typedef struct
 	void (QDECL *RemoveFromEntity)(struct world_s *world, wedict_t *ed);
 	qboolean (QDECL *RagMatrixToBody)(rbebody_t *bodyptr, float *mat);
 	qboolean (QDECL *RagCreateBody)(struct world_s *world, rbebody_t *bodyptr, rbebodyinfo_t *bodyinfo, float *mat, wedict_t *ent);
+	// Ragdoll transforms are row-major 3x4 (12 floats), even on a missing handle.
 	void (QDECL *RagMatrixFromJoint)(rbejoint_t *joint, rbejointinfo_t *info, float *mat);
 	void (QDECL *RagMatrixFromBody)(struct world_s *world, rbebody_t *bodyptr, float *mat);
 	void (QDECL *RagEnableJoint)(rbejoint_t *joint, qboolean enabled);
@@ -204,6 +205,14 @@ typedef struct
 	//nettest: seed a ragdoll limb's velocity AFTER rag_instanciate's re-pose loop (RagMatrixToBody zeros it).
 	//Appended at struct end so existing member offsets don't shift (ABI-safe). May be NULL (guard at call site).
 	void (QDECL *RagSetBodyVelocity)(struct world_s *world, rbebody_t *bodyptr, vec3_t linvel, vec3_t avel);
+	//FTESurf Patch 2273: sleep or wake a ragdoll body (Box3D sleeps its whole contact island). Appended; may be NULL.
+	void (QDECL *RagSetBodyAwake)(struct world_s *world, rbebody_t *bodyptr, qboolean awake);
+	//FTESurf Patch 2279: make a ragdoll body static (still collides, never moves or wakes). Appended; may be NULL.
+	void (QDECL *RagSetBodyStatic)(struct world_s *world, rbebody_t *bodyptr);
+	//FTESurf Patch 2281: step ragdoll bodies off the main thread. Appended; all three or none may be NULL.
+	int (QDECL *RagStepMode)(struct world_s *world);	//0 = entity bodies or queued commands (use RunFrame), 1 = bodies only, 2 = nothing to step
+	void (QDECL *RagStepPrepare)(struct world_s *world, double frametime, int steps, double gravity);	//main thread, before a batch
+	void (QDECL *RagStep)(struct world_s *world, double frametime);	//any one thread, while nothing else touches the world
 } rigidbodyengine_t;
 #endif
 
@@ -359,6 +368,13 @@ extern int World_AreaEdicts (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **li
 
 #ifdef USEAREAGRID
 void World_TouchAllLinks (world_t *w, wedict_t *ent);
+wedict_t *World_TriggerAt (world_t *w, wedict_t *ent, vec3_t org, vec3_t mins, vec3_t maxs, qboolean anytrigger);	//FTESurf Patch 1443
+int World_AreaEdictsLocal (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **list, int maxcount, int areatype);	//FTESurf Patch 1467
+wedict_t *World_TriggerAtLocal (world_t *w, wedict_t *ent, vec3_t org, vec3_t mins, vec3_t maxs, qboolean anytrigger, qboolean (*loaded)(world_t *w, int modelindex));	//FTESurf Patch 1467
+int World_TriggerTouches (world_t *w, wedict_t *ent, wedict_t *touch, vec3_t org, vec3_t mins, vec3_t maxs, qboolean anytrigger, qboolean (*loaded)(world_t *w, int modelindex));	//FTESurf Patch 1572
+void World_InitThreadBoxHull (void);	//FTESurf Patch 1467
+size_t World_ThreadStateSize (void);	//FTESurf Patch 1467: world.c's box hull, for a worker's own
+void World_ThreadState (void *state);	//NULL: the main one
 extern size_t areagridsequence;
 #else
 void World_TouchLinks (world_t *w, wedict_t *ent, areanode_t *node);
@@ -416,9 +432,17 @@ qboolean World_GetEntGravityAxis(wedict_t *ent, vec3_t axis[3]);
 void WPhys_Init(void);
 void World_Physics_Frame(world_t *w);
 void SV_SetMoveVars(void);
+void SV_SetSourceMoveVars(void);	//FTESurf: the Source movement's parameters, refreshed per-command
+void SV_ReportMoveVars(void);		//FTESurf: the once-per-map-load movement banner (Patch 133)
+void SV_LockMovementVars(void);		//FTESurf: restore the locked movement ruleset (Patch 170)
+void SV_HookMovementLock(void);		//FTESurf: arm the lock's per-cvar callbacks (Patch 170)
+void SV_PublishRuleset(void);		//FTESurf: write the *ruleset serverinfo key, the half of the lock predicate QC cannot derive (Patch 313)
+void SV_ApplyGamemode(const char *mapname);	//FTESurf: pick this map's ruleset (Patch 224)
+void SV_Movement_f(void);			//FTESurf: the `movement` console handle (Patch 224)
 void WPhys_RunNewmis (world_t *w);
 qboolean SV_Physics (void);
 void WPhys_CheckVelocity (world_t *w, wedict_t *ent);
+void WPhys_CheckNoclipVelocity (world_t *w, wedict_t *ent);
 trace_t WPhys_Trace_Toss (world_t *w, wedict_t *ent, wedict_t *ignore);
 void SV_ProgStartFrame (void);
 void WPhys_RunEntity (world_t *w, wedict_t *ent);

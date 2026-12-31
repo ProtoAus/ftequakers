@@ -1478,6 +1478,12 @@ void FPS_Preset_f (void)
 	int i;
 	qboolean doreload = true;
 
+	if (Cmd_IsInsecure())
+	{	//FTESurf: a preset restarts the filesystem and the renderer and saves settings: the player's (or manifest's) choice
+		Con_Printf("%s is not available to servers or csqc\n", Cmd_Argv(0));
+		return;
+	}
+
 	if (!*arg)
 	{
 		M_Menu_Preset_f();
@@ -3028,12 +3034,23 @@ void M_Menu_Video_f (void)
 	};
 #else
 	extern cvar_t vid_fullscreen;
-	static const char *fullscreenopts[] = {
+	//FTESurf Patch 268: the labels follow vid_fullscreen_order, because the VALUES
+	//are what the cvar stores and only their meaning moved.  Getting this wrong
+	//would leave the menu quietly selecting exclusive when you picked borderless.
+	extern cvar_t vid_fullscreen_order;
+	static const char *fullscreenopts_upstream[] = {
 		"Windowed",
 		"Fullscreen",
 		"Borderless Windowed",
 		NULL
 	};
+	static const char *fullscreenopts_ftesurf[] = {
+		"Windowed",
+		"Borderless Windowed",
+		"Fullscreen",
+		NULL
+	};
+	const char **fullscreenopts = vid_fullscreen_order.ival?fullscreenopts_ftesurf:fullscreenopts_upstream;
 	static const char *fullscreenvalues[] = {"0", "1", "2", NULL};
 #endif
 	extern cvar_t vid_renderer;
@@ -4350,7 +4367,7 @@ static qboolean M_ModelViewerKey(struct menucustom_s *c, struct emenu_s *m, int 
 	else if (key == K_SPACE)
 	{
 		if (*mods->shaderfile)
-			Cbuf_AddText(va("\nedit %s\n", mods->shaderfile), RESTRICT_LOCAL);
+			Cbuf_AddOutsideArg("edit", mods->shaderfile, true, RESTRICT_LOCAL);	//FTESurf P1971: a file's name
 		return true;
 	}
 	else

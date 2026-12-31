@@ -43,6 +43,23 @@ static int demopreparsedbytes;	//number of bytes within the valid buffer that ha
 qboolean disablepreparse;
 qboolean endofdemo;
 
+// P2330: native demos have no common duration index. Count only bytes actually
+// consumed, not read-ahead (which can cover an entire short demo).
+static qofs_t demo_filelength;
+double CL_DemoFileFraction(void)
+{
+	vfsfile_t *file = cls.demoinfile;
+	qofs_t pos;
+	if (!file || file->seekstyle != SS_SEEKABLE || !file->Tell || !file->GetLen)
+		return -1;
+	if (!demo_filelength)
+		demo_filelength = VFS_GETLEN(file);
+	pos = VFS_TELL(file);
+	if (!demo_filelength || demo_filelength == (qofs_t)-1 || pos > demo_filelength || pos < (qofs_t)demobuffersize)
+		return -1;
+	return (pos - demobuffersize) / (double)demo_filelength;
+}
+
 #define BUFFERTIME 0.5
 /*
 ==============================================================================
@@ -1175,6 +1192,8 @@ void CL_RecordMap_f (void)
 	char mapname[MAX_QPATH];
 	char demoext[8];
 
+	if (Cmd_IsInsecure())
+		return;	//only the local user starts a game
 	if (Cmd_Argc() < 3)
 	{
 		Con_Printf("%s: demoname mapname\n", Cmd_Argv(0));
@@ -1184,6 +1203,8 @@ void CL_RecordMap_f (void)
 	Q_strncpyz(mapname, Cmd_Argv(2), sizeof(mapname));
 	CL_Disconnect_f();
 
+	FS_AutoMountForMap(mapname);	//FTESurf Patch 1656: SV_Map_f does this for `map`; this load skips it
+	COM_FlushFSCache(false, true);
 	SV_SpawnServer (mapname, NULL, false, false, 0);
 	if (!sv.state)
 		return;
@@ -1275,7 +1296,7 @@ static void CLQW_RecordServerData(sizebuf_t *buf, int *seq)
 	}
 	MSG_WriteLong (buf, PROTOCOL_VERSION_QW);
 	MSG_WriteLong (buf, cl.servercount);
-	MSG_WriteString (buf, gamedirfile);
+	MSG_WriteString (buf, FS_GamedirWireName(gamedirfile));	//FTESurf P1593: older engines mount what this names
 
 	if (cls.fteprotocolextensions2 & PEXT2_MAXPLAYERS)
 	{
@@ -1436,7 +1457,7 @@ void CLNQ_WriteServerData(sizebuf_t *buf)	//for demo recording
 		MSG_WriteLong (buf, protfl);
 
 	if (cls.fteprotocolextensions2 & PEXT2_PREDINFO)
-		MSG_WriteString(buf, FS_GetGamedir(true));
+		MSG_WriteString(buf, FS_GamedirWireName(FS_GetGamedir(true)));	//FTESurf P1593
 	MSG_WriteByte (buf, cl.allocated_client_slots);
 	MSG_WriteByte (buf, cl.deathmatch?GAME_DEATHMATCH:GAME_COOP);
 	MSG_WriteString (buf, cl.levelname);
@@ -1788,6 +1809,7 @@ void CL_Record_f (void)
 {
 	int		c;
 	char	name[MAX_OSPATH];
+	char	autoname[MAX_OSPATH];
 	sizebuf_t	buf;
 	qbyte	buf_data[MAX_OVERALLMSGLEN];
 	int n, i;
@@ -1847,7 +1869,8 @@ void CL_Record_f (void)
 	}
 	else
 	{	//automagically generate a name
-		fname = TP_GenerateDemoName();
+		Q_strncpyz(autoname, TP_GenerateDemoName(), sizeof(autoname));	//a va() string: the file lookups below reuse those
+		fname = autoname;
 	}
 
 	while((p = strstr(fname, "..")))
@@ -2335,8 +2358,11 @@ void CL_PlayDemo_f (void)
 	demoname = Cmd_Argv(1);
 	if (*demoname == '#')
 	{
-		if (Cmd_FromGamecode())
+		if (Cmd_IsInsecure())	//FTESurf: a system path is for the player's own console, not csprogs' localcmd (30) either
+		{
+			Con_Printf("%s: system paths may not be used from gamecode\n", Cmd_Argv(0));
 			return;
+		}
 		CL_PlayDemo(demoname+1, true);
 	}
 	else
@@ -2391,6 +2417,7 @@ void CL_PlayDemoStream(vfsfile_t *file, char *filename, qboolean issyspath, int 
 // open the demo file
 //
 	cls.demoinfile = file;
+	demo_filelength = 0;
 	if (!cls.demoinfile)
 	{
 		Con_Printf ("ERROR: couldn't open \"%s\".\n", filename);
@@ -2759,7 +2786,7 @@ void CL_ParseQTVDescriptor(vfsfile_t *f, const char *name)
 			s = buffer+7;
 			while(*s && *s <= ' ')
 				s++;
-			Cbuf_AddText(va("qtvplay \"%s\"\n", s), Cmd_ExecLevel);
+			Cbuf_AddOutsideArg("qtvplay", s, false, Cmd_ExecLevel);	//FTESurf P1971: the file's text
 			break;
 		}
 		if (!strncmp(buffer, "Connect=", 8) || !strncmp(buffer, "Connect:", 8))
@@ -2774,7 +2801,7 @@ void CL_ParseQTVDescriptor(vfsfile_t *f, const char *name)
 			s = buffer+8;
 			while(*s && *s <= ' ')
 				s++;
-			Cbuf_AddText(va("connect \"%s\"\n", s), Cmd_ExecLevel);
+			Cbuf_AddOutsideArg("connect", s, false, Cmd_ExecLevel);	//FTESurf P1971: the file's text
 			break;
 		}
 		if (!strncmp(buffer, "Join=", 5) || !strncmp(buffer, "Join:", 5))
@@ -2789,7 +2816,7 @@ void CL_ParseQTVDescriptor(vfsfile_t *f, const char *name)
 			s = buffer+5;
 			while(*s && *s <= ' ')
 				s++;
-			Cbuf_AddText(va("join \"%s\"\n", s), Cmd_ExecLevel);
+			Cbuf_AddOutsideArg("join", s, false, Cmd_ExecLevel);	//FTESurf P1971: the file's text
 			break;
 		}
 		if (!strncmp(buffer, "Observe=", 8) || !strncmp(buffer, "Observe:", 8))
@@ -2804,7 +2831,7 @@ void CL_ParseQTVDescriptor(vfsfile_t *f, const char *name)
 			s = buffer+8;
 			while(*s && *s <= ' ')
 				s++;
-			Cbuf_AddText(va("observe \"%s\"\n", s), Cmd_ExecLevel);
+			Cbuf_AddOutsideArg("observe", s, false, Cmd_ExecLevel);	//FTESurf P1971: the file's text
 			break;
 		}
 	}
@@ -3047,8 +3074,9 @@ fail:
 						MC_AddPicture(sourcesmenu, 16, 4, 32, 144, "gfx/qplaque.lmp");
 						MC_AddCenterPicture(sourcesmenu, 4, 24, "gfx/p_option.lmp");
 					}
-					if (init_numplayers == true && init_numviewers == true)
-						MC_AddConsoleCommand(sourcesmenu, 42, 170, (sourcenum++)*8 + 32, va("%s (p%i, v%i)", *srchost?srchost:streamid, numplayers, numviewers), va("qtvplay %s@%s\n", streamid, qtv->hostname));
+					//FTESurf P1971: the proxy names its streams, and the button runs as typed
+					if (init_numplayers == true && init_numviewers == true && strlen(streamid) < 1024 && Cmd_OutsideTextSafe(va("%s@%s", streamid, qtv->hostname), false))
+						MC_AddConsoleCommand(sourcesmenu, 42, 170, (sourcenum++)*8 + 32, va("%s (p%i, v%i)", *srchost?srchost:streamid, numplayers, numviewers), va("qtvplay \"%s@%s\"\n", streamid, qtv->hostname));
 					//else
 					//	FIXME: add error message here
 #else
@@ -3228,6 +3256,8 @@ void CL_QTVPlay_Establish (const char *host, const char *password, const char *c
 
 void CL_QTVPlay_f (void)
 {
+	if (Cmd_IsInsecure())
+		return;	//the local user's
 	char *host;
 	const char *password;
 	char *streamid;
@@ -3281,11 +3311,15 @@ void CL_QTVPlay_f (void)
 
 void CL_QTVList_f (void)
 {
+	if (Cmd_IsInsecure())
+		return;	//the local user's
 	CL_QTVPlay_Establish(Cmd_Argv(1), Cmd_Argv(2), "SOURCELIST\n");
 }
 
 void CL_QTVDemos_f (void)
 {
+	if (Cmd_IsInsecure())
+		return;	//the local user's
 	CL_QTVPlay_Establish(Cmd_Argv(1), Cmd_Argv(2), "DEMOLIST\n");
 }
 

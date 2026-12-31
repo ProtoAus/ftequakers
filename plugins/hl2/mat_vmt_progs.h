@@ -5,7 +5,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 
 #ifdef GLQUAKE
 {QR_OPENGL, 110, "vmt/lightmapped",
-"!!ver 110\n"
+"!!ver 110 150\n"
 "!!permu FOG\n"
 "!!permu BUMP\n"
 "!!permu LIGHTSTYLED\n"
@@ -18,6 +18,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!samps =LIGHTSTYLED lightmap1 lightmap2 lightmap3\n"
 
 "!!samps =BUMP normalmap\n"
+"!!samps =DELUXE deluxemap\n"
 "!!samps =FULLBRIGHT fullbright\n"
 
 // envmaps only
@@ -25,7 +26,24 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 
 "!!permu FAKESHADOWS\n"
 "!!cvardf r_glsl_pcf\n"
+"!!cvardf r_lightmap_bicubic_world=0\n"
+"!!cvarf r_renderscale\n"
 "!!samps =FAKESHADOWS shadowmap\n"
+"!!samps sunvis\n"
+"!!cvar3f r_shadows_color=0.5 0.5 0.5\n"
+"!!cvar3f r_shadows_sunfloor=0 0 0\n"
+"!!cvar3f r_shadows_sunlm=0 0 0\n"
+"!!cvarf hl2_sungate=8\n"
+"!!cvar3f r_shadows_sundir=0 0 -1\n"
+"!!cvarf gl_overbright\n"
+"!!cvarf r_autoexposure_sky=1\n"
+"!!cvarf r_lightmap=0\n"
+"!!cvarf hl2_envmap_unbuilt=0.25\n"
+"!!cvarf hl2_cubemaps_unbuilt=0\n"
+"!!cvarf r_shadows_bias=0.5\n"
+"!!cvarf r_shadows_worldbias=0\n"
+"!!cvarf r_snowcover=0\n"
+"!!cvar3f r_snowcover_slope=0.73 0.78\n"
 
 "#ifndef ENVTINT\n"
 "#define ENVTINT 1.0,1.0,1.0\n"
@@ -35,18 +53,107 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#define ENVSAT 1.0,1.0,1.0\n"
 "#endif\n"
 
+//FTESurf Patch 268 B: $envmapcontrast; 0.0, no contrast, is what a material without the key gets.
+"#ifndef ENVCONTRAST\n"
+"#define ENVCONTRAST 0.0\n"
+"#endif\n"
+
 "#include \"sys/defs.h\"\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+"varying vec3 rayOrigin;\n"
+"#endif\n"
+
+"#if !defined(NOSNOW) && !defined(ADDITIVE)\n"
+"#define SNOWCOVER //FTESurf Patch 2287: floor snow, r_snowcover (mat_vmt.c sets NOSNOW on decals and see-through materials)\n"
+"#endif\n"
+
+//ftesurf (P187): $alpha as a compile-time constant.  e_colourident cannot carry
+//it -- that is the entity's alpha, one value per entity -- and these materials
+//emit a top-level `program` with no pass, so `alphagen const` has nowhere to
+//go.  Applied LAST, after any envmap block, because $basealphaenvmapmask reads
+//the texture's own alpha and not the material's opacity.
+"#ifndef ALPHA\n"
+"#define ALPHA 1.0\n"
+"#endif\n"
+
+
+//ftesurf (P189): the TextureScroll proxy, as a constant velocity in texture
+//units per second.  Same idiom as defaultwall.glsl's FLOWV.
+"#ifndef SCROLL\n"
+"#define SCROLL 0.0,0.0\n"
+"#endif\n"
+
+
+//ftesurf (P251): $seamless_scale -- a picture laid on from three sides.
+//
+//The material stops using its UVs at all and projects the base texture three
+//times, down each world axis, blending by the surface normal.  That is what lets
+//a mapper drape one cliff texture over a displacement without a seam anywhere.
+//
+//surf_three_sides (P3044, sys/surf_surfaces.h) reads and blends the three.  Which coordinate pair goes with which
+//axis is fixed by the existing maps: zy, xz, xy.  Getting that wrong is invisible on a wall facing an axis and only
+//shows up on a slope, which is the only place this material type is ever used.
+//
+//WORLD space, via m_model, not model space: a brush entity's texture stays put when the brush moves rather than
+//travelling with it.  On the world model m_model is identity and the multiply folds away.
+//
+//$vertexcolor still counts on these materials (the VERTEXCOL multiply below).
+//
+//Declared inside the guard: every lightmapped world surface in the game compiles
+//this file, and an unguarded pair of varyings would spend two interpolators and a
+//matrix multiply on all of them to carry something only four maps ask for.
+"#ifdef SEAMLESS\n"
+"varying vec3 seam_c; //world position * $seamless_scale\n"
+"varying vec3 seam_n; //world normal: how much of each of the three\n"
+"#endif\n"
+
+
+//ftesurf (P188): $color / $color2, the per-material tint.  Source multiplies the
+//albedo by it; e_colourident cannot carry it because that is the entity's
+//colormod, one value for a whole entity, and this is per-material.  Not clamped
+//-- values above 1 are authored deliberately.
+"#ifndef COLOR\n"
+"#define COLOR 1.0,1.0,1.0\n"
+"#endif\n"
+
 
 "varying vec2 tex_c;\n"
+"#ifdef SNOWCOVER\n"
+"varying vec4 snoww; //world position, world normal's z\n"
+"#endif\n"
+
+//ftesurf (P232): $vertexcolor / $vertexalpha.  Declared INSIDE the guard, not
+//unconditionally, because this shader draws every lightmapped world surface in the
+//game and only a displacement painted by the mapper has anything to say here -- an
+//always-on varying would spend an interpolator on all of them to carry white.
+"#if defined(VERTEXCOL) || defined(VERTEXALPHA)\n"
+"varying vec4 vex_color;\n"
+"#endif\n"
 
 "varying vec2 lm0;\n"
+
+//FTESurf Patch 2171: Strata's specular-only lights summed here, as vertexlit.glsl sums them (the same terms), instead of in
+//light passes.  gl_backend.c GLBE_BindLamps sets e_lampfill only for an opaque main-view draw of the world.
+"#if __VERSION__ >= 140 && !defined(GL_ES) && !defined(BUMP) //GLSL ES 3.00 has no samplerBuffer\n"
+"#define FILLW\n"
+"varying vec3 fillw_w, fillw_n;\n"
+"#ifdef FRAGMENT_SHADER\n"
+"uniform samplerBuffer s_lamptable; //four texels a light from e_lampfill.x (GLBE_PrepareLamps, Patch 2189)\n"
+"uniform vec4 e_lampfill; //first texel, count, how many of those reach the world (all, for the world)\n"
+"#endif\n"
+"#endif\n"
 
 "#ifdef LIGHTSTYLED\n"
 "varying vec2 lm1, lm2, lm3;\n"
 "#endif\n"
 
 "#ifdef FAKESHADOWS\n"
+"varying vec3 shsunt; //FTESurf Patch 1781: toward the sun in the surface's (s, t, n)\n"
+"uniform vec3 cvar_r_shadows_sundir; //the sun VRAD baked with (the plugin's; shadow_control may aim the shadows elsewhere)\n"
 "varying vec4 vtexprojcoord;\n"
+"#ifdef FAKESHADOWS_CASCADE\n"
+"varying vec3 shwpos; //FTESurf Patch 1762: world position for the sun cascades (sys/pcf.h CascadeShadowFilter)\n"
+"#endif\n"
 "#endif\n"
 
 /* CUBEMAPS ONLY */
@@ -69,8 +176,30 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "void main ()\n"
 "{\n"
 "lightmapped_init();\n"
-"tex_c = v_texcoord;\n"
+"tex_c = v_texcoord + e_time * vec2(SCROLL);\n"
 "gl_Position = ftetransform();\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+"rayOrigin = (m_model * vec4(v_position.xyz, 1.0)).xyz;\n"
+"#endif\n"
+"#ifdef SNOWCOVER\n"
+"{ //FTESurf Patch 2287: world position and normal's z (a decal's scene tris have no normal: 0, no snow)\n"
+"vec3 sn = (m_model * vec4(v_normal, 0.0)).xyz;\n"
+"float sl = dot(sn, sn);\n"
+"snoww = vec4((m_model * vec4(v_position.xyz, 1.0)).xyz, sl > 0.0 ? sn.z * inversesqrt(sl) : 0.0);\n"
+"}\n"
+"#endif\n"
+"#ifdef FILLW\n"
+"fillw_w = (m_model * vec4(v_position.xyz, 1.0)).xyz;\n"
+"fillw_n = (m_model * vec4(v_normal, 0.0)).xyz;\n"
+"#endif\n"
+"#if defined(VERTEXCOL) || defined(VERTEXALPHA)\n"
+"vex_color = v_colour;\n"
+"#endif\n"
+
+"#ifdef SEAMLESS\n"
+"seam_c = (m_model * vec4(v_position.xyz, 1.0)).xyz * float(SEAMLESS);\n"
+"seam_n = (m_model * vec4(v_normal, 0.0)).xyz;\n"
+"#endif\n"
 
 /* CUBEMAPS ONLY */
 "#ifdef REFLECTCUBEMASK\n"
@@ -84,26 +213,112 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 
 "#ifdef FAKESHADOWS\n"
 "vtexprojcoord = (l_cubematrix*vec4(v_position.xyz, 1.0));\n"
+"#ifdef FAKESHADOWS_CASCADE\n"
+"shwpos = (m_model*vec4(v_position.xyz, 1.0)).xyz;\n"
+"#endif\n"
+"{\n"
+"vec3 tosun = -cvar_r_shadows_sundir;\n"
+"shsunt = vec3(dot(tosun, (m_model*vec4(v_svector, 0.0)).xyz), dot(tosun, (m_model*vec4(v_tvector, 0.0)).xyz),\n"
+"dot(tosun, (m_model*vec4(v_normal, 0.0)).xyz));\n"
+"}\n"
 "#endif\n"
 "}\n"
 "#endif\n"
 
 "#ifdef FRAGMENT_SHADER\n"
+"uniform float cvar_r_renderscale;\n"
 "#include \"sys/fog.h\"\n"
 
 "#ifdef FAKESHADOWS\n"
+//FTESurf Patch 1918: a world face takes r_shadows_worldbias, not the models' r_shadows_bias (sys/pcf.h)
+"uniform float cvar_r_shadows_bias;\n"
+"uniform float cvar_r_shadows_worldbias;\n"
+"#define CASCADE_ZUNBIAS (cvar_r_shadows_bias - cvar_r_shadows_worldbias)\n"
 "#include \"sys/pcf.h\"\n"
 "#endif\n"
 
-"#ifdef LIGHTSTYLED\n"
-"#define LIGHTMAP0 texture2D(s_lightmap0, lm0).rgb\n"
-"#define LIGHTMAP1 texture2D(s_lightmap1, lm1).rgb\n"
-"#define LIGHTMAP2 texture2D(s_lightmap2, lm2).rgb\n"
-"#define LIGHTMAP3 texture2D(s_lightmap3, lm3).rgb\n"
+//FTESurf Patch 1275: a cubic B-spline over the lightmap in four bilinear taps, as HL2's 20th-anniversary
+//update filters it. Each face's block has a one-texel copy of its edge around it (r_surf.c SURF_LMPAD).
+"#if r_lightmap_bicubic_world\n"
+"vec3 lm_bicubic(sampler2D s, vec2 c)\n"
+"{\n"
+"vec2 p = c * e_lmsize.xy - 0.5;\n"
+"vec2 f = fract(p);\n"
+"vec2 f2 = f * f, f3 = f2 * f;\n"
+"vec2 w0 = (1.0 - 3.0*f + 3.0*f2 - f3) / 6.0;\n"
+"vec2 w1 = (4.0 - 6.0*f2 + 3.0*f3) / 6.0;\n"
+"vec2 w3 = f3 / 6.0;\n"
+"vec2 g0 = w0 + w1, g1 = 1.0 - g0;\n"
+"vec2 b = p - f + 0.5;\n"
+"vec2 h0 = (b - 1.0 + w1 / g0) * e_lmsize.zw, h1 = (b + 1.0 + w3 / g1) * e_lmsize.zw;\n"
+"return g0.y * (g0.x * texture2D(s, h0).rgb + g1.x * texture2D(s, vec2(h1.x, h0.y)).rgb) +\n"
+"g1.y * (g0.x * texture2D(s, vec2(h0.x, h1.y)).rgb + g1.x * texture2D(s, h1).rgb);\n"
+"}\n"
+"#define LMSAMPLE(s,c) lm_bicubic(s, c)\n"
 "#else\n"
-"#define LIGHTMAP texture2D(s_lightmap, lm0).rgb \n"
+"#define LMSAMPLE(s,c) texture2D(s, c).rgb\n"
+"#endif\n"
+"#ifdef LIGHTSTYLED\n"
+"#define LIGHTMAP0 LMSAMPLE(s_lightmap0, lm0)\n"
+"#define LIGHTMAP1 LMSAMPLE(s_lightmap1, lm1)\n"
+"#define LIGHTMAP2 LMSAMPLE(s_lightmap2, lm2)\n"
+"#define LIGHTMAP3 LMSAMPLE(s_lightmap3, lm3)\n"
+"#else\n"
+"#define LIGHTMAP LMSAMPLE(s_lightmap, lm0)\n"
 "#endif\n"
 
+"#ifdef FAKESHADOWS\n"
+"uniform vec3 cvar_r_shadows_color;  //FTESurf Patch 1732\n"
+"uniform vec3 cvar_r_shadows_sunfloor;\n"
+"#endif\n"
+"uniform vec3 cvar_r_shadows_sunlm;  //FTESurf Patch 1781\n"
+"uniform float cvar_hl2_sungate; //FTESurf Patch 1813\n"
+"#if defined(FAKESHADOWS) && defined(FAKESHADOWS_CASCADE) && FAKESHADOWS_COUNT > 1\n"
+//FTESurf Patch 1813: the least lit of 8 taps r texels out in the tightest cascade holding the pixel (1: no cascade shadow
+//near). A cascade's leak at a contact edge is a thin strip beside its own shadow; VRAD's unlit luxels are not
+"float CascadeShadowNear(sampler2DShadow smap, vec3 wpos, float r)\n"
+"{\n"
+"for (int i = 0; i < FAKESHADOWS_SUNCELLS; i++)\n"
+"{\n"
+"vec4 cp = l_fakeshadowworld[i] * vec4(wpos, 1.0);\n"
+"vec3 c = (cp.xyz/cp.w + vec3(1.0)) * 0.5;\n"
+"float e = max(max(abs(c.x-0.5), abs(c.y-0.5)), abs(c.z-0.5));\n"
+"if (e < 0.47 || (i == FAKESHADOWS_SUNCELLS-1 && e < 0.5))\n"
+"{\n"
+"vec3 sc = vec3(l_fakeshadowcell[i].xy + c.xy*l_fakeshadowcell[i].zw, c.z);\n"
+"return min(min(min(cascsamp(-r,-r), cascsamp(r,-r)), min(cascsamp(-r,r), cascsamp(r,r))),\n"
+"min(min(cascsamp(0.0,-r), cascsamp(0.0,r)), min(cascsamp(-r,0.0), cascsamp(r,0.0))));\n"
+"}\n"
+"}\n"
+"return 1.0;\n"
+"}\n"
+"#endif\n"
+"uniform float cvar_gl_overbright;\n"
+"uniform float cvar_r_autoexposure_sky; //FTESurf Patch 1811: Source exposes the envmap with the rest of the pixel\n"
+//FTESurf Patch 2329 (Lex, 14 Dec: "a cvar for lightmap ... the world in a solid white texture with the lightmap
+//drawn on it, and also in point filtering mode ... r_lightmap 0/1/2 did nothing"): r_lightmap 1 = white surfaces
+//under their lightmap (the engine's own r_lightmap shader never reaches a Source material), 2 = the same with each
+//lightmap texel drawn as a block (snapped to texel centres with e_lmsize, as the bicubic filter reads it).
+"uniform float cvar_r_lightmap;\n"
+"vec2 lmview_c(vec2 c)\n"
+"{\n"
+"return (cvar_r_lightmap > 1.5) ? (floor(c * e_lmsize.xy) + 0.5) * e_lmsize.zw : c;\n"
+"}\n"
+"vec3 lightmap_view()\n"
+"{\n"
+"#ifdef LIGHTSTYLED\n"
+"return texture2D(s_lightmap0, lmview_c(lm0)).rgb * e_lmscale[0].rgb + texture2D(s_lightmap1, lmview_c(lm1)).rgb * e_lmscale[1].rgb +\n"
+"texture2D(s_lightmap2, lmview_c(lm2)).rgb * e_lmscale[2].rgb + texture2D(s_lightmap3, lmview_c(lm3)).rgb * e_lmscale[3].rgb;\n"
+"#else\n"
+"return texture2D(s_lightmap, lmview_c(lm0)).rgb * e_lmscale.rgb;\n"
+"#endif\n"
+"}\n"
+"uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt; //FTESurf Patch 2320\n"
+"#ifdef ENVDEFAULT //FTESurf Patch 2320: a build-dependent cube (env_cubemap / vbsp's c*_*_* / cubemapdefault) on a map that never built one\n"
+"#define ENVBUILT mix(1.0, cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt)\n"
+"#else\n"
+"#define ENVBUILT 1.0\n"
+"#endif\n"
 "vec3 lightmap_fragment()\n"
 "{\n"
 "vec3 lightmaps;\n"
@@ -118,43 +333,542 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 "return lightmaps;\n"
 "}\n"
+"#ifdef LDRLIGHT\n"
+//FTESurf Patch 2883 (Lex: surf_anubis "a bit dark compared to momentum mod"): a map with no HDR light, lit as Source
+//lights it. The light is kept as half its 1/2.2 power in a byte, read back through the sRGB curve, scaled by 2^2.2
+//and multiplied in linear light: about a tenth more light in the dark, none in the bright. k: the light's display scale.
+"vec3 ldr_lit(vec3 tex, vec3 lmv, vec3 k, float bump)\n"
+"{\n"
+"vec3 l = max(lmv, vec3(0.0)) / k, t = max(tex, vec3(0.0));\n"
+"l = mix(l / 12.92, pow((l + 0.055) / 1.055, vec3(2.4)), step(0.04045, l));\n"
+"l = min(0.5 * pow(l, vec3(1.0/2.2)), vec3(1.0));\n"
+"l = mix(l / 12.92, pow((l + 0.055) / 1.055, vec3(2.4)), step(0.04045, l)) * (4.5947934 * bump);\n"
+"l *= mix(t / 12.92, pow((t + 0.055) / 1.055, vec3(2.4)), step(0.04045, t));\n"
+"return k * mix(l * 12.92, 1.055 * pow(l, vec3(1.0/2.4)) - 0.055, step(0.0031308, l));\n"
+"}\n"
+"#endif\n"
+
+//surf text begin: surf_cube_colour surf_three_sides surf_three_parts surf_three_normal surf_three_light
+"#if __VERSION__ < 130\n"
+"#define texture texture2D\n"
+"#endif\n"
+"#ifndef GOT_SURF_LUMA\n"
+"#define GOT_SURF_LUMA\n"
+// Luminance shares of red, green and blue (BT.709).
+"const vec3 SURF_LUMA = vec3(0.2126, 0.7152, 0.0722);\n"
+"#endif\n"
+"#ifndef GOT_SURF_MOST\n"
+"#define GOT_SURF_MOST\n"
+// Limits that keep odd input from overflowing.
+"const float SURF_MOST = 65504.0; // brightest colour, largest half float\n"
+"#endif\n"
+"#ifndef GOT_SURF_TINY\n"
+"#define GOT_SURF_TINY\n"
+"const float SURF_TINY = 1.0e-6;  // smallest divisor\n"
+"#endif\n"
+"#ifndef GOT_surf_cube_colour\n"
+"#define GOT_surf_cube_colour\n"
+"vec3 surf_cube_colour(vec3 cube, vec3 tint, float contrast, float saturation)\n"
+"{\n"
+// The order matters: tint, contrast, saturation.
+"vec3 c = clamp(cube * tint, 0.0, SURF_MOST);\n"
+"c = mix(c, c * c, clamp(contrast, 0.0, 1.0));\n"
+
+// Saturation may lie outside 0 to 1; the limit only stops overflow.
+"float s = clamp(saturation, -SURF_MOST, SURF_MOST);\n"
+"return mix(vec3(dot(c, SURF_LUMA)), c, s);\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_three_sides\n"
+"#define GOT_surf_three_sides\n"
+"vec4 surf_three_sides(sampler2D image, vec3 p, vec3 n)\n"
+"{\n"
+// Squares have no kink at 0, unlike abs, so no crease can be seen.
+// The tiny extra keeps the sum above 0 even for an empty normal.
+"vec3 share = min(n * n, 1.0) + SURF_TINY;\n"
+"share /= share.x + share.y + share.z;\n"
+
+"return texture(image, p.zy) * share.x\n"
+"+ texture(image, p.xz) * share.y\n"
+"+ texture(image, p.xy) * share.z;\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surfl_BIG\n"
+"#define GOT_surfl_BIG\n"
+// Upper limit for inputs, so that products of them stay finite.
+"const float surfl_BIG = 1e15;\n"
+"#endif\n"
+"#ifndef GOT_surfl_TINY\n"
+"#define GOT_surfl_TINY\n"
+// Sums of squares or products below this count as zero.
+"const float surfl_TINY = 1e-30;\n"
+"#endif\n"
+"#ifndef GOT_surfl_DIRS\n"
+"#define GOT_surfl_DIRS\n"
+// The three light directions in wall space, one per column.
+// They are unit length and at right angles, each with z = 1/sqrt(3).
+"const mat3 surfl_DIRS = mat3(\n"
+"vec3( 0.81649658,  0.0,        0.57735027),\n"
+"vec3(-0.40824829,  0.70710678, 0.57735027),\n"
+"vec3(-0.40824829, -0.70710678, 0.57735027));\n"
+"#endif\n"
+"#ifndef GOT_surfl_sum\n"
+"#define GOT_surfl_sum\n"
+"float surfl_sum(vec3 v)\n"
+"{\n"
+"return v.x + v.y + v.z;\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_three_parts\n"
+"#define GOT_surf_three_parts\n"
+// How much a point with normal n takes from each of the three lights.
+"vec3 surf_three_parts(vec3 n)\n"
+"{\n"
+// Vector times matrix: one dot product per light direction.
+"vec3 c = clamp(n * surfl_DIRS, 0.0, 1.0);\n"
+"return c * c;\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_three_normal\n"
+"#define GOT_surf_three_normal\n"
+// Direction in which a point with these parts looks.
+"vec3 surf_three_normal(vec3 parts)\n"
+"{\n"
+"vec3 p = clamp(parts, 0.0, surfl_BIG);\n"
+// The directions are at right angles, so the sum is as long as p.
+"float len2 = dot(p, p);\n"
+"return len2 > surfl_TINY ? (surfl_DIRS * p) * inversesqrt(len2)\n"
+": vec3(0.0, 0.0, 1.0);\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_three_light\n"
+"#define GOT_surf_three_light\n"
+// Factor from the average of the three stored lights to the light here.
+"float surf_three_light(vec3 parts, vec3 stored, bool even)\n"
+"{\n"
+"vec3 p = clamp(parts, 0.0, surfl_BIG);\n"
+"vec3 s = clamp(stored, 0.0, surfl_BIG);\n"
+"float psum = surfl_sum(p);\n"
+
+// Light here = dot(p, s), divided by the sum of the parts if even.
+// Average    = sum(s) / 3.
+"float below = surfl_sum(s) * (even ? psum : 1.0);\n"
+"if (below > surfl_TINY)\n"
+"return 3.0 * dot(p, s) / below;\n"
+
+// Nothing to compare: act as if the three lights (or parts) were equal.
+"return even ? 1.0 : psum;\n"
+"}\n"
+"#endif\n"
+//surf text end
+//$seamless_scale sampling, as one macro so the base map and the bump map cannot drift apart
+"#ifdef SEAMLESS\n"
+"#define SEAMSAMP(s) surf_three_sides(s, seam_c, seam_n)\n"
+"#else\n"
+"#define SEAMSAMP(s) texture2D(s, tex_c)\n"
+"#endif\n"
+
+"#if defined(DELUXE) && defined(BUMP)\n"
+//FTESurf Patch 1264, P3044: a bumped wall's light is stored three times, from three directions.  The lightmap is
+//the mean of the three and the deluxemap their brightness as one direction (mod_vbsp.c VBSP_BuildRNM), so its
+//part along each of the three gives the shares back.  surf_three_light turns the mean into the light at this
+//pixel (sys/surf_layers.h).  The factor is linear light and the lightmap is sRGB-encoded (VBSP_ConvertLuxel),
+//hence the 1/2.2.  A zero direction is a luxel without the three (or without static light): left alone.
+"float rnm_linear()\n"
+"{\n"
+"vec3 stored = max((texture2D(s_deluxemap, lm0).rgb * 2.0 - 1.0) * surfl_DIRS, vec3(0.0));\n"
+"vec3 parts = SEAMSAMP(s_normalmap).rgb;\n"
+"if (dot(stored, vec3(1.0)) < 0.01)\n"
+"return 1.0;\n"
+"#ifdef SSBUMP\n"
+"return surf_three_light(parts, stored, false); //an ssbump holds the parts themselves\n"
+"#else\n"
+"return surf_three_light(surf_three_parts(parts * 2.0 - 1.0), stored, true); //DX space, as the deluxemap: no green flip\n"
+"#endif\n"
+"}\n"
+"float rnm_fragment()\n"
+"{\n"
+"return pow(rnm_linear(), 1.0 / 2.2);\n"
+"}\n"
+"#endif\n"
+"#ifdef FAKESHADOWS\n"
+//FTESurf Patch 1781: the pixel's normal in (s, t, n) for the live sun -- a DX normal map's green flipped as
+//transition.glsl's cubemap path does; an ssbump's three parts put back together
+"vec3 sun_normal()\n"
+"{\n"
+"#if defined(BUMP) && defined(SSBUMP)\n"
+"vec3 n = surf_three_normal(SEAMSAMP(s_normalmap).rgb);\n"
+"return vec3(n.x, -n.y, n.z);\n"
+"#elif defined(BUMP)\n"
+"vec3 n = SEAMSAMP(s_normalmap).rgb;\n"
+"return normalize(vec3(n.r, 1.0 - n.g, n.b) - 0.5);\n"
+"#else\n"
+"return vec3(0.0, 0.0, 1.0);\n"
+"#endif\n"
+"}\n"
+"#endif\n"
 
 "vec3 env_saturation(vec3 rgb, float adjustment) {\n"
 "vec3 intensity = vec3(dot(rgb, vec3(0.2126,0.7152,0.0722)));\n"
 "return mix(intensity, rgb, adjustment);\n"
 "}\n"
 
+"#ifdef SNOWCOVER\n"
+//FTESurf Patch 2287: procedural floor snow (ENGINE_PATCHES.md). The same block is in transition.glsl and
+//engine/shaders/glsl/defaultwall.glsl; change all three together.
+"uniform float cvar_r_snowcover;\n"
+"uniform vec3 cvar_r_snowcover_slope;\n"
+"float snow_hash(vec2 p)\n"
+"{\n"
+"vec3 q = fract(vec3(p.xyx) * 0.1031);\n"
+"q += dot(q, q.yzx + 33.33);\n"
+"return fract((q.x + q.y) * q.z);\n"
+"}\n"
+"float snow_noise(vec2 p)\n"
+"{\n"
+"vec2 i = floor(p);\n"
+"vec2 f = fract(p);\n"
+"f = f * f * (3.0 - 2.0 * f);\n"
+"return mix(mix(snow_hash(i), snow_hash(i + vec2(1.0, 0.0)), f.x),\n"
+"mix(snow_hash(i + vec2(0.0, 1.0)), snow_hash(i + vec2(1.0, 1.0)), f.x), f.y);\n"
+"}\n"
+//FTESurf Patch 2531: snow_noise and its slope (x, then d/dx d/dy) from one set of corners
+"vec3 snow_noise_d(vec2 p)\n"
+"{\n"
+"vec2 i = floor(p);\n"
+"vec2 f = fract(p);\n"
+"vec2 u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);\n"
+"float a = snow_hash(i), b = snow_hash(i + vec2(1.0, 0.0)), c = snow_hash(i + vec2(0.0, 1.0)), k = a - b - c + snow_hash(i + vec2(1.0, 1.0));\n"
+"return vec3(a + (b - a) * u.x + (c - a) * u.y + k * u.x * u.y, du * vec2(b - a + k * u.y, c - a + k * u.x));\n"
+"}\n"
+// P2678: powder value and analytic slope. Mix the four lattice corners together
+// in one vector. Binary fractions keep shared corner coordinates identical;
+// no extra texture, per-frame seed or view-dependent phase.
+"vec3 snow_powder(vec2 p)\n"
+"{\n"
+"vec2 i = floor(p), f = fract(p);\n"
+"vec4 v = fract(vec4(i, i + 1.0) * (vec4(191.0, 281.0, 191.0, 281.0) / 1024.0));\n"
+"vec4 x = v.xzxz, y = v.yyww;\n"
+"vec4 h = fract((x * x + y) * (y * y + x) * 251.0);\n"
+"vec2 u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);\n"
+"vec2 b = h.yz - h.x;\n"
+"float k = (h.w - h.z) - b.x;\n"
+"return vec3((h.x - 0.5) + dot(b, u) + k * u.x * u.y, du * (b + k * u.yx));\n"
+"}\n"
+// P2678: procedural mip rolloff. Foot is the RMS projected pixel width on
+// the snow, not distance to the camera. Slope needs a wider filter than
+// value noise. Each band reaches zero smoothly before we skip its work.
+"vec3 snow_detail(vec2 xy, vec2 p, float big, float mid, float fine, float foot)\n"
+"{\n"
+"float grain = snow_powder(p * 0.2).x * (1.0 - smoothstep(0.0, 5.0 * 0.65, foot));\n"
+"vec3 c = vec3(0.91, 0.93, 0.97) * (0.95 + 0.14 * (big - 0.5) + 0.06 * (fine - 0.5) + 0.08 * grain);\n"
+"float r9 = 1.0 - smoothstep(0.0, 9.0 * 0.42, foot);\n"
+"if (r9 > 0.0)\n"
+"{\n"
+// P2531/P2633: keep the original broad drifts, relief and wind.
+"vec2 q = xy * (1.0/9.0);\n"
+"vec3 hd = snow_noise_d(q);\n"
+"float r2 = 1.0 - smoothstep(0.0, 2.25 * 0.42, foot);\n"
+"if (r2 > 0.0)\n"
+"{\n"
+"mat2 turn = mat2(0.8, 0.6, -0.6, 0.8);\n"
+"vec3 h4 = snow_powder(turn * q * 4.0 + 7.31);\n"
+"hd += vec3(h4.x, 4.0 * (h4.yz * turn)) * (0.14 * r2);\n"
+"}\n"
+// One more quarter-cell octave. Rotate its slope back into world space.
+"vec2 scatter = vec2(0.0);\n"
+"float r16 = 1.0 - smoothstep(0.0, 0.5625 * 0.42, foot);\n"
+"if (r16 > 0.0)\n"
+"{\n"
+"mat2 turn = mat2(12.0, -5.0, 5.0, 12.0) * (1.0/13.0);\n"
+"vec3 h16 = snow_powder(turn * xy * (16.0/9.0) + 17.3);\n"
+"hd.yz += (h16.yz * turn) * (0.52 * r16);\n"
+"scatter = h16.yz * 0.26; // unfiltered: the crystal positions must not move with the eye\n"
+"}\n"
+"float relief = dot(hd.yz, vec2(0.14, 0.1));\n"
+"float wind = sin(fract(dot(xy, vec2(0.6, 0.8)) * (1.0/14.0)) * 6.2831853 + mid * 9.0 + big * 4.0);\n"
+"float g = snow_powder(xy * (1.0/3.0)).x * 0.07 * (1.0 - smoothstep(0.0, 3.0 * 0.65, foot));\n"
+"float r1 = 1.0 - smoothstep(0.0, 0.75 * 0.65, foot);\n"
+"if (r1 > 0.0)\n"
+// P2680: stronger where the crystals below have faded: no soft band between near and far.
+"g += snow_powder(mat2(0.6, -0.8, 0.8, 0.6) * xy * (4.0/3.0) + 3.17).x * ((0.065 + 0.05 * smoothstep(0.05, 0.2, foot)) * r1);\n"
+"float dust = 1.0 - smoothstep(0.0, 0.1875 * 0.70, foot);\n"
+"if (dust > 0.0)\n"
+"{\n"
+"float ice = snow_powder(mat2(0.28, 0.96, -0.96, 0.28) * xy * (16.0/3.0) + 5.76 + scatter).x;\n"
+// Bright tips, softer troughs; compensate the mean of the squared noise.
+"g += (ice * (0.24 + 0.22 * ice) - 0.010) * dust;\n"
+"}\n"
+"c *= 1.0 + (relief * 0.6 + wind * 0.025 + (hd.x - 0.5) * 0.05) * r9 + g;\n"
+"c *= vec3(1.0) - vec3(0.03, 0.015, 0.0) * clamp(-relief * 6.0, 0.0, 1.0) * r9;\n"
+"}\n"
+"return c;\n"
+"}\n"
+//the light's own tint taken half off the snow, so it reads as snow under coloured light; dark stays dark
+"vec3 snow_light(vec3 light)\n"
+"{\n"
+"float l = dot(light, vec3(0.299, 0.587, 0.114));\n"
+"return mix(vec3(1.0), vec3(l) / max(light, vec3(0.25 * l + 1e-4)), 0.5);\n"
+"}\n"
+//rgb: the snow's albedo (a glint goes above 1), a: how much of the pixel it covers. Call in uniform control flow
+//(the glints' derivatives).
+"vec4 snow_cover(vec3 wp, float nz)\n"
+"{\n"
+"#ifndef GL_ES\n"
+"vec2 jx = dFdx(wp.xy), jy = dFdy(wp.xy); //before any early return\n"
+"#endif\n"
+//walkable floors (z >= 0.7) covered, surf ramps clear: the band's edge broken by the noise (+-0.03)
+"vec2 band = cvar_r_snowcover_slope.y > cvar_r_snowcover_slope.x ? cvar_r_snowcover_slope.xy : vec2(0.73, 0.78);\n"
+"if (nz < band.x - 0.03)\n"
+"return vec4(0.0); //walls, ramps and ceilings pay for nothing more\n"
+"vec2 p = wp.xy + wp.z * vec2(0.37, 0.23); //floors at other heights get other drifts\n"
+"float big = snow_noise(p * (1.0/384.0));\n"
+"float mid = snow_noise(p * (1.0/96.0));\n"
+"float fine = snow_noise(p * (1.0/20.0));\n"
+"vec3 e = v_eyepos - wp;\n"
+"float d = length(e);\n"
+"float k = smoothstep(band.x, band.y, nz + (mid - 0.5) * 0.04 + (fine - 0.5) * 0.02);\n"
+//below 1 the drifts thin out where the noise is low
+"float a = min(cvar_r_snowcover, 1.0);\n"
+"k *= clamp((big * 0.55 + mid * 0.3 + fine * 0.15 + a - 1.0) * 5.0 + a, 0.0, 1.0);\n"
+"#ifndef GL_ES\n"
+"float foot = sqrt(0.5 * (dot(jx, jx) + dot(jy, jy)));\n"
+"#else\n"
+"float foot = d * 0.002;\n"
+"#endif\n"
+"vec3 c = snow_detail(wp.xy, p, big, mid, fine, foot);\n"
+"#ifndef GL_ES\n"
+//glints: one 3-unit cell in twelve holds a crystal, drawn as a dot about two pixels wide (the floor's
+//world units per pixel from the derivatives), lit when the eye lines up with its facet (light from above)
+"float det = jx.x * jy.y - jx.y * jy.x;\n"
+"float gfade = (1.0 - smoothstep(384.0, 896.0, d)) * (1.0 - smoothstep(0.12, 0.6, foot));\n"
+"if (k > 0.0 && gfade > 0.0 && abs(det) > 1e-6)\n"
+"{\n"
+"vec2 cell = floor(wp.xy * (1.0/3.0)) + floor(wp.z * (1.0/48.0)) * 17.0;\n"
+"if (snow_hash(cell) > 0.92)\n"
+"{\n"
+"vec2 at = (floor(wp.xy * (1.0/3.0)) + 0.2 + 0.6 * vec2(snow_hash(cell + 7.1), snow_hash(cell + 3.7))) * 3.0 - wp.xy;\n"
+"vec2 px = vec2(jy.y * at.x - jy.x * at.y, jx.x * at.y - jx.y * at.x) / det;\n"
+"vec3 fn = normalize(vec3(snow_hash(cell + 19.3) - 0.5, snow_hash(cell + 47.9) - 0.5, 0.6));\n"
+"float g = pow(max(dot(fn, normalize(e / max(d, 1.0) + vec3(0.0, 0.0, 1.0))), 0.0), 48.0);\n"
+"c += vec3(2.0 * g * gfade * (1.0 - smoothstep(0.6, 1.4, length(px))));\n"
+"}\n"
+"}\n"
+"#endif\n"
+"return vec4(c, k);\n"
+"}\n"
+"#endif\n"
+
 "void main (void)\n"
 "{\n"
 "vec4 diffuse_f;\n"
+// Evaluate the snow footprint before any alpha-test discard.
+"float snowk = 0.0;\n"
+"#ifdef SNOWCOVER\n"
+"vec3 snowc = vec3(0.0);\n"
+"if (cvar_r_snowcover > 0.0 && e_colourident.a >= 1.0)\n"
+"{\n"
+"vec4 snow = snow_cover(snoww.xyz, snoww.w);\n"
+"snowc = snow.rgb * e_colourident.rgb;\n"
+"snowk = snow.a;\n"
+"}\n"
+"#endif\n"
 
-"diffuse_f = texture2D(s_diffuse, tex_c);\n"
-"diffuse_f.rgb *= e_colourident.rgb;\n"
+"#ifdef MIPFADE\n"
+//FTESurf Patch 1218 (mat_vmt.c VMT_MipFade): the level the screen would pick at r_renderscale 1;
+//a supersampled buffer picks finer ones and moves the fade out by that factor.
+"diffuse_f = texture2D(s_diffuse, tex_c, log2(max(abs(cvar_r_renderscale), 1.0)));\n"
+"#else\n"
+"diffuse_f = SEAMSAMP(s_diffuse);\n"
+"#endif\n"
+//FTESurf Patch 1288: LightmappedGeneric multiplies by $color raw between an sRGB read and an sRGB write
+//(VertexLitGeneric does not), so in linear light; on
+//the gamma values here that is ^(1/2.2). surf_eternity's $color .103 walls drew 3.5x too dark.
+"diffuse_f.rgb *= e_colourident.rgb * pow(vec3(COLOR), vec3(1.0/2.2));\n"
 
 "#ifdef MASKLT\n"
+"#ifdef FTE_ALPHACOVERAGE // FTESurf Patch 1262: under MSAA the test's edge is a pixel of coverage, not a cut\n"
+"float a2c = (diffuse_f.a - float(MASK)) / max(fwidth(diffuse_f.a), 0.0001) + 0.5;\n"
+"if (e_alphacoverage > 0.0 ? a2c <= 0.0 : diffuse_f.a < float(MASK))\n"
+"discard;\n"
+"#else\n"
 "if (diffuse_f.a < float(MASK))\n"
 "discard;\n"
 "#endif\n"
-
-"#ifdef FAKESHADOWS\n"
-"diffuse_f.rgb *= ShadowmapFilter(s_shadowmap, vtexprojcoord);\n"
 "#endif\n"
 
-/* deluxemapping isn't working on Source BSP yet */
-"diffuse_f.rgb *= lightmap_fragment();\n"
+//ftesurf (P232): the per-vertex tint and opacity the material asked for.
+//After the $alphatest discard for the same reason transition.glsl does it
+//there -- Source's alpha test reads the texture's alpha, and folding a
+//painted fade in first turns the faded end of the ramp into a hole.
+"#ifdef VERTEXCOL\n"
+"diffuse_f.rgb *= vex_color.rgb;\n"
+"#endif\n"
+"#ifdef VERTEXALPHA\n"
+"diffuse_f.a *= vex_color.a;\n"
+"#endif\n"
+
+"vec3 lmv = lightmap_fragment();\n"
+"#ifdef SNOWCOVER\n"
+"vec3 snowbase = diffuse_f.rgb;\n"
+"if (snowk > 0.0)\n"
+"diffuse_f.rgb = mix(snowbase, snowc * snow_light(lmv), snowk);\n"
+"#endif\n"
+"float rnmlin = -1.0; //FTESurf Patch 1781: set once the radiosity weights are in lmv\n"
+//the world's e_lmscale also carries 2^gl_overbright (its texels are stored that much smaller, Surf_LightmapShift --
+//MDLF_NEEDOVERBRIGHT), which a prop's light does not
+"float shob = exp2(clamp(floor(cvar_gl_overbright), 0.0, 2.0));\n"
+"#ifdef FAKESHADOWS\n"
+//FTESurf Patch 1732: shlit 0 shadowed .. 1 lit (the filter's 0.5..1)
+"#ifdef FAKESHADOWS_CASCADE\n"
+"float shlit = 2.0*CascadeShadowFilter(s_shadowmap, vtexprojcoord, shwpos) - 1.0; //FTESurf Patch 1762\n"
+"#else\n"
+"float shlit = 2.0*ShadowmapFilter(s_shadowmap, vtexprojcoord) - 1.0;\n"
+"#endif\n"
+"#endif\n"
+"if (cvar_r_shadows_sunlm.r + cvar_r_shadows_sunlm.g + cvar_r_shadows_sunlm.b > 0.0)\n"
+"{ //FTESurf Patch 1781: Strata's world sun.  Style 0 is the indirect light and s_sunvis (1 - page) the sun VRAD baked\n"
+//over it (VBSP_SunPageToIndirect): the bake goes back on, or under the cascades with the world in them the sun at
+//this pixel's N.L -- VRAD's 0.984 * N.L^1.4 at full sun -- shadowed by them, the bake again by 0.35 of the outer
+//cascade (its own fade starts there).  In linear light: lmv is the texel's sRGB times e_lmscale.
+"#ifdef LIGHTSTYLED\n"
+"vec3 shk = max(e_lmscale[0].rgb / shob, vec3(1e-4));\n"
+"#else\n"
+"vec3 shk = max(e_lmscale.rgb / shob, vec3(1e-4));\n"
+"#endif\n"
+"vec3 lml = max(lmv, vec3(0.0)) / shk;\n"
+"lml = mix(lml / 12.92, pow((lml + 0.055) / 1.055, vec3(2.4)), step(0.04045, lml));\n"
+"float sunbake = 1.0 - LMSAMPLE(s_sunvis, lm0).r; //filtered as the lightmap is (P1275 bicubic)\n"
+"vec3 sun = cvar_r_shadows_sunlm * sunbake;\n"
+"#if defined(DELUXE) && defined(BUMP)\n"
+"rnmlin = mix(rnm_linear(), 1.0, snowk); //snow hides the bumps\n"
+"lml *= rnmlin;\n"
+"sun *= rnmlin;\n"
+"#endif\n"
+"#ifdef FAKESHADOWS\n"
+"sun *= clamp(shlit, 0.0, 1.0); //a shadow takes the baked sun out where the live sun is not drawn (worldcast 0, one map)\n"
+"#endif\n"
+"#ifdef FAKESHADOWS_CASCADE\n"
+"if (abs(l_fakeshadowinfo[0].x - 1.0) < 0.5 && l_fakeshadowinfo[0].z > 0.5) //FTESurf Patch 2230: 1 = world cast, live sun\n"
+"{\n"
+"vec4 swc = l_fakeshadowworld[FAKESHADOWS_SUNCELLS-1] * vec4(shwpos, 1.0);\n"
+"vec3 swe = abs((swc.xyz/swc.w + vec3(1.0)) * 0.5 - vec3(0.5));\n"
+"float sunw = 1.0 - clamp((max(max(swe.x, swe.y), swe.z) - 0.30) / 0.05, 0.0, 1.0);\n"
+"vec3 sunn = sun_normal();\n"
+"if (snowk > 0.0)\n"
+"sunn = normalize(mix(sunn, vec3(0.0, 0.0, 1.0), snowk));\n"
+"#ifdef BUMP\n"
+"float ndl = max(dot(sunn, shsunt) * inversesqrt(max(dot(shsunt, shsunt), 1e-8)), 0.0);\n"
+"#else\n"
+"float ndl = max(shsunt.z, 0.0); //the unit sun on the unit normal: no tangent (degenerate on a cliff) involved\n"
+"#endif\n"
+"float sunfull = 0.984 * pow(ndl, 1.4);\n"
+//FTESurf Patch 1813: no more than the bake allows -- where VRAD baked no sun (a wall's foot, a beam's edge) the
+//cascades' bias let a lit strip through; a penumbra of 1/hl2_sungate of full sun keeps the cascade's edge. Only
+//beside a cascade shadow: VRAD leaves some open ground unlit (save 22, behind the half-pipe), the cascades do not
+"float sungate = cvar_hl2_sungate > 0.0 ? clamp(sunbake * cvar_hl2_sungate / max(sunfull, 0.05), 0.0, 1.0) : 1.0;\n"
+"#if FAKESHADOWS_COUNT > 1\n"
+"if (sungate < 1.0 && shlit > 0.0) //where the cascade lights it: elsewhere the gate changes nothing\n"
+"sungate = mix(sungate, 1.0, min(CascadeShadowNear(s_shadowmap, shwpos, 3.0), CascadeShadowNear(s_shadowmap, shwpos, 8.0)));\n"
+"#endif\n"
+"sun = mix(sun, cvar_r_shadows_sunlm * (sunfull * clamp(shlit, 0.0, 1.0) * sungate), sunw);\n"
+"}\n"
+"#endif\n"
+"lml += sun;\n"
+"lmv = shk * mix(lml * 12.92, 1.055 * pow(lml, vec3(1.0/2.4)) - 0.055, step(0.0031308, lml));\n"
+"#ifdef SNOWCOVER\n"
+//FTESurf Patch 2634: the tint is taken off the sun too. Against the indirect alone (P2287) a blue sky's
+//correction warmed the snow under a warm sun as well: salmon on surf_colin_blaster_69000 and bhop_canals
+"if (snowk > 0.0)\n"
+"diffuse_f.rgb = mix(snowbase, snowc * snow_light(lmv), snowk);\n"
+"#endif\n"
+"}\n"
+"#ifdef FAKESHADOWS\n"
+"else\n"
+"{ //over a lightmap that holds the sun's shadows (r_shadows_sunfloor, a Strata map without the page) a shadow only\n"
+//takes the sun out, down to the sky's share; elsewhere it is shadow_control's colour (r_shadows_color)
+"#ifdef LIGHTSTYLED\n"
+"vec3 shfloor = cvar_r_shadows_sunfloor * e_lmscale[0].rgb / shob;\n"
+"#else\n"
+"vec3 shfloor = cvar_r_shadows_sunfloor * e_lmscale.rgb / shob;\n"
+"#endif\n"
+"if (shfloor.r + shfloor.g + shfloor.b > 0.0)\n"
+"{ //FTESurf Patch 1774: down to the floor's LEVEL, the lightmap's own hue kept part-way\n"
+"float shll = dot(lmv, vec3(0.2126, 0.7152, 0.0722)), shlf = dot(shfloor, vec3(0.2126, 0.7152, 0.0722));\n"
+"vec3 shdark = lmv;\n"
+"if (shll > shlf)\n"
+"{\n"
+"float shr = shlf / shll;\n"
+"shdark = mix(lmv * shr, shfloor, (1.0 - shr) * 0.5);\n"
+"}\n"
+"lmv = mix(shdark, lmv, shlit);\n"
+"}\n"
+"else\n"
+"diffuse_f.rgb *= mix(cvar_r_shadows_color, vec3(1.0), shlit);\n"
+"}\n"
+"#endif\n"
+"#ifdef LDRLIGHT\n"
+"#ifdef LIGHTSTYLED\n"
+"vec3 ldrk = max(e_lmscale[0].rgb / shob, vec3(1e-4));\n"
+"#else\n"
+"vec3 ldrk = max(e_lmscale.rgb / shob, vec3(1e-4));\n"
+"#endif\n"
+"#if defined(DELUXE) && defined(BUMP)\n"
+"diffuse_f.rgb = ldr_lit(diffuse_f.rgb, lmv, ldrk, rnmlin < 0.0 ? mix(rnm_linear(), 1.0, snowk) : 1.0);\n"
+"#else\n"
+"diffuse_f.rgb = ldr_lit(diffuse_f.rgb, lmv, ldrk, 1.0);\n"
+"#endif\n"
+"#else\n"
+"diffuse_f.rgb *= lmv;\n"
+"#endif\n"
+"#if defined(DELUXE) && defined(BUMP) && !defined(LDRLIGHT)\n"
+"if (rnmlin < 0.0)\n"
+"diffuse_f.rgb *= mix(rnm_fragment(), 1.0, snowk); //FTESurf Patch 1264 (2287: not under snow)\n"
+"#endif\n"
 
 /* CUBEMAPS ONLY */
 "#ifdef REFLECTCUBEMASK\n"
 /* We currently only use the normal/bumpmap for cubemap warping. move this block out once we do proper radiosity normalmapping */
 "#ifdef BUMP\n"
+"vec4 normal_f = SEAMSAMP(s_normalmap);\n"
+"#ifdef SSBUMP\n"
+"{ //FTESurf Patch 1264: the three parts of an ssbump, and it mirrors where they look together\n"
+"vec3 n = surf_three_normal(normal_f.rgb);\n"
+"normal_f.rgb = vec3(n.x, -n.y, n.z); //into the green-flipped space below\n"
+"}\n"
+"#else\n"
 /* Source's normalmaps are in the DX format where the green channel is flipped */
-"vec4 normal_f = texture2D(s_normalmap, tex_c);\n"
 "normal_f.g = 1.0 - normal_f.g;\n"
 "normal_f.rgb = normalize(normal_f.rgb - 0.5);\n"
+"#endif\n"
 "#else\n"
 "vec4 normal_f = vec4(0.0,0.0,1.0,0.0);\n"
 "#endif\n"
 
+
+//FTESurf Patch 268 B: which picture masks the reflection, under #ENVSRCMASK.
+//  no mask key at all        -> no mask, full strength
+//  $basealphaenvmapmask      -> one minus the base alpha; this is the only inverted one
+//  $normalmapalphaenvmapmask -> the normal map's alpha as it is, and only when there is a normal map
+"#ifdef ENVSRCMASK\n"
+"#if defined(ENVFROMMASK)\n"
+//We have a dedicated reflectmask
+"#define refl texture2D(s_reflectmask, tex_c).r\n"
+"#else\n"
+"#if defined(ENVFROMBASE)\n"
+"#define refl 1.0 - diffuse_f.a\n"
+"#else\n"
+"#if defined(ENVFROMNORM) && defined(BUMP)\n"
+//ftesurf (P251): normal_f.a rather than a second fetch -- see
+//the note in the verbatim arm below.
+"#define refl normal_f.a\n"
+"#else\n"
+"#define refl 1.0\n"
+"#endif\n"
+"#endif\n"
+"#endif\n"
+//FTESurf Patch 268 B: without #ENVSRCMASK the arms below are today's, verbatim.
+"#else\n"
 
 "#if defined(ENVFROMMASK)\n"
 /* We have a dedicated reflectmask */
@@ -165,91 +879,352 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#define refl 1.0 - diffuse_f.a\n"
 "#else\n"
 /* when ENVFROMNORM is set, we don't invert the refl */
+//ftesurf (P251): normal_f.a, not a second texture2D of the same
+//sampler.  Identical without $seamless_scale, and with it the
+//re-fetch would have used the material's UVs while the normal
+//itself came from the triplanar projection -- two different
+//texels from one map.  One fetch fewer, too.
 "#if defined(ENVFROMNORM)\n"
-"#define refl texture2D(s_normalmap, tex_c).a\n"
+"#define refl normal_f.a\n"
 "#else\n"
-"#define refl 1.0 - texture2D(s_normalmap, tex_c).a\n"
+"#define refl 1.0 - normal_f.a\n"
 "#endif\n"
 "#endif\n"
+"#endif\n"
+
+//FTESurf Patch 268 B: end of the ENVSRCMASK wrapper.
 "#endif\n"
 
 
 "vec3 cube_c = reflect(-eyevector, normal_f.rgb);\n"
-"vec3 cube_tint = vec3(ENVTINT);\n"
+"float probeScale = ENVBUILT; //FTESurf Patch 2320\n"
 "vec3 cube_sat = vec3(ENVSAT);\n"
 "cube_c = cube_c.x * invsurface[0] + cube_c.y * invsurface[1] + cube_c.z * invsurface[2];\n"
 "cube_c = (m_model * vec4(cube_c.xyz, 0.0)).xyz;\n"
-"vec3 cube_t = env_saturation(textureCube(s_reflectcube, cube_c).rgb, cube_sat.r);\n"
-"cube_t.r *= cube_tint.r;\n"
-"cube_t.g *= cube_tint.g;\n"
-"cube_t.b *= cube_tint.b;\n"
-"diffuse_f.rgb += (cube_t * vec3(refl,refl,refl));\n"
+"vec3 envLight = textureCube(s_reflectcube, cube_c).rgb;\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+// Keep implicit texture derivatives outside the branch. Skip the BVH
+// only where the final specular term is exactly zero.
+"if ((refl) != 0.0 && snowk != 1.0 && any(notEqual(vec3(ENVTINT), vec3(0.0))))\n"
+"envLight = materialEnvironment(rayOrigin, cube_c, envLight, probeScale);\n"
+"#endif\n"
+"vec3 cube_tint = vec3(ENVTINT) * probeScale;\n"
+//FTESurf Patch 268 B, P3044: under #ENVSRCSPEC the reflection takes the material's settings in the order the
+//materials were made for: mask and tint, contrast, saturation (surf_cube_colour, sys/surf_surfaces.h).
+//Without it: saturation first, then the tint, and no contrast.
+//`refl` is a macro that may expand to `1.0 - diffuse_f.a`, so it is always
+//spelled vec3(refl,refl,refl) here and never used as a bare factor.
+//FTESurf Patch 1811: in LINEAR light, as Source: cube * mask * tint, contrast, saturation, then the tonemap scale (the
+//exposure, r_autoexposure_sky^2.2) and the add onto the linear diffuse, encoded after (this cube is sRGB-encoded).
+"#ifdef ENVSRCSPEC\n"
+"vec3 spec = pow(envLight, vec3(2.2)) * (1.0 - snowk) * vec3(refl,refl,refl); //snow is matte\n"
+"spec = surf_cube_colour(spec, cube_tint, float(ENVCONTRAST), cube_sat.r);\n"
+"diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + spec * pow(cvar_r_autoexposure_sky, 2.2), vec3(1.0/2.2));\n"
+//FTESurf Patch 268 B: without #ENVSRCSPEC, today's term, verbatim.
+"#else\n"
+"vec3 cube_t = env_saturation(pow(envLight, vec3(2.2)), cube_sat.r);\n"
+"cube_t *= cube_tint;\n"
+"cube_t *= 1.0 - snowk;\n"
+"diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + (cube_t * vec3(refl,refl,refl)) * pow(cvar_r_autoexposure_sky, 2.2), vec3(1.0/2.2));\n"
+//FTESurf Patch 268 B: end of the ENVSRCSPEC wrapper.
+"#endif\n"
 "#endif\n"
 
 "#ifdef FULLBRIGHT\n"
-"diffuse_f.rgb += texture2D(s_fullbright, tex_c).rgb * texture2D(s_fullbright, tex_c).a;\n"
+"diffuse_f.rgb += texture2D(s_fullbright, tex_c).rgb * (1.0 - snowk) * texture2D(s_fullbright, tex_c).a;\n"
 "#endif\n"
 
-"#ifdef NOFOG\n"
-"gl_FragColor = diffuse_f;\n"
-"#else\n"
-"gl_FragColor = fog4(diffuse_f);\n"
+//FTESurf Patch 844: and the entity's renderamt.  1 on the world and an opaque entity.
+//Under $basealphaenvmapmask the base alpha is the mask, so a faded entity
+//takes its renderamt alone.
+"#ifdef ENVFROMBASE\n"
+"if (e_colourident.a < 1.0)\n"
+"diffuse_f.a = 1.0;\n"
 "#endif\n"
+"diffuse_f.a *= float(ALPHA) * e_colourident.a;\n"
+
+"vec4 outcol = diffuse_f;\n"
+"#ifndef NOFOG\n"
+// Preserve the opt-in legacy alpha-multiplied fog path (Patch 299).
+"#if #include \"cvar/hl2_fog_alphamul\"\n"
+"#define VMT_LEGACY_FOG_ALPHA\n"
+"outcol = fog4(outcol);\n"
+"#endif\n"
+"#endif\n"
+"#if defined(MASKLT) && defined(FTE_ALPHACOVERAGE)\n"
+"if (e_alphacoverage > 0.0)\n"
+"outcol.a = min(a2c, 1.0);\n"
+"#endif\n"
+//FTESurf Patch 1814: an alpha-blended pass blended as in linear light (GLBE_LinearBlend): the colour and alpha that make
+//the blender's mix of display values linear light's exactly over black and over white (within ~0.05 between)
+"if (e_linearout > 0.5)\n"
+"{\n"
+"vec3 s = max(outcol.rgb, vec3(0.0));\n"
+"float a = clamp(outcol.a, 0.0, 1.0);\n"
+"vec3 l = a * mix(s / 12.92, pow((s + 0.055) / 1.055, vec3(2.4)), step(0.04045, s));\n"
+"vec3 l1 = l + (1.0 - a);\n"
+"vec3 g0 = mix(l * 12.92, 1.055 * pow(l, vec3(1.0/2.4)) - 0.055, step(0.0031308, l));\n"
+"vec3 g1 = mix(l1 * 12.92, 1.055 * pow(l1, vec3(1.0/2.4)) - 0.055, step(0.0031308, l1));\n"
+"float ap = clamp(1.0 - dot(g1 - g0, vec3(0.2126, 0.7152, 0.0722)), 1e-3, 1.0);\n"
+"outcol = vec4(g0 / ap, ap);\n"
+"}\n"
+"#if !defined(NOFOG) && !defined(VMT_LEGACY_FOG_ALPHA)\n"
+// Fog the blend result, not its inputs: at full fog the pass must blend
+// the fog colour over itself, never brighten the receiving surface.
+"outcol.rgb = fog3(outcol.rgb);\n"
+"#endif\n"
+"#ifdef FILLW\n"
+"if (e_lampfill.y > 0.5)\n"
+"{ //added after the fog, as the additive light pass is (fog3additive)\n"
+"float fn2 = dot(fillw_n, fillw_n);\n"
+"vec3 fn = fn2 > 0.0 ? fillw_n * inversesqrt(fn2) : vec3(0.0); //never a NaN: it would turn the whole pixel black\n"
+"vec3 fe = (m_model * vec4(e_eyepos, 1.0)).xyz - fillw_w;\n"
+"float fe2 = dot(fe, fe);\n"
+"fe = fe2 > 0.0 ? fe * inversesqrt(fe2) : fn;\n"
+"float fnv = max(dot(fn, fe), 1e-4);\n"
+"vec3 fsum = vec3(0.0);\n"
+"for (int i = 0; i < 256; ++i)\n"
+"{\n"
+"if (float(i) >= e_lampfill.y)\n"
+"break;\n"
+"int fi = int(e_lampfill.x) + i * 4;\n"
+"vec4 fp = texelFetch(s_lamptable, fi);\n"
+"vec3 fd = fp.xyz - fillw_w;\n"
+"float fd2 = dot(fd, fd);\n"
+"float famt = max(1.0 - fd2 / fp.w, 0.0);\n"
+"if (famt > 0.0 && fd2 > 0.0)\n"
+"{\n"
+"vec4 fc = texelFetch(s_lamptable, fi + 1);\n"
+"vec4 fa = texelFetch(s_lamptable, fi + 3);\n"
+"if (fa.x > 0.0)\n"
+"{ //FTESurf Patch 2189: Source's falloff (gl_backend.c GLBE_LampFalloff)\n"
+"float fdd = sqrt(fd2);\n"
+"famt = clamp(4.0 - fdd * fa.w, 0.0, 1.0) / max(fa.x + fdd * (fa.y + fdd * fa.z), 1e-6);\n"
+"}\n"
+"vec3 fl = fd * inversesqrt(fd2);\n"
+"float fnl = dot(fn, fl);\n"
+"if (fc.w > 0.0)\n"
+"{\n"
+"float c = -dot(fl, texelFetch(s_lamptable, fi + 2).xyz);\n"
+"famt = c > 0.0 ? famt * max(1.0 - (1.0 - c * c) / (c * c) * fc.w, 0.0) : 0.0;\n"
+"}\n"
+"if (fnl > 0.0 && famt > 0.0)\n"
+"{\n"
+"vec3 fh = fl + fe;\n"
+"float fh2 = dot(fh, fh);\n"
+"float fq = 1.0 - (fh2 > 0.0 ? max(dot(fe, fh), 0.0) * inversesqrt(fh2) : 0.0);\n"
+"fsum += fc.rgb * (famt * (0.04 + 0.96 * fq * fq * fq * fq * fq) * fnl * 0.5 / (fnl + fnv));\n"
+"}\n"
+"}\n"
+"}\n"
+"outcol.rgb += fog3additive(fsum);\n"
+"}\n"
+"#endif\n"
+"if (cvar_r_lightmap > 0.5) outcol.rgb = lightmap_view(); //FTESurf Patch 2329\n"
+"gl_FragColor = outcol;\n"
 "}\n"
 "#endif\n"
 },
 #endif
 #ifdef GLQUAKE
 {QR_OPENGL, 110, "vmt/refract",
-"!!ver 110\n"
-"!!permu BUMP\n"
-"!!samps diffuse\n"
-"!!samps =BUMP normalmap\n"
-"!!samps refraction=0 dudvmap=1\n"
+"!!ver 110 150\n"
+"!!permu FOG\n"
+"!!permu FRAMEBLEND\n"
+"!!permu SKELETAL\n"
+"!!permu REFLECTCUBEMASK\n"
+"!!samps refraction=0 tint=2\n"
+"!!samps !ANIMBUMP bump=1\n"
+"!!samps =ANIMBUMP bumpanim:2DArray=1\n"
+"!!samps =REFLECTCUBEMASK reflectcube\n"
 
 "#include \"sys/defs.h\"\n"
 
+// FTESurf Patch 866: hl2_refract 1, glass and shields that bend the view, on the screen copy:
+//   the view moves by normal.xy * normal.a * $refractamount (the old shader offset by the whole
+//   normalized normal, so surf_garden's fountain, $refractamount .02, smeared the screen);
+//   it is multiplied by $refracttint and the tint picture, the reflection is added, alpha is normal.a.
+// Gamma-space like refractflat.glsl: a tint picture doubles linear light, which is 2^(1/2.2) here.
+// BLUR (P3044): surf_screen_soft, sys/surf_surfaces.h.  It needs GLSL 130; older drivers get the sharp view.
+"#if defined(BLUR) && __VERSION__ < 130\n"
+"#undef BLUR\n"
+"#endif\n"
+
+"#ifndef REFRTINT\n"
+"#define REFRTINT 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef REFRAMOUNT\n"
+"#define REFRAMOUNT 2.0\n"
+"#endif\n"
+"#ifndef SCROLL\n"
+"#define SCROLL 0.0,0.0\n"
+"#endif\n"
+//Patch 990: REFRSINE, the Sine proxy on $refractamount (min, max, period)
+"#ifndef ENVTINT\n"
+"#define ENVTINT 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef ENVSAT\n"
+"#define ENVSAT 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef ENVCONTRAST\n"
+"#define ENVCONTRAST 0.0\n"
+"#endif\n"
+
 "varying vec2 tex_c;\n"
-"varying mat3 invsurface;\n"
 "varying vec4 tf_c;\n"
-"varying vec3 eyeminusvertex;\n"
+"#ifdef LOCALREFRACT\n"
+"varying vec2 vmt_localuv;\n"
+"#endif\n"
+"#ifdef REFLECTCUBEMASK\n"
+"varying vec3 incident;\n"
+"varying mat3 invsurface;\n"
+"#endif\n"
 
 "#ifdef VERTEX_SHADER\n"
-"void main ()\n"
+"#include \"sys/skeletal.h\"\n"
+"void main()\n"
 "{\n"
-"invsurface[0] = v_svector;\n"
-"invsurface[1] = v_tvector;\n"
-"invsurface[2] = v_normal;\n"
-"tf_c = ftetransform();\n"
-"tex_c = v_texcoord;\n"
-"gl_Position = tf_c;\n"
+"vec3 w, n, s, t;\n"
+"gl_Position = tf_c = skeletaltransform_wnst(w, n, s, t);\n"
+"tex_c = v_texcoord + e_time * vec2(SCROLL);\n"
+"#ifdef LOCALREFRACT\n"
+"vmt_localuv = v_texcoord;\n"
+"#endif\n"
+"#ifdef REFLECTCUBEMASK\n"
+"incident = w - e_eyepos;\n"
+"invsurface = mat3(s, t, n);\n"
+"#endif\n"
 "}\n"
 "#endif\n"
 
 "#ifdef FRAGMENT_SHADER\n"
 "#include \"sys/fog.h\"\n"
-"void main ( void )\n"
-"{\n"
-"vec2 refl_c;\n"
-"vec3 refr_f;\n"
-"vec3 dudv_f;\n"
-"vec4 out_f = vec4( 1.0, 1.0, 1.0, 1.0 );\n"
-
-"dudv_f = ( texture2D( s_dudvmap, tex_c).xyz);\n"
-"dudv_f += ( texture2D( s_dudvmap, tex_c).xyz);\n"
-"dudv_f -= 1.0 - ( 4.0 / 256.0 );\n"
-"dudv_f = normalize( dudv_f );\n"
-
-// Reflection/View coordinates
-"refl_c = ( 1.0 + ( tf_c.xy / tf_c.w ) ) * 0.5;\n"
-
-"refr_f = texture2D( s_refraction, refl_c + ( dudv_f.st) ).rgb;\n"
-"out_f.rgb = refr_f;\n"
-"#ifdef TINTTEXTURE\n"
-"out_f.rgb *= texture2D( s_diffuse, tex_c ).rgb;\n"
+"#ifdef BLUR\n"
+//surf text begin: surf_screen_soft
+"#ifndef GOT_SURF_SOFT_STEP\n"
+"#define GOT_SURF_SOFT_STEP\n"
+// Frosted glass: one blur step as a part of the screen height.
+// The blur reaches two steps to each side, about 0.4 percent in all.
+"const float SURF_SOFT_STEP = 0.001;\n"
 "#endif\n"
+"#ifndef GOT_surf_screen_soft\n"
+"#define GOT_surf_screen_soft\n"
+"vec3 surf_screen_soft(sampler2D screen, vec2 st)\n"
+"{\n"
+"vec2 size = vec2(textureSize(screen, 0));\n"
+"vec2 u = SURF_SOFT_STEP * vec2(size.y / size.x, 1.0);\n"
 
-"gl_FragColor = out_f;\n"
+// A slightly turned square around the middle. The five places lie in five
+// different, evenly spaced columns and rows, so upright and level lines
+// are spread evenly and do not show up twice.
+"vec3 around = textureLod(screen, st + u * vec2( 1.0,  2.0), 0.0).rgb\n"
+"+ textureLod(screen, st + u * vec2(-2.0,  1.0), 0.0).rgb\n"
+"+ textureLod(screen, st + u * vec2(-1.0, -2.0), 0.0).rgb\n"
+"+ textureLod(screen, st + u * vec2( 2.0, -1.0), 0.0).rgb;\n"
+
+// The weights add up to 1.
+"return textureLod(screen, st, 0.0).rgb * 0.25 + around * 0.1875;\n"
+"}\n"
+"#endif\n"
+//surf text end
+"#endif\n"
+//surf text begin: surf_cube_colour
+"#ifndef GOT_SURF_LUMA\n"
+"#define GOT_SURF_LUMA\n"
+// Luminance shares of red, green and blue (BT.709).
+"const vec3 SURF_LUMA = vec3(0.2126, 0.7152, 0.0722);\n"
+"#endif\n"
+"#ifndef GOT_SURF_MOST\n"
+"#define GOT_SURF_MOST\n"
+// Limits that keep odd input from overflowing.
+"const float SURF_MOST = 65504.0; // brightest colour, largest half float\n"
+"#endif\n"
+"#ifndef GOT_surf_cube_colour\n"
+"#define GOT_surf_cube_colour\n"
+"vec3 surf_cube_colour(vec3 cube, vec3 tint, float contrast, float saturation)\n"
+"{\n"
+// The order matters: tint, contrast, saturation.
+"vec3 c = clamp(cube * tint, 0.0, SURF_MOST);\n"
+"c = mix(c, c * c, clamp(contrast, 0.0, 1.0));\n"
+
+// Saturation may lie outside 0 to 1; the limit only stops overflow.
+"float s = clamp(saturation, -SURF_MOST, SURF_MOST);\n"
+"return mix(vec3(dot(c, SURF_LUMA)), c, s);\n"
+"}\n"
+"#endif\n"
+//surf text end
+"void main()\n"
+"{\n"
+"#ifdef ANIMBUMP\n"
+// Patch 990: AnimatedTexture frames, whole frames at ANIMBUMP a second (vmt/refractanim, GLSL 130).
+"int bumplayers = textureSize(s_bumpanim, 0).z;\n"
+"vec4 nrm = vec4(0.5, 0.5, 1.0, 1.0); // flat while the array is absent: an incomplete texture reads 0 = full warp\n"
+"if (bumplayers > 0)\n"
+"nrm = texture2D(s_bumpanim, vec3(tex_c, floor(mod(e_time * float(ANIMBUMP), float(bumplayers)))));\n"
+"#else\n"
+"vec4 nrm = texture2D(s_bump, tex_c);\n"
+"#endif\n"
+"#ifdef ALPHATEST\n"
+"if (nrm.a < 0.5)\n"
+"discard;\n"
+"#endif\n"
+// Source's normal maps are DX: green is flipped (lightmapped.glsl).
+"vec3 tn = vec3(nrm.r, 1.0 - nrm.g, nrm.b) * 2.0 - 1.0;\n"
+"#ifdef LOCALREFRACT\n"
+// The image is mounted behind the pane. Keep both it and the warp
+// in material coordinates (T down), not the camera's frame.
+"vec2 sc = vmt_localuv;\n"
+"#else\n"
+"vec2 sc = (1.0 + tf_c.xy / tf_c.w) * 0.5;\n"
+"#endif\n"
+"#ifdef NOWARP\n"
+"vec2 rc = sc; // no $normalmap: Source's DX9 Refract has nothing to warp by\n"
+"#else\n"
+"#ifdef REFRSINE\n"
+"vec3 rs = vec3(REFRSINE);\n"
+"float amount = mix(rs.x, rs.y, sin(6.2831853 * e_time / rs.z) * 0.5 + 0.5);\n"
+"#else\n"
+"float amount = float(REFRAMOUNT);\n"
+"#endif\n"
+"#ifdef LOCALREFRACT\n"
+"vec2 rc = sc + vec2(tn.x, -tn.y) * (nrm.a * amount);\n"
+"#else\n"
+"vec2 rc = sc + tn.xy * (nrm.a * amount);\n"
+"#endif\n"
+"#endif\n"
+"#ifdef BLUR\n"
+"vec3 rgb = surf_screen_soft(s_refraction, rc);\n"
+"#else\n"
+"vec3 rgb = texture2D(s_refraction, rc).rgb;\n"
+"#endif\n"
+"vec3 tint = vec3(REFRTINT);\n"
+"#ifdef TINTTEX\n"
+"tint *= 1.3703 * texture2D(s_tint, tex_c).rgb;\n"
+"#endif\n"
+"rgb *= tint;\n"
+"#ifdef REFLECTCUBEMASK\n"
+"vec3 ray = reflect(incident, normalize(invsurface * normalize(tn)));\n"
+"ray = (m_model * vec4(ray, 0.0)).xyz;\n"
+"vec3 spec = textureCube(s_reflectcube, ray).rgb;\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+"if (nrm.a != 0.0 && any(notEqual(vec3(ENVTINT), vec3(0.0))))\n"
+"spec = materialReflection(v_eyepos + (m_model * vec4(incident, 0.0)).xyz, ray, spec);\n"
+"#endif\n"
+//$envmapsaturation may differ from channel to channel here
+"spec *= nrm.a;\n"
+"spec = mix(surf_cube_colour(spec, vec3(ENVTINT), float(ENVCONTRAST), 0.0), surf_cube_colour(spec, vec3(ENVTINT), float(ENVCONTRAST), 1.0), vec3(ENVSAT));\n"
+"rgb += spec;\n"
+"#endif\n"
+"#if defined(NOFOG)\n"
+"gl_FragColor = vec4(rgb, nrm.a);\n"
+"#elif defined(ADDITIVE)\n"
+"gl_FragColor = vec4(fog3additive(rgb), nrm.a); // additive fogs to black\n"
+"#else\n"
+"gl_FragColor = vec4(fog3(rgb), nrm.a);\n"
+"#endif\n"
+"#ifdef OPAQUE\n"
+"gl_FragColor.a = 1.0;\n"
+"#endif\n"
 "}\n"
 "#endif\n"
 },
@@ -262,24 +1237,117 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!permu LIGHTSTYLED\n"
 "!!permu REFLECTCUBEMASK\n"
 "!!permu UPPERLOWER\n"
-"!!samps diffuse upper\n"
+"!!samps diffuse\n"
+//ftesurf (P187): the second base texture is declared only when the material HAS
+//one.  mat_vmt.c used to emit `uppermap "materials/.vtf"` unconditionally, and
+//because the blend factor is vertex alpha -- which mod_vbsp.c:2384 leaves at 1.0
+//on every non-displacement surface -- mix() then returned that missing texture
+//in full and the material's own basetexture was never sampled at all.
+"!!samps !NOBLEND upper\n"
+//$blendmodulatetexture, carried on the free s_lower slot.  g = where the two
+//textures cross over, r = how wide the crossover is.
+"!!samps =BLENDMOD lower\n"
 
 "!!samps lightmap\n"
 "!!samps =LIGHTSTYLED lightmap1 lightmap2 lightmap3\n"
 
 "!!samps =BUMP normalmap\n"
+//ftesurf (P251): $bumpmap2, the SECOND normal map, riding the free s_specular
+//slot.  Same reasoning as $blendmodulatetexture on s_lower above: `specularmap`
+//(gl_shader.c:3531) is a real sampler keyword that mat_vmt.c emits for nothing
+//else, so this costs no engine change and no new interface.  s_fullbright is NOT
+//free -- mat_vmt.c:2463-2466 hands it to any material with $selfillum.
+"!!samps =BUMP2 specular\n"
 
 // envmaps only
 "!!samps =REFLECTCUBEMASK reflectmask reflectcube\n"
 
 "!!permu FAKESHADOWS\n"
 "!!cvardf r_glsl_pcf\n"
+"!!cvardf r_lightmap_bicubic_world=0\n"
 "!!samps =FAKESHADOWS shadowmap\n"
+"!!samps sunvis\n"
+"!!cvar3f r_shadows_color=0.5 0.5 0.5\n"
+"!!cvar3f r_shadows_sunfloor=0 0 0\n"
+"!!cvar3f r_shadows_sunlm=0 0 0\n"
+"!!cvarf hl2_sungate=8\n"
+"!!cvar3f r_shadows_sundir=0 0 -1\n"
+"!!cvarf gl_overbright\n"
+"!!cvarf r_autoexposure_sky=1\n"
+"!!cvarf r_lightmap=0\n"
+"!!cvarf hl2_envmap_unbuilt=0.25\n"
+"!!cvarf hl2_cubemaps_unbuilt=0\n"
+"!!cvarf r_shadows_bias=0.5\n"
+"!!cvarf r_shadows_worldbias=0\n"
+"!!cvarf r_snowcover=0\n"
+"!!cvar3f r_snowcover_slope=0.73 0.78\n"
 
 "#include \"sys/defs.h\"\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+"varying vec3 rayOrigin;\n"
+"#endif\n"
+
+"#if !defined(NOSNOW) && !defined(ADDITIVE)\n"
+"#define SNOWCOVER //FTESurf Patch 2287: floor snow, r_snowcover (mat_vmt.c sets NOSNOW on decals and see-through materials)\n"
+"#endif\n"
+
+//ftesurf (P189): the TextureScroll proxy, as a constant velocity in texture
+//units per second.  Same idiom as defaultwall.glsl's FLOWV.
+"#ifndef SCROLL\n"
+"#define SCROLL 0.0,0.0\n"
+"#endif\n"
+
+
+//ftesurf (P188): $color / $color2, the per-material tint.  Source multiplies the
+//albedo by it; e_colourident cannot carry it because that is the entity's
+//colormod, one value for a whole entity, and this is per-material.  Not clamped
+//-- values above 1 are authored deliberately.
+"#ifndef COLOR\n"
+"#define COLOR 1.0,1.0,1.0\n"
+"#endif\n"
+
+
+//ftesurf (P187): $alpha, as a compile-time constant.  A Source material's
+//opacity is a scalar on the material, not on the entity, so e_colourident (the
+//entity's colormod/alpha) cannot carry it -- and this generator emits a
+//top-level `program` with no pass, so `alphagen const` has nowhere to live.
+//The #define is the same mechanism ENVTINT/ENVSAT already use.
+"#ifndef ALPHA\n"
+"#define ALPHA 1.0\n"
+"#endif\n"
+
+//FTESurf Patch 268 B: $envmaptint / $envmapsaturation / $envmapcontrast.  This
+//shader is the one VMT program that never applied any of them -- its envmap block
+//added the raw cube sample -- so it never needed the defaults either.  They live
+//here now, in the same spelling lightmapped.glsl uses (mat_vmt.c emits
+//"#ENVTINT=%f,%f,%f" and "#ENVSAT=%f,%f,%f"), and each default is the identity:
+//tint 1, saturation 1, contrast 0 reproduce today's picture exactly.
+"#ifndef ENVTINT\n"
+"#define ENVTINT 1.0,1.0,1.0\n"
+"#endif\n"
+
+"#ifndef ENVSAT\n"
+"#define ENVSAT 1.0,1.0,1.0\n"
+"#endif\n"
+
+"#ifndef ENVCONTRAST\n"
+"#define ENVCONTRAST 0.0\n"
+"#endif\n"
 
 "varying vec2 tex_c;\n"
+"#ifdef SNOWCOVER\n"
+"varying vec4 snoww; //world position, world normal's z\n"
+"#endif\n"
 "varying vec4 vex_color;\n"
+
+//ftesurf (P251): $seamless_scale, the same triplanar projection lightmapped.glsl
+//gained in this patch and for the same reason -- 12 of the library's 26
+//$seamless_scale materials are WorldVertexTransition, so implementing it only in
+//the other shader would have covered less than half of them.
+"#ifdef SEAMLESS\n"
+"varying vec3 seam_c; //world position * $seamless_scale\n"
+"varying vec3 seam_n; //world normal: how much of each of the three\n"
+"#endif\n"
 
 "varying vec2 lm0;\n"
 
@@ -288,7 +1356,12 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 
 "#ifdef FAKESHADOWS\n"
+"varying vec3 shsunt; //FTESurf Patch 1781: toward the sun in the surface's (s, t, n), as lightmapped.glsl\n"
+"uniform vec3 cvar_r_shadows_sundir; //the sun VRAD baked with (the plugin's; shadow_control may aim the shadows elsewhere)\n"
 "varying vec4 vtexprojcoord;\n"
+"#ifdef FAKESHADOWS_CASCADE\n"
+"varying vec3 shwpos; //FTESurf Patch 1762: world position for the sun cascades (sys/pcf.h CascadeShadowFilter)\n"
+"#endif\n"
 "#endif\n"
 
 /* CUBEMAPS ONLY */
@@ -311,9 +1384,24 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "void main ()\n"
 "{\n"
 "lightmapped_init();\n"
-"tex_c = v_texcoord;\n"
+"tex_c = v_texcoord + e_time * vec2(SCROLL);\n"
 "gl_Position = ftetransform();\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+"rayOrigin = (m_model * vec4(v_position.xyz, 1.0)).xyz;\n"
+"#endif\n"
 "vex_color = v_colour;\n"
+"#ifdef SNOWCOVER\n"
+"{ //FTESurf Patch 2287: world position and normal's z (a decal's scene tris have no normal: 0, no snow)\n"
+"vec3 sn = (m_model * vec4(v_normal, 0.0)).xyz;\n"
+"float sl = dot(sn, sn);\n"
+"snoww = vec4((m_model * vec4(v_position.xyz, 1.0)).xyz, sl > 0.0 ? sn.z * inversesqrt(sl) : 0.0);\n"
+"}\n"
+"#endif\n"
+
+"#ifdef SEAMLESS\n"
+"seam_c = (m_model * vec4(v_position.xyz, 1.0)).xyz * float(SEAMLESS);\n"
+"seam_n = (m_model * vec4(v_normal, 0.0)).xyz;\n"
+"#endif\n"
 
 /* CUBEMAPS ONLY */
 "#ifdef REFLECTCUBEMASK\n"
@@ -327,6 +1415,14 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 
 "#ifdef FAKESHADOWS\n"
 "vtexprojcoord = (l_cubematrix*vec4(v_position.xyz, 1.0));\n"
+"#ifdef FAKESHADOWS_CASCADE\n"
+"shwpos = (m_model*vec4(v_position.xyz, 1.0)).xyz;\n"
+"#endif\n"
+"{\n"
+"vec3 tosun = -cvar_r_shadows_sundir;\n"
+"shsunt = vec3(dot(tosun, (m_model*vec4(v_svector, 0.0)).xyz), dot(tosun, (m_model*vec4(v_tvector, 0.0)).xyz),\n"
+"dot(tosun, (m_model*vec4(v_normal, 0.0)).xyz));\n"
+"}\n"
 "#endif\n"
 "}\n"
 "#endif\n"
@@ -335,18 +1431,168 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#include \"sys/fog.h\"\n"
 
 "#ifdef FAKESHADOWS\n"
+//FTESurf Patch 1918: a world face takes r_shadows_worldbias, not the models' r_shadows_bias (sys/pcf.h)
+"uniform float cvar_r_shadows_bias;\n"
+"uniform float cvar_r_shadows_worldbias;\n"
+"#define CASCADE_ZUNBIAS (cvar_r_shadows_bias - cvar_r_shadows_worldbias)\n"
 "#include \"sys/pcf.h\"\n"
 "#endif\n"
 
-"#ifdef LIGHTSTYLED\n"
-"#define LIGHTMAP0 texture2D(s_lightmap0, lm0).rgb\n"
-"#define LIGHTMAP1 texture2D(s_lightmap1, lm1).rgb\n"
-"#define LIGHTMAP2 texture2D(s_lightmap2, lm2).rgb\n"
-"#define LIGHTMAP3 texture2D(s_lightmap3, lm3).rgb\n"
+//FTESurf Patch 1275: a cubic B-spline over the lightmap in four bilinear taps, as HL2's 20th-anniversary
+//update filters it. Each face's block has a one-texel copy of its edge around it (r_surf.c SURF_LMPAD).
+"#if r_lightmap_bicubic_world\n"
+"vec3 lm_bicubic(sampler2D s, vec2 c)\n"
+"{\n"
+"vec2 p = c * e_lmsize.xy - 0.5;\n"
+"vec2 f = fract(p);\n"
+"vec2 f2 = f * f, f3 = f2 * f;\n"
+"vec2 w0 = (1.0 - 3.0*f + 3.0*f2 - f3) / 6.0;\n"
+"vec2 w1 = (4.0 - 6.0*f2 + 3.0*f3) / 6.0;\n"
+"vec2 w3 = f3 / 6.0;\n"
+"vec2 g0 = w0 + w1, g1 = 1.0 - g0;\n"
+"vec2 b = p - f + 0.5;\n"
+"vec2 h0 = (b - 1.0 + w1 / g0) * e_lmsize.zw, h1 = (b + 1.0 + w3 / g1) * e_lmsize.zw;\n"
+"return g0.y * (g0.x * texture2D(s, h0).rgb + g1.x * texture2D(s, vec2(h1.x, h0.y)).rgb) +\n"
+"g1.y * (g0.x * texture2D(s, vec2(h0.x, h1.y)).rgb + g1.x * texture2D(s, h1).rgb);\n"
+"}\n"
+"#define LMSAMPLE(s,c) lm_bicubic(s, c)\n"
 "#else\n"
-"#define LIGHTMAP texture2D(s_lightmap, lm0).rgb \n"
+"#define LMSAMPLE(s,c) texture2D(s, c).rgb\n"
+"#endif\n"
+"#ifdef LIGHTSTYLED\n"
+"#define LIGHTMAP0 LMSAMPLE(s_lightmap0, lm0)\n"
+"#define LIGHTMAP1 LMSAMPLE(s_lightmap1, lm1)\n"
+"#define LIGHTMAP2 LMSAMPLE(s_lightmap2, lm2)\n"
+"#define LIGHTMAP3 LMSAMPLE(s_lightmap3, lm3)\n"
+"#else\n"
+"#define LIGHTMAP LMSAMPLE(s_lightmap, lm0)\n"
 "#endif\n"
 
+//surf text begin: surf_cube_colour surf_three_sides surf_layer_edge
+"#if __VERSION__ < 130\n"
+"#define texture texture2D\n"
+"#endif\n"
+"#ifndef GOT_SURF_LUMA\n"
+"#define GOT_SURF_LUMA\n"
+// Luminance shares of red, green and blue (BT.709).
+"const vec3 SURF_LUMA = vec3(0.2126, 0.7152, 0.0722);\n"
+"#endif\n"
+"#ifndef GOT_SURF_MOST\n"
+"#define GOT_SURF_MOST\n"
+// Limits that keep odd input from overflowing.
+"const float SURF_MOST = 65504.0; // brightest colour, largest half float\n"
+"#endif\n"
+"#ifndef GOT_SURF_TINY\n"
+"#define GOT_SURF_TINY\n"
+"const float SURF_TINY = 1.0e-6;  // smallest divisor\n"
+"#endif\n"
+"#ifndef GOT_surf_cube_colour\n"
+"#define GOT_surf_cube_colour\n"
+"vec3 surf_cube_colour(vec3 cube, vec3 tint, float contrast, float saturation)\n"
+"{\n"
+// The order matters: tint, contrast, saturation.
+"vec3 c = clamp(cube * tint, 0.0, SURF_MOST);\n"
+"c = mix(c, c * c, clamp(contrast, 0.0, 1.0));\n"
+
+// Saturation may lie outside 0 to 1; the limit only stops overflow.
+"float s = clamp(saturation, -SURF_MOST, SURF_MOST);\n"
+"return mix(vec3(dot(c, SURF_LUMA)), c, s);\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_three_sides\n"
+"#define GOT_surf_three_sides\n"
+"vec4 surf_three_sides(sampler2D image, vec3 p, vec3 n)\n"
+"{\n"
+// Squares have no kink at 0, unlike abs, so no crease can be seen.
+// The tiny extra keeps the sum above 0 even for an empty normal.
+"vec3 share = min(n * n, 1.0) + SURF_TINY;\n"
+"share /= share.x + share.y + share.z;\n"
+
+"return texture(image, p.zy) * share.x\n"
+"+ texture(image, p.xz) * share.y\n"
+"+ texture(image, p.xy) * share.z;\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surfl_STEP\n"
+"#define GOT_surfl_STEP\n"
+// Narrowest border between two layers. A power of two, so 1 - step is exact.
+"const float surfl_STEP = 1.0 / 4096.0;\n"
+"#endif\n"
+"#ifndef GOT_surf_layer_edge\n"
+"#define GOT_surf_layer_edge\n"
+// Share of the second ground layer.
+"float surf_layer_edge(float amount, vec2 guide)\n"
+"{\n"
+// The soft zone is cut off at 0 and 1, so the end values of amount
+// always give one pure layer. It never gets narrower than one step.
+"float lo = clamp(guide.y - guide.x, 0.0, 1.0 - surfl_STEP);\n"
+"float hi = min(max(guide.y + guide.x, lo + surfl_STEP), 1.0);\n"
+
+"float t = clamp((amount - lo) / (hi - lo), 0.0, 1.0);\n"
+"return t * t * (3.0 - 2.0 * t); // flat at both ends, so no crease\n"
+"}\n"
+"#endif\n"
+//surf text end
+//$seamless_scale sampling -- see lightmapped.glsl.  Applied to the base, the SECOND base and both normal maps.
+//NOT applied to $blendmodulatetexture, which keeps the painted coordinates.
+"#ifdef SEAMLESS\n"
+"#define SEAMSAMP(s) surf_three_sides(s, seam_c, seam_n)\n"
+"#else\n"
+"#define SEAMSAMP(s) texture2D(s, tex_c)\n"
+"#endif\n"
+
+"#ifdef FAKESHADOWS\n"
+"uniform vec3 cvar_r_shadows_color;  //FTESurf Patch 1732\n"
+"uniform vec3 cvar_r_shadows_sunfloor;\n"
+"#endif\n"
+"uniform vec3 cvar_r_shadows_sunlm;  //FTESurf Patch 1781\n"
+"uniform float cvar_hl2_sungate; //FTESurf Patch 1813\n"
+"#if defined(FAKESHADOWS) && defined(FAKESHADOWS_CASCADE) && FAKESHADOWS_COUNT > 1\n"
+//FTESurf Patch 1813: the least lit of 8 taps r texels out in the tightest cascade holding the pixel (1: no cascade shadow
+//near). A cascade's leak at a contact edge is a thin strip beside its own shadow; VRAD's unlit luxels are not
+"float CascadeShadowNear(sampler2DShadow smap, vec3 wpos, float r)\n"
+"{\n"
+"for (int i = 0; i < FAKESHADOWS_SUNCELLS; i++)\n"
+"{\n"
+"vec4 cp = l_fakeshadowworld[i] * vec4(wpos, 1.0);\n"
+"vec3 c = (cp.xyz/cp.w + vec3(1.0)) * 0.5;\n"
+"float e = max(max(abs(c.x-0.5), abs(c.y-0.5)), abs(c.z-0.5));\n"
+"if (e < 0.47 || (i == FAKESHADOWS_SUNCELLS-1 && e < 0.5))\n"
+"{\n"
+"vec3 sc = vec3(l_fakeshadowcell[i].xy + c.xy*l_fakeshadowcell[i].zw, c.z);\n"
+"return min(min(min(cascsamp(-r,-r), cascsamp(r,-r)), min(cascsamp(-r,r), cascsamp(r,r))),\n"
+"min(min(cascsamp(0.0,-r), cascsamp(0.0,r)), min(cascsamp(-r,0.0), cascsamp(r,0.0))));\n"
+"}\n"
+"}\n"
+"return 1.0;\n"
+"}\n"
+"#endif\n"
+"uniform float cvar_gl_overbright;\n"
+"uniform float cvar_r_autoexposure_sky; //FTESurf Patch 1811: Source exposes the envmap with the rest of the pixel\n"
+//FTESurf Patch 2329 (Lex, 14 Dec: "a cvar for lightmap ... the world in a solid white texture with the lightmap
+//drawn on it, and also in point filtering mode ... r_lightmap 0/1/2 did nothing"): r_lightmap 1 = white surfaces
+//under their lightmap (the engine's own r_lightmap shader never reaches a Source material), 2 = the same with each
+//lightmap texel drawn as a block (snapped to texel centres with e_lmsize, as the bicubic filter reads it).
+"uniform float cvar_r_lightmap;\n"
+"vec2 lmview_c(vec2 c)\n"
+"{\n"
+"return (cvar_r_lightmap > 1.5) ? (floor(c * e_lmsize.xy) + 0.5) * e_lmsize.zw : c;\n"
+"}\n"
+"vec3 lightmap_view()\n"
+"{\n"
+"#ifdef LIGHTSTYLED\n"
+"return texture2D(s_lightmap0, lmview_c(lm0)).rgb * e_lmscale[0].rgb + texture2D(s_lightmap1, lmview_c(lm1)).rgb * e_lmscale[1].rgb +\n"
+"texture2D(s_lightmap2, lmview_c(lm2)).rgb * e_lmscale[2].rgb + texture2D(s_lightmap3, lmview_c(lm3)).rgb * e_lmscale[3].rgb;\n"
+"#else\n"
+"return texture2D(s_lightmap, lmview_c(lm0)).rgb * e_lmscale.rgb;\n"
+"#endif\n"
+"}\n"
+"uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt; //FTESurf Patch 2320\n"
+"#ifdef ENVDEFAULT //FTESurf Patch 2320: a build-dependent cube (env_cubemap / vbsp's c*_*_* / cubemapdefault) on a map that never built one\n"
+"#define ENVBUILT mix(1.0, cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt)\n"
+"#else\n"
+"#define ENVBUILT 1.0\n"
+"#endif\n"
 "vec3 lightmap_fragment()\n"
 "{\n"
 "vec3 lightmaps;\n"
@@ -359,32 +1605,366 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#else\n"
 "lightmaps  = LIGHTMAP * e_lmscale.rgb;\n"
 "#endif\n"
-
-/* the light we're getting is always too bright */
-"lightmaps *= 0.75;\n"
-
-/* clamp at 1.5 */
-"if (lightmaps.r > 1.5)\n"
-"lightmaps.r = 1.5;\n"
-"if (lightmaps.g > 1.5)\n"
-"lightmaps.g = 1.5;\n"
-"if (lightmaps.b > 1.5)\n"
-"lightmaps.b = 1.5;\n"
-
+//Patch 1269: no 0.75 scale or 1.5 clamp, as lightmapped.glsl since e4c4938ef: a blended
+//displacement drew at 3/4 of the flat face beside it (surf_starvald's floor seam).
 "return lightmaps;\n"
 "}\n"
+"#ifdef LDRLIGHT\n"
+//FTESurf Patch 2883 (Lex: surf_anubis "a bit dark compared to momentum mod"): a map with no HDR light, lit as Source
+//lights it. The light is kept as half its 1/2.2 power in a byte, read back through the sRGB curve, scaled by 2^2.2
+//and multiplied in linear light: about a tenth more light in the dark, none in the bright. k: the light's display scale.
+"vec3 ldr_lit(vec3 tex, vec3 lmv, vec3 k, float bump)\n"
+"{\n"
+"vec3 l = max(lmv, vec3(0.0)) / k, t = max(tex, vec3(0.0));\n"
+"l = mix(l / 12.92, pow((l + 0.055) / 1.055, vec3(2.4)), step(0.04045, l));\n"
+"l = min(0.5 * pow(l, vec3(1.0/2.2)), vec3(1.0));\n"
+"l = mix(l / 12.92, pow((l + 0.055) / 1.055, vec3(2.4)), step(0.04045, l)) * (4.5947934 * bump);\n"
+"l *= mix(t / 12.92, pow((t + 0.055) / 1.055, vec3(2.4)), step(0.04045, t));\n"
+"return k * mix(l * 12.92, 1.055 * pow(l, vec3(1.0/2.4)) - 0.055, step(0.0031308, l));\n"
+"}\n"
+"#endif\n"
+
+"#ifdef SNOWCOVER\n"
+//FTESurf Patch 2287: procedural floor snow (ENGINE_PATCHES.md). The same block is in lightmapped.glsl and
+//engine/shaders/glsl/defaultwall.glsl; change all three together.
+"uniform float cvar_r_snowcover;\n"
+"uniform vec3 cvar_r_snowcover_slope;\n"
+"float snow_hash(vec2 p)\n"
+"{\n"
+"vec3 q = fract(vec3(p.xyx) * 0.1031);\n"
+"q += dot(q, q.yzx + 33.33);\n"
+"return fract((q.x + q.y) * q.z);\n"
+"}\n"
+"float snow_noise(vec2 p)\n"
+"{\n"
+"vec2 i = floor(p);\n"
+"vec2 f = fract(p);\n"
+"f = f * f * (3.0 - 2.0 * f);\n"
+"return mix(mix(snow_hash(i), snow_hash(i + vec2(1.0, 0.0)), f.x),\n"
+"mix(snow_hash(i + vec2(0.0, 1.0)), snow_hash(i + vec2(1.0, 1.0)), f.x), f.y);\n"
+"}\n"
+//FTESurf Patch 2531: snow_noise and its slope (x, then d/dx d/dy) from one set of corners
+"vec3 snow_noise_d(vec2 p)\n"
+"{\n"
+"vec2 i = floor(p);\n"
+"vec2 f = fract(p);\n"
+"vec2 u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);\n"
+"float a = snow_hash(i), b = snow_hash(i + vec2(1.0, 0.0)), c = snow_hash(i + vec2(0.0, 1.0)), k = a - b - c + snow_hash(i + vec2(1.0, 1.0));\n"
+"return vec3(a + (b - a) * u.x + (c - a) * u.y + k * u.x * u.y, du * vec2(b - a + k * u.y, c - a + k * u.x));\n"
+"}\n"
+// P2678: powder value and analytic slope. Mix the four lattice corners together
+// in one vector. Binary fractions keep shared corner coordinates identical;
+// no extra texture, per-frame seed or view-dependent phase.
+"vec3 snow_powder(vec2 p)\n"
+"{\n"
+"vec2 i = floor(p), f = fract(p);\n"
+"vec4 v = fract(vec4(i, i + 1.0) * (vec4(191.0, 281.0, 191.0, 281.0) / 1024.0));\n"
+"vec4 x = v.xzxz, y = v.yyww;\n"
+"vec4 h = fract((x * x + y) * (y * y + x) * 251.0);\n"
+"vec2 u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);\n"
+"vec2 b = h.yz - h.x;\n"
+"float k = (h.w - h.z) - b.x;\n"
+"return vec3((h.x - 0.5) + dot(b, u) + k * u.x * u.y, du * (b + k * u.yx));\n"
+"}\n"
+// P2678: procedural mip rolloff. Foot is the RMS projected pixel width on
+// the snow, not distance to the camera. Slope needs a wider filter than
+// value noise. Each band reaches zero smoothly before we skip its work.
+"vec3 snow_detail(vec2 xy, vec2 p, float big, float mid, float fine, float foot)\n"
+"{\n"
+"float grain = snow_powder(p * 0.2).x * (1.0 - smoothstep(0.0, 5.0 * 0.65, foot));\n"
+"vec3 c = vec3(0.91, 0.93, 0.97) * (0.95 + 0.14 * (big - 0.5) + 0.06 * (fine - 0.5) + 0.08 * grain);\n"
+"float r9 = 1.0 - smoothstep(0.0, 9.0 * 0.42, foot);\n"
+"if (r9 > 0.0)\n"
+"{\n"
+// P2531/P2633: keep the original broad drifts, relief and wind.
+"vec2 q = xy * (1.0/9.0);\n"
+"vec3 hd = snow_noise_d(q);\n"
+"float r2 = 1.0 - smoothstep(0.0, 2.25 * 0.42, foot);\n"
+"if (r2 > 0.0)\n"
+"{\n"
+"mat2 turn = mat2(0.8, 0.6, -0.6, 0.8);\n"
+"vec3 h4 = snow_powder(turn * q * 4.0 + 7.31);\n"
+"hd += vec3(h4.x, 4.0 * (h4.yz * turn)) * (0.14 * r2);\n"
+"}\n"
+// One more quarter-cell octave. Rotate its slope back into world space.
+"vec2 scatter = vec2(0.0);\n"
+"float r16 = 1.0 - smoothstep(0.0, 0.5625 * 0.42, foot);\n"
+"if (r16 > 0.0)\n"
+"{\n"
+"mat2 turn = mat2(12.0, -5.0, 5.0, 12.0) * (1.0/13.0);\n"
+"vec3 h16 = snow_powder(turn * xy * (16.0/9.0) + 17.3);\n"
+"hd.yz += (h16.yz * turn) * (0.52 * r16);\n"
+"scatter = h16.yz * 0.26; // unfiltered: the crystal positions must not move with the eye\n"
+"}\n"
+"float relief = dot(hd.yz, vec2(0.14, 0.1));\n"
+"float wind = sin(fract(dot(xy, vec2(0.6, 0.8)) * (1.0/14.0)) * 6.2831853 + mid * 9.0 + big * 4.0);\n"
+"float g = snow_powder(xy * (1.0/3.0)).x * 0.07 * (1.0 - smoothstep(0.0, 3.0 * 0.65, foot));\n"
+"float r1 = 1.0 - smoothstep(0.0, 0.75 * 0.65, foot);\n"
+"if (r1 > 0.0)\n"
+// P2680: stronger where the crystals below have faded: no soft band between near and far.
+"g += snow_powder(mat2(0.6, -0.8, 0.8, 0.6) * xy * (4.0/3.0) + 3.17).x * ((0.065 + 0.05 * smoothstep(0.05, 0.2, foot)) * r1);\n"
+"float dust = 1.0 - smoothstep(0.0, 0.1875 * 0.70, foot);\n"
+"if (dust > 0.0)\n"
+"{\n"
+"float ice = snow_powder(mat2(0.28, 0.96, -0.96, 0.28) * xy * (16.0/3.0) + 5.76 + scatter).x;\n"
+// Bright tips, softer troughs; compensate the mean of the squared noise.
+"g += (ice * (0.24 + 0.22 * ice) - 0.010) * dust;\n"
+"}\n"
+"c *= 1.0 + (relief * 0.6 + wind * 0.025 + (hd.x - 0.5) * 0.05) * r9 + g;\n"
+"c *= vec3(1.0) - vec3(0.03, 0.015, 0.0) * clamp(-relief * 6.0, 0.0, 1.0) * r9;\n"
+"}\n"
+"return c;\n"
+"}\n"
+//the light's own tint taken half off the snow, so it reads as snow under coloured light; dark stays dark
+"vec3 snow_light(vec3 light)\n"
+"{\n"
+"float l = dot(light, vec3(0.299, 0.587, 0.114));\n"
+"return mix(vec3(1.0), vec3(l) / max(light, vec3(0.25 * l + 1e-4)), 0.5);\n"
+"}\n"
+//rgb: the snow's albedo (a glint goes above 1), a: how much of the pixel it covers. Call in uniform control flow
+//(the glints' derivatives).
+"vec4 snow_cover(vec3 wp, float nz)\n"
+"{\n"
+"#ifndef GL_ES\n"
+"vec2 jx = dFdx(wp.xy), jy = dFdy(wp.xy); //before any early return\n"
+"#endif\n"
+//walkable floors (z >= 0.7) covered, surf ramps clear: the band's edge broken by the noise (+-0.03)
+"vec2 band = cvar_r_snowcover_slope.y > cvar_r_snowcover_slope.x ? cvar_r_snowcover_slope.xy : vec2(0.73, 0.78);\n"
+"if (nz < band.x - 0.03)\n"
+"return vec4(0.0); //walls, ramps and ceilings pay for nothing more\n"
+"vec2 p = wp.xy + wp.z * vec2(0.37, 0.23); //floors at other heights get other drifts\n"
+"float big = snow_noise(p * (1.0/384.0));\n"
+"float mid = snow_noise(p * (1.0/96.0));\n"
+"float fine = snow_noise(p * (1.0/20.0));\n"
+"vec3 e = v_eyepos - wp;\n"
+"float d = length(e);\n"
+"float k = smoothstep(band.x, band.y, nz + (mid - 0.5) * 0.04 + (fine - 0.5) * 0.02);\n"
+//below 1 the drifts thin out where the noise is low
+"float a = min(cvar_r_snowcover, 1.0);\n"
+"k *= clamp((big * 0.55 + mid * 0.3 + fine * 0.15 + a - 1.0) * 5.0 + a, 0.0, 1.0);\n"
+"#ifndef GL_ES\n"
+"float foot = sqrt(0.5 * (dot(jx, jx) + dot(jy, jy)));\n"
+"#else\n"
+"float foot = d * 0.002;\n"
+"#endif\n"
+"vec3 c = snow_detail(wp.xy, p, big, mid, fine, foot);\n"
+"#ifndef GL_ES\n"
+//glints: one 3-unit cell in twelve holds a crystal, drawn as a dot about two pixels wide (the floor's
+//world units per pixel from the derivatives), lit when the eye lines up with its facet (light from above)
+"float det = jx.x * jy.y - jx.y * jy.x;\n"
+"float gfade = (1.0 - smoothstep(384.0, 896.0, d)) * (1.0 - smoothstep(0.12, 0.6, foot));\n"
+"if (k > 0.0 && gfade > 0.0 && abs(det) > 1e-6)\n"
+"{\n"
+"vec2 cell = floor(wp.xy * (1.0/3.0)) + floor(wp.z * (1.0/48.0)) * 17.0;\n"
+"if (snow_hash(cell) > 0.92)\n"
+"{\n"
+"vec2 at = (floor(wp.xy * (1.0/3.0)) + 0.2 + 0.6 * vec2(snow_hash(cell + 7.1), snow_hash(cell + 3.7))) * 3.0 - wp.xy;\n"
+"vec2 px = vec2(jy.y * at.x - jy.x * at.y, jx.x * at.y - jx.y * at.x) / det;\n"
+"vec3 fn = normalize(vec3(snow_hash(cell + 19.3) - 0.5, snow_hash(cell + 47.9) - 0.5, 0.6));\n"
+"float g = pow(max(dot(fn, normalize(e / max(d, 1.0) + vec3(0.0, 0.0, 1.0))), 0.0), 48.0);\n"
+"c += vec3(2.0 * g * gfade * (1.0 - smoothstep(0.6, 1.4, length(px))));\n"
+"}\n"
+"}\n"
+"#endif\n"
+"return vec4(c, k);\n"
+"}\n"
+"#endif\n"
 
 "void main (void)\n"
 "{\n"
 "vec4 diffuse_f;\n"
-"diffuse_f.rgb = mix(texture2D(s_diffuse, tex_c).rgb,  texture2D(s_upper, tex_c).rgb, vex_color.a);\n"
-"diffuse_f.a = 1.0;\n"
+// Evaluate the snow footprint before any alpha-test discard.
+"float snowk = 0.0;\n"
+"#ifdef SNOWCOVER\n"
+"vec3 snowc = vec3(0.0);\n"
+"if (cvar_r_snowcover > 0.0 && e_colourident.a >= 1.0)\n"
+"{\n"
+"vec4 snow = snow_cover(snoww.xyz, snoww.w);\n"
+"snowc = snow.rgb * e_colourident.rgb;\n"
+"snowk = snow.a;\n"
+"}\n"
+"#endif\n"
+
+// ftesurf (P187): this used to be
+//     diffuse_f.rgb = mix(s_diffuse, s_upper, vex_color.a);
+//     diffuse_f.a = 1.0;
+// and both lines were wrong.
+//
+// THE ALPHA.  Forcing it to 1.0 meant that mat_vmt.c's
+// `progblendfunc src_alpha one_minus_src_alpha` -- which it emits for
+// every $translucent material -- always blended with src_alpha == 1,
+// i.e. fully opaque.  The surface therefore looked solid while still
+// paying the entire cost of transparency: a blend cannot write depth,
+// so it is sorted back-to-front and everything behind it is drawn
+// anyway.  That is both "the smoke is solid" and part of "the map runs
+// at 30fps", from one line.  lightmapped.glsl never did this, which is
+// why an ordinary $translucent LightmappedGeneric has always blended
+// correctly and only this shader was reported broken.
+//
+// THE MIX.  See the !!samps note above: with no second texture the mix
+// returned a missing image in full.  #NOBLEND is now emitted for
+// exactly that case and the sampler is not even declared.
+"vec4 base_f = SEAMSAMP(s_diffuse);\n"
+
+"#ifdef NOBLEND\n"
+"diffuse_f = base_f;\n"
+"#else\n"
+"float blend = vex_color.a;\n"
+"#ifdef BLENDMOD\n"
+// The guide picture gives the border a natural shape: green is the amount at which it lies, red how far the
+// soft zone reaches to either side.  That is what makes a blend read as gravel through tarmac rather than as
+// a fade.  surf_layer_edge: P3044, sys/surf_layers.h.
+"blend = surf_layer_edge(blend, texture2D(s_lower, tex_c).rg);\n"
+"#endif\n"
+"diffuse_f = mix(base_f, SEAMSAMP(s_upper), blend);\n"
+"#endif\n"
+
+//$alphatest.  mat_vmt.c has always emitted #MASK/#MASKLT for this
+//material type and this shader has never read it, so an alpha-masked
+//transition surface came out as a solid rectangle.
+"#ifdef MASKLT\n"
+"#ifdef FTE_ALPHACOVERAGE // FTESurf Patch 1262: under MSAA the test's edge is a pixel of coverage, not a cut\n"
+"float a2c = (diffuse_f.a - float(MASK)) / max(fwidth(diffuse_f.a), 0.0001) + 0.5;\n"
+"if (e_alphacoverage > 0.0 ? a2c <= 0.0 : diffuse_f.a < float(MASK))\n"
+"discard;\n"
+"#else\n"
+"if (diffuse_f.a < float(MASK))\n"
+"discard;\n"
+"#endif\n"
+"#endif\n"
+
+//ftesurf (P232): $vertexcolor / $vertexalpha, the per-vertex tint and opacity.
+//
+//AFTER the $alphatest discard on purpose.  Source's alpha test reads the
+//TEXTURE's alpha, so a region the mapper painted to fade has to fade -- if the
+//vertex value were folded in first, the faded end of the ramp would fall under
+//MASK and be cut out instead, which is a hole rather than a gradient.
+//
+//In the blended path vex_color.a is ALSO the mix factor, so a material asking
+//for both would be spending one channel twice.  No such material exists: see
+//the census in mat_vmt.c beside the #VERTEXALPHA emit.
+"#ifdef VERTEXCOL\n"
+"diffuse_f.rgb *= vex_color.rgb;\n"
+"#endif\n"
+"#ifdef VERTEXALPHA\n"
+"diffuse_f.a *= vex_color.a;\n"
+"#endif\n"
+
+//FTESurf Patch 1288: $color in linear light, as LightmappedGeneric (see lightmapped.glsl)
+"diffuse_f.rgb *= e_colourident.rgb * pow(vec3(COLOR), vec3(1.0/2.2)); //FTESurf Patch 1250: a brush entity's rendercolor\n"
 
 /* deluxemapping isn't working on Source BSP yet, FIXME */
-"diffuse_f.rgb *= lightmap_fragment();\n"
-
+"vec3 lmv = lightmap_fragment();\n"
+"#ifdef SNOWCOVER\n"
+"vec3 snowbase = diffuse_f.rgb;\n"
+"if (snowk > 0.0)\n"
+"diffuse_f.rgb = mix(snowbase, snowc * snow_light(lmv), snowk);\n"
+"#endif\n"
+"float rnmlin = -1.0; //FTESurf Patch 1781: set once the radiosity weights are in lmv\n"
+//the world's e_lmscale also carries 2^gl_overbright (its texels are stored that much smaller, Surf_LightmapShift --
+//MDLF_NEEDOVERBRIGHT), which a prop's light does not
+"float shob = exp2(clamp(floor(cvar_gl_overbright), 0.0, 2.0));\n"
 "#ifdef FAKESHADOWS\n"
-"diffuse_f.rgb *= ShadowmapFilter(s_shadowmap, vtexprojcoord);\n"
+//FTESurf Patch 1732: shlit 0 shadowed .. 1 lit (the filter's 0.5..1)
+"#ifdef FAKESHADOWS_CASCADE\n"
+"float shlit = 2.0*CascadeShadowFilter(s_shadowmap, vtexprojcoord, shwpos) - 1.0; //FTESurf Patch 1762\n"
+"#else\n"
+"float shlit = 2.0*ShadowmapFilter(s_shadowmap, vtexprojcoord) - 1.0;\n"
+"#endif\n"
+"#endif\n"
+"if (cvar_r_shadows_sunlm.r + cvar_r_shadows_sunlm.g + cvar_r_shadows_sunlm.b > 0.0)\n"
+"{ //FTESurf Patch 1781: Strata's world sun.  Style 0 is the indirect light and s_sunvis (1 - page) the sun VRAD baked\n"
+//over it (VBSP_SunPageToIndirect): the bake goes back on, or under the cascades with the world in them the sun at
+//this pixel's N.L -- VRAD's 0.984 * N.L^1.4 at full sun -- shadowed by them, the bake again by 0.35 of the outer
+//cascade (its own fade starts there).  In linear light: lmv is the texel's sRGB times e_lmscale.
+"#ifdef LIGHTSTYLED\n"
+"vec3 shk = max(e_lmscale[0].rgb / shob, vec3(1e-4));\n"
+"#else\n"
+"vec3 shk = max(e_lmscale.rgb / shob, vec3(1e-4));\n"
+"#endif\n"
+"vec3 lml = max(lmv, vec3(0.0)) / shk;\n"
+"lml = mix(lml / 12.92, pow((lml + 0.055) / 1.055, vec3(2.4)), step(0.04045, lml));\n"
+"float sunbake = 1.0 - LMSAMPLE(s_sunvis, lm0).r; //filtered as the lightmap is (P1275 bicubic)\n"
+"vec3 sun = cvar_r_shadows_sunlm * sunbake;\n"
+"#ifdef FAKESHADOWS\n"
+"sun *= clamp(shlit, 0.0, 1.0); //a shadow takes the baked sun out where the live sun is not drawn (worldcast 0, one map)\n"
+"#endif\n"
+"#ifdef FAKESHADOWS_CASCADE\n"
+"if (abs(l_fakeshadowinfo[0].x - 1.0) < 0.5 && l_fakeshadowinfo[0].z > 0.5) //FTESurf Patch 2230: 1 = world cast, live sun\n"
+"{\n"
+"vec4 swc = l_fakeshadowworld[FAKESHADOWS_SUNCELLS-1] * vec4(shwpos, 1.0);\n"
+"vec3 swe = abs((swc.xyz/swc.w + vec3(1.0)) * 0.5 - vec3(0.5));\n"
+"float sunw = 1.0 - clamp((max(max(swe.x, swe.y), swe.z) - 0.30) / 0.05, 0.0, 1.0);\n"
+"#ifdef BUMP\n"
+"vec3 sunn = SEAMSAMP(s_normalmap).rgb;\n"
+"#if defined(BUMP2) && !defined(NOBLEND)\n"
+"sunn = mix(sunn, SEAMSAMP(s_specular).rgb, blend);\n"
+"#endif\n"
+"sunn = normalize(vec3(sunn.r, 1.0 - sunn.g, sunn.b) - 0.5);\n"
+"if (snowk > 0.0)\n"
+"sunn = normalize(mix(sunn, vec3(0.0, 0.0, 1.0), snowk)); //snow hides the bumps\n"
+"#else\n"
+"vec3 sunn = vec3(0.0, 0.0, 1.0);\n"
+"#endif\n"
+"#ifdef BUMP\n"
+"float ndl = max(dot(sunn, shsunt) * inversesqrt(max(dot(shsunt, shsunt), 1e-8)), 0.0);\n"
+"#else\n"
+"float ndl = max(shsunt.z, 0.0); //the unit sun on the unit normal: no tangent (degenerate on a cliff) involved\n"
+"#endif\n"
+"float sunfull = 0.984 * pow(ndl, 1.4);\n"
+//FTESurf Patch 1813: no more than the bake allows -- where VRAD baked no sun (a wall's foot, a beam's edge) the
+//cascades' bias let a lit strip through; a penumbra of 1/hl2_sungate of full sun keeps the cascade's edge. Only
+//beside a cascade shadow: VRAD leaves some open ground unlit (save 22, behind the half-pipe), the cascades do not
+"float sungate = cvar_hl2_sungate > 0.0 ? clamp(sunbake * cvar_hl2_sungate / max(sunfull, 0.05), 0.0, 1.0) : 1.0;\n"
+"#if FAKESHADOWS_COUNT > 1\n"
+"if (sungate < 1.0 && shlit > 0.0) //where the cascade lights it: elsewhere the gate changes nothing\n"
+"sungate = mix(sungate, 1.0, min(CascadeShadowNear(s_shadowmap, shwpos, 3.0), CascadeShadowNear(s_shadowmap, shwpos, 8.0)));\n"
+"#endif\n"
+"sun = mix(sun, cvar_r_shadows_sunlm * (sunfull * clamp(shlit, 0.0, 1.0) * sungate), sunw);\n"
+"}\n"
+"#endif\n"
+"lml += sun;\n"
+"lmv = shk * mix(lml * 12.92, 1.055 * pow(lml, vec3(1.0/2.4)) - 0.055, step(0.0031308, lml));\n"
+"#ifdef SNOWCOVER\n"
+//FTESurf Patch 2634: the tint is taken off the sun too. Against the indirect alone (P2287) a blue sky's
+//correction warmed the snow under a warm sun as well: salmon on surf_colin_blaster_69000 and bhop_canals
+"if (snowk > 0.0)\n"
+"diffuse_f.rgb = mix(snowbase, snowc * snow_light(lmv), snowk);\n"
+"#endif\n"
+"}\n"
+"#ifdef FAKESHADOWS\n"
+"else\n"
+"{ //over a lightmap that holds the sun's shadows (r_shadows_sunfloor, a Strata map without the page) a shadow only\n"
+//takes the sun out, down to the sky's share; elsewhere it is shadow_control's colour (r_shadows_color)
+"#ifdef LIGHTSTYLED\n"
+"vec3 shfloor = cvar_r_shadows_sunfloor * e_lmscale[0].rgb / shob;\n"
+"#else\n"
+"vec3 shfloor = cvar_r_shadows_sunfloor * e_lmscale.rgb / shob;\n"
+"#endif\n"
+"if (shfloor.r + shfloor.g + shfloor.b > 0.0)\n"
+"{ //FTESurf Patch 1774: down to the floor's LEVEL, the lightmap's own hue kept part-way\n"
+"float shll = dot(lmv, vec3(0.2126, 0.7152, 0.0722)), shlf = dot(shfloor, vec3(0.2126, 0.7152, 0.0722));\n"
+"vec3 shdark = lmv;\n"
+"if (shll > shlf)\n"
+"{\n"
+"float shr = shlf / shll;\n"
+"shdark = mix(lmv * shr, shfloor, (1.0 - shr) * 0.5);\n"
+"}\n"
+"lmv = mix(shdark, lmv, shlit);\n"
+"}\n"
+"else\n"
+"diffuse_f.rgb *= mix(cvar_r_shadows_color, vec3(1.0), shlit);\n"
+"}\n"
+"#endif\n"
+"#ifdef LDRLIGHT\n"
+"#ifdef LIGHTSTYLED\n"
+"vec3 ldrk = max(e_lmscale[0].rgb / shob, vec3(1e-4));\n"
+"#else\n"
+"vec3 ldrk = max(e_lmscale.rgb / shob, vec3(1e-4));\n"
+"#endif\n"
+"diffuse_f.rgb = ldr_lit(diffuse_f.rgb, lmv, ldrk, 1.0);\n"
+"#else\n"
+"diffuse_f.rgb *= lmv;\n"
 "#endif\n"
 
 /* CUBEMAPS ONLY */
@@ -392,12 +1972,47 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 /* We currently only use the normal/bumpmap for cubemap warping. move this block out once we do proper radiosity normalmapping */
 "#ifdef BUMP\n"
 /* Source's normalmaps are in the DX format where the green channel is flipped */
-"vec4 normal_f = texture2D(s_normalmap, tex_c);\n"
+"vec4 normal_f = SEAMSAMP(s_normalmap);\n"
+//ftesurf (P251): $bumpmap2 -- the second normal map, blended by the SAME
+//factor as the two base textures, so after surf_layer_edge has shaped it.  The two pictures are blended as
+//they are, before the green flip and the unpacking, at the same coordinates as $bumpmap.
+//
+//#BUMP2 is only emitted when the material has a $basetexture2, so `blend`
+//is always in scope here -- with #NOBLEND there is nothing to blend toward
+//and mat_vmt.c does not ask for this permutation.
+"#ifdef BUMP2\n"
+"normal_f = mix(normal_f, SEAMSAMP(s_specular), blend);\n"
+"#endif\n"
 "normal_f.g = 1.0 - normal_f.g;\n"
 "normal_f.rgb = normalize(normal_f.rgb - 0.5);\n"
 "#else\n"
 "vec4 normal_f = vec4(0.0,0.0,1.0,0.0);\n"
 "#endif\n"
+
+//FTESurf Patch 268 B: which picture masks the reflection, under #ENVSRCMASK.
+//  no mask key at all        -> no mask, full strength
+//  $basealphaenvmapmask      -> one minus the base alpha (here already the blend of both layers); this is the only inverted one
+//  $normalmapalphaenvmapmask -> the normal map's alpha as it is, and only when there is a normal map
+"#ifdef ENVSRCMASK\n"
+"#if defined(ENVFROMMASK)\n"
+//We have a dedicated reflectmask
+"#define refl texture2D(s_reflectmask, tex_c).r\n"
+"#else\n"
+"#if defined(ENVFROMBASE)\n"
+"#define refl 1.0 - diffuse_f.a\n"
+"#else\n"
+"#if defined(ENVFROMNORM) && defined(BUMP)\n"
+//ftesurf (P251): normal_f.a rather than a second fetch -- it may
+//be a $seamless_scale projection and/or a $bumpmap2 blend that a
+//plain tex_c re-fetch would not reproduce.
+"#define refl normal_f.a\n"
+"#else\n"
+"#define refl 1.0\n"
+"#endif\n"
+"#endif\n"
+"#endif\n"
+//FTESurf Patch 268 B: without #ENVSRCMASK the arms below are today's, verbatim.
+"#else\n"
 
 "#if defined(ENVFROMMASK)\n"
 /* We have a dedicated reflectmask */
@@ -409,20 +2024,77 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#else\n"
 /* when ENVFROMNORM is set, we don't invert the refl */
 "#if defined(ENVFROMNORM)\n"
-"#define refl texture2D(s_normalmap, tex_c).a\n"
+//ftesurf (P251): normal_f.a rather than a second fetch of the same
+//sampler -- identical before this patch, and now the only version
+//that stays correct, since normal_f may be a $seamless_scale
+//projection and/or a $bumpmap2 blend that a plain tex_c re-fetch
+//would not reproduce.
+"#define refl normal_f.a\n"
 "#else\n"
-"#define refl 1.0 - texture2D(s_normalmap, tex_c).a\n"
+"#define refl 1.0 - normal_f.a\n"
 "#endif\n"
 "#endif\n"
+"#endif\n"
+
+//FTESurf Patch 268 B: end of the ENVSRCMASK wrapper.
 "#endif\n"
 
 "vec3 cube_c = reflect(normalize(-eyevector), normal_f.rgb);\n"
 "cube_c = cube_c.x * invsurface[0] + cube_c.y * invsurface[1] + cube_c.z * invsurface[2];\n"
 "cube_c = (m_model * vec4(cube_c.xyz, 0.0)).xyz;\n"
-"diffuse_f.rgb += (textureCube(s_reflectcube, cube_c).rgb * vec3(refl,refl,refl));\n"
+"vec3 envLight = textureCube(s_reflectcube, cube_c).rgb;\n"
+"float probeScale = ENVBUILT;\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+// The legacy transition term ignores ENVTINT, but both paths
+// multiply by the mask and snow coverage.
+"if ((refl) != 0.0 && snowk != 1.0)\n"
+"envLight = materialEnvironment(rayOrigin, cube_c, envLight, probeScale);\n"
+"#endif\n"
+//FTESurf Patch 268 B, P3044: under #ENVSRCSPEC the reflection takes the material's settings in the order the
+//materials were made for: mask and tint, contrast, saturation (surf_cube_colour, sys/surf_surfaces.h).
+//Without it this shader adds the plain cubemap: no tint, no contrast, no saturation.
+//`refl` is a macro that may expand to `1.0 - diffuse_f.a`, so it is always
+//spelled vec3(refl,refl,refl) here and never used as a bare factor.
+//FTESurf Patch 1811: in LINEAR light, as Source: cube * mask * tint, contrast, saturation, then the tonemap scale (the
+//exposure, r_autoexposure_sky^2.2) and the add onto the linear diffuse, encoded after (this cube is sRGB-encoded).
+"#ifdef ENVSRCSPEC\n"
+"vec3 cube_tint = vec3(ENVTINT) * probeScale; //FTESurf Patch 2320\n"
+"vec3 cube_sat = vec3(ENVSAT);\n"
+"vec3 spec = pow(envLight, vec3(2.2)) * (1.0 - snowk) * vec3(refl,refl,refl); //snow is matte\n"
+"spec = surf_cube_colour(spec, cube_tint, float(ENVCONTRAST), cube_sat.r);\n"
+"diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + spec * pow(cvar_r_autoexposure_sky, 2.2), vec3(1.0/2.2));\n"
+//FTESurf Patch 268 B: without #ENVSRCSPEC, today's line, verbatim.
+"#else\n"
+"diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + (pow(envLight, vec3(2.2)) * (1.0 - snowk) * vec3(refl,refl,refl)) * pow(cvar_r_autoexposure_sky, 2.2) * probeScale, vec3(1.0/2.2));\n"
+//FTESurf Patch 268 B: end of the ENVSRCSPEC wrapper.
+"#endif\n"
 "#endif\n"
 
+//AFTER the envmap block on purpose: `refl` above is 1.0 - diffuse_f.a,
+//and Source's $basealphaenvmapmask reads the TEXTURE's alpha, not the
+//material's opacity.  (Note that with the old hardcoded a = 1.0 that
+//refl was a constant zero, so #ENVFROMBASE on a transition material has
+//never reflected anything until now.)
+"diffuse_f.a *= float(ALPHA);\n"
+"if (cvar_r_lightmap > 0.5) diffuse_f.rgb = lightmap_view(); //FTESurf Patch 2329\n"
+
+"#ifdef NOFOG\n"
+"gl_FragColor = diffuse_f;\n"
+"#else\n"
+//FTESurf Patch 299: fog the colour, leave the alpha to the blender.
+//fog4() multiplies by regularcolour.a, which on a Source material is a
+//MASK ($basealphaenvmapmask and friends), not opacity.  Reasoning and
+//measurements in vertexlit.glsl.  hl2_fog_alphamul 1 restores fog4().
+"#if #include \"cvar/hl2_fog_alphamul\"\n"
 "gl_FragColor = fog4(diffuse_f);\n"
+"#else\n"
+"gl_FragColor = vec4(fog3(diffuse_f.rgb), diffuse_f.a);\n"
+"#endif\n"
+"#endif\n"
+"#if defined(MASKLT) && defined(FTE_ALPHACOVERAGE)\n"
+"if (e_alphacoverage > 0.0)\n"
+"gl_FragColor.a = min(a2c, 1.0);\n"
+"#endif\n"
 "}\n"
 "#endif\n"
 },
@@ -431,32 +2103,131 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 {QR_OPENGL, 110, "vmt/unlit",
 "!!ver 110\n"
 "!!permu FOG\n"
+"!!permu SKELETAL\n"
 "!!samps diffuse\n"
+"!!cvarf r_autoexposure_sky\n"
 
 "#include \"sys/defs.h\"\n"
+
+//ftesurf (P187): $alpha as a compile-time constant.  e_colourident cannot carry
+//it -- that is the entity's alpha, one value per entity -- and these materials
+//emit a top-level `program` with no pass, so `alphagen const` has nowhere to
+//go.  Applied LAST, after any envmap block, because $basealphaenvmapmask reads
+//the texture's own alpha and not the material's opacity.
+"#ifndef ALPHA\n"
+"#define ALPHA 1.0\n"
+"#endif\n"
+
+
+//ftesurf (P189): the TextureScroll proxy, as a constant velocity in texture
+//units per second.  Same idiom as defaultwall.glsl's FLOWV.
+"#ifndef SCROLL\n"
+"#define SCROLL 0.0,0.0\n"
+"#endif\n"
+
+
+//ftesurf (P188): $color / $color2, the per-material tint.  Source multiplies the
+//albedo by it; e_colourident cannot carry it because that is the entity's
+//colormod, one value for a whole entity, and this is per-material.  Not clamped
+//-- values above 1 are authored deliberately.
+"#ifndef COLOR\n"
+"#define COLOR 1.0,1.0,1.0\n"
+"#endif\n"
+
+//ftesurf (P300): $vertexcolor / $vertexalpha.  Until now these were the reason
+//an additive UnlitGeneric or Sprite had to stay on a PASS -- `rgbGen vertex` is
+//a pass keyword and this program had nowhere to put it.  Same idiom as
+//lightmapped.glsl:113-115,149-151,240-245, which is the arm that proved it.
+//
+//NOT the same thing as a pass's `rgbGen vertex`, strictly: that is
+//RGB_GEN_VERTEX_LIGHTING, which GenerateColourMods scales by
+//shaderstate.identitylighting, where v_colour here is the raw array.  They agree
+//at identitylighting 1, which is the case that GenerateColourMods short-circuits
+//to the raw VBO anyway (gl_backend.c:2430-2488).  The draws this arm exists for
+//are CSQC R_PolygonVertex sprites, which supply their colour per vertex and are
+//not lit at all.
+
 "#include \"sys/fog.h\"\n"
 
 "varying vec2 tex_c;\n"
+"#if defined(VERTEXCOL) || defined(VERTEXALPHA)\n"
+"varying vec4 vex_color;\n"
+"#endif\n"
 
 "#ifdef VERTEX_SHADER\n"
+"#include \"sys/skeletal.h\"\n"
 "void main ()\n"
 "{\n"
-"tex_c = v_texcoord;\n"
-"gl_Position = ftetransform();\n"
+"tex_c = v_texcoord + e_time * vec2(SCROLL);\n"
+"#if defined(VERTEXCOL) || defined(VERTEXALPHA)\n"
+"vex_color = v_colour;\n"
+"#endif\n"
+"gl_Position = skeletaltransform(); //FTESurf Patch 2941: eyes, mouths, visors: the unlit parts of a moving model\n"
 "}\n"
 "#endif\n"
 
 "#ifdef FRAGMENT_SHADER\n"
+"uniform float cvar_r_autoexposure_sky; //FTESurf Patch 1764: Source scales UnlitGeneric by its exposure too (gamma space; 1 when off)\n"
 "void main ()\n"
 "{\n"
 "vec4 diffuse_f = texture2D( s_diffuse, tex_c );\n"
+"diffuse_f.rgb *= e_colourident.rgb * vec3(COLOR) * cvar_r_autoexposure_sky; //FTESurf Patch 1250: a brush entity's rendercolor, as lightmapped.glsl\n"
 
 "#ifdef MASKLT\n"
+"#ifdef FTE_ALPHACOVERAGE // FTESurf Patch 1262: under MSAA the test's edge is a pixel of coverage, not a cut\n"
+"float a2c = (diffuse_f.a - float(MASK)) / max(fwidth(diffuse_f.a), 0.0001) + 0.5;\n"
+"if (e_alphacoverage > 0.0 ? a2c <= 0.0 : diffuse_f.a < float(MASK))\n"
+"discard;\n"
+"#else\n"
 "if (diffuse_f.a < float(MASK))\n"
 "discard;\n"
 "#endif\n"
+"#endif\n"
 
+"#ifdef VERTEXCOL\n"
+"diffuse_f.rgb *= vex_color.rgb;\n"
+"#endif\n"
+"#ifdef VERTEXALPHA\n"
+"diffuse_f.a *= vex_color.a;\n"
+"#endif\n"
+
+//FTESurf Patch 844: and the entity's renderamt (see lightmapped.glsl).
+"diffuse_f.a *= float(ALPHA) * e_colourident.a;\n"
+
+"#ifdef NOFOG\n"
+//FTESurf Patch 300: $nofog, which these arms have been computing and then
+//throwing away.  mat_vmt.c:2346-2347 appends #NOFOG to progargs for EVERY
+//class, but the UnlitGeneric and Sprite arms emitted no program to carry it,
+//so a material that said "do not fog me" was fogged regardless.  Every
+//sibling program (animated, lightmapped, twotexture, vertexlit, transition)
+//already guards exactly this way; this one was the gap.
+"gl_FragColor = diffuse_f;\n"
+"#elif defined(ADDITIVE)\n"
+//FTESurf Patch 300: AN ADDITIVE SURFACE FADES TOWARD BLACK, NEVER TOWARD THE
+//FOG COLOUR.  This is the whole reason the patch exists: under gl_one/gl_one
+//a texel that should contribute nothing is black, and mixing black toward a
+//fog colour turns it into a value that is then ADDED -- so the mask stops
+//masking and the quad shows as a flat translucent rectangle.  fog4additive
+//is `c * vec4(fac,fac,fac,1.0)`.
+//
+//Note it leaves alpha alone, so the Patch 299 question below does not arise
+//on this branch: fog4additive never multiplied by alpha in the first place.
+"gl_FragColor = fog4additive( diffuse_f );\n"
+"#else\n"
+//FTESurf Patch 299: fog the colour, leave the alpha to the blender.
+//fog4() multiplies by regularcolour.a, which on a Source material is a
+//MASK ($basealphaenvmapmask and friends), not opacity.  Reasoning and
+//measurements in vertexlit.glsl.  hl2_fog_alphamul 1 restores fog4().
+"#if #include \"cvar/hl2_fog_alphamul\"\n"
 "gl_FragColor = fog4( diffuse_f );\n"
+"#else\n"
+"gl_FragColor = vec4(fog3(diffuse_f.rgb), diffuse_f.a);\n"
+"#endif\n"
+"#endif\n"
+"#if defined(MASKLT) && defined(FTE_ALPHACOVERAGE)\n"
+"if (e_alphacoverage > 0.0)\n"
+"gl_FragColor.a = min(a2c, 1.0);\n"
+"#endif\n"
 "}\n"
 "#endif\n"
 },
@@ -471,7 +2242,9 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!permu SKELETAL\n"
 "!!permu FULLBRIGHT\n"
 "!!permu AMBIENTCUBE\n"
+"!!permu VC   // FTESurf Patch 259: VRAD's own per-vertex bake for THIS prop instance (sp_N.vhv), as a multiplier over `light`\n"
 "!!permu REFLECTCUBEMASK\n"
+"!!permu INSTANCED // FTESurf Patch 831: one draw for a run of identical props, each prop's values from s_instdata\n"
 "!!samps diffuse\n"
 "!!samps =BUMP normalmap\n"
 "!!samps =FULLBRIGHT fullbright\n"
@@ -479,23 +2252,369 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!permu FAKESHADOWS\n"
 "!!cvardf r_glsl_pcf\n"
 "!!cvardf r_glsl_rtenvsphere\n"
+//FTESurf Patch 304: the ramp between the two lighting slots, and the OTHER HALF
+//of mod_vbsp.c's hl2_lt_fold -- one cvar drives both so they cannot disagree.
+//The "=1" is only the fallback for a build where the hl2 plugin never registered
+//it; in FTESurf VBSP_Init has already done so by the time this compiles.
+"!!cvardf hl2_lt_fold=1\n"
 "!!samps =FAKESHADOWS shadowmap\n"
+"!!cvar3f r_shadows_color=0.5 0.5 0.5\n"
+"!!cvar3f r_shadows_sunfloor=0 0 0\n"
+"!!cvar3f r_shadows_vhvsun=0 0 0\n"
+"!!cvar3f r_shadows_sunlm=0 0 0\n"
+"!!cvar3f r_shadows_sundir=0 0 -1\n"
+"!!cvarf r_autoexposure_sky=1\n"
+"!!cvarf hl2_envmap_unbuilt=0.25\n"
+"!!cvarf hl2_cubemaps_unbuilt=0\n"
 
 // envmaps only
 "!!samps =REFLECTCUBEMASK reflectmask reflectcube\n"
+// FTESurf Patch 2166: the lamps' specular (gloss in alpha), the texture rtlight.glsl's light pass reads
+"!!samps =SPECULAR specular\n"
 "!!cvardf r_skipDiffuse\n"
 
 "#include \"sys/defs.h\"\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+"varying vec3 rayOrigin;\n"
+"#endif\n"
+
+//FTESurf Patch 831: a run of identical props in one draw. gl_backend.c packs each prop's
+//per-entity values, 18 RGBA32F texels a prop from e_instbase (layout at GLBE_SubmitInstancedRun),
+//and these names stand in for the uniforms the single-prop draw sets. The baked vertex
+//colours come from one pooled RGBA8 buffer, a texel per vertex.
+"#ifdef INSTANCED\n"
+"uniform samplerBuffer s_instdata;\n"
+"uniform samplerBuffer s_instvc;\n"
+"uniform int e_instbase;\n"
+"flat varying int inst_id;\n"
+"#ifdef VERTEX_SHADER\n"
+"#define INST_ID gl_InstanceID\n"
+"#else\n"
+"#define INST_ID inst_id\n"
+"#endif\n"
+"vec4 instfetch(int k)\n"
+"{\n"
+"return texelFetch(s_instdata, e_instbase + INST_ID*18 + k);\n"
+"}\n"
+"#define e_eyepos (instfetch(7).xyz)\n"
+"#define e_light_ambient (instfetch(8).rgb)\n"
+"#define e_light_dir (instfetch(9).xyz)\n"
+"#define e_light_mul (instfetch(10).rgb)\n"
+"#define e_colourident (instfetch(11))\n"
+"#define e_noshadowrecv (instfetch(8).w) //FTESurf Patch 1732: per prop (gl_backend.c BE_NoShadowRecv)\n"
+"#define inst_origin vec3(instfetch(4).w, instfetch(5).w, instfetch(6).w)\n"
+"#define m_model mat4(vec4(instfetch(4).xyz,0.0), vec4(instfetch(5).xyz,0.0), vec4(instfetch(6).xyz,0.0), vec4(0.0,0.0,0.0,1.0))\n"
+"vec3 inst_cube[6];\n"
+"#define e_light_ambientcube inst_cube\n"
+"void instcube()\n"
+"{\n"
+"for (int i = 0; i < 6; i++)\n"
+"inst_cube[i] = instfetch(12+i).rgb;\n"
+"}\n"
+"#endif\n"
+
+//ftesurf (P187): $alpha as a compile-time constant.  e_colourident cannot carry
+//it -- that is the entity's alpha, one value per entity -- and these materials
+//emit a top-level `program` with no pass, so `alphagen const` has nowhere to
+//go.  Applied LAST, after any envmap block, because $basealphaenvmapmask reads
+//the texture's own alpha and not the material's opacity.
+"#ifndef ALPHA\n"
+"#define ALPHA 1.0\n"
+"#endif\n"
+
+
+//ftesurf (P189): the TextureScroll proxy, as a constant velocity in texture
+//units per second.  Same idiom as defaultwall.glsl's FLOWV.
+"#ifndef SCROLL\n"
+"#define SCROLL 0.0,0.0\n"
+"#endif\n"
+
+
+//ftesurf (P188): $color / $color2, the per-material tint.  Source multiplies the
+//albedo by it; e_colourident cannot carry it because that is the entity's
+//colormod, one value for a whole entity, and this is per-material.  Not clamped
+//-- values above 1 are authored deliberately.
+"#ifndef COLOR\n"
+"#define COLOR 1.0,1.0,1.0\n"
+"#endif\n"
+
 
 "varying vec2 tex_c;\n"
 "varying vec3 norm;\n"
-"varying vec4 light;\n"
+"varying vec4 light; //.a: FTESurf Patch 1780, Strata's baked direct sun share (the .vhv alpha), 0 without\n"
+"#ifdef MISSPAT\n"
+//FTESurf Patch 1824: a missing image's relief detail (mat_vmt.c VMT_MissPatternSet), projected down the model's own
+//axes at MISSPAT tiles per unit -- its UVs were laid out for the absent texture, at any scale. Weighted by the
+//triangle's own normal: a Propper box's smoothed corner normals blend in the projections edge-on to its faces (streaks).
+"varying vec3 mp_pos;\n"
+"#endif\n"
+"#ifdef VC\n"
+"uniform vec3 cvar_r_shadows_vhvsun; //FTESurf Patch 1780: linear sun per unit of it, set by the game on a cascade map\n"
+"#endif\n"
+
+//FTESurf Patch 1763: a bumped prop takes its directional light per PIXEL through the normal map, as Source's
+//VertexLitGeneric does (its local lights, the sun among them); the vertex stage hands over the light's direction in
+//tangent space, its colour and its own per-vertex term, which the pixel replaces.  Not on a VRAD-baked prop (VC: the
+//directional half is zero there) nor under #AMBIENTCUBE (no directional term).
+"#if defined(BUMP) && !defined(VC) && !defined(AMBIENTCUBE)\n"
+"#define BUMPSUN\n"
+"varying vec3 sun_t;\n"
+"varying vec3 sun_rgb;\n"
+"varying vec3 sun_v;\n"
+"#endif\n"
+//FTESurf Patch 1783: on a Strata map with the cascades live (r_shadows_sunlm, as the world: lightmapped.glsl), a prop
+//with no VRAD bake takes the true sun per pixel -- lambert, as VertexLitGeneric lights it, shadowed by the cascades --
+//in place of the light fold's directional term (a cube from one trace at its origin, on a half-lambert ramp: the
+//corrugated ramp drew flat where Momentum's grooves go dark).
+"uniform float cvar_r_autoexposure_sky; //FTESurf Patch 1811: Source exposes the envmap with the rest of the pixel\n"
+"uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt; //FTESurf Patch 2320\n"
+"#ifdef ENVDEFAULT //FTESurf Patch 2320: a build-dependent cube (env_cubemap / vbsp's c*_*_* / cubemapdefault) on a map that never built one\n"
+"#define ENVBUILT mix(1.0, cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt)\n"
+"#else\n"
+"#define ENVBUILT 1.0\n"
+"#endif\n"
+"#if defined(FAKESHADOWS) && !defined(VC) && !defined(AMBIENTCUBE)\n"
+"#define LIVESUN\n"
+"varying vec3 lsun_t; //toward the sun in (s, t, n)\n"
+"varying vec3 lsun_v; //the vertex stage's directional term, which the live sun replaces\n"
+"uniform vec3 cvar_r_shadows_sundir;\n"
+"uniform vec3 cvar_r_shadows_sunlm;\n"
+"#endif\n"
+
+//FTESurf Patch 1919: Source's lighting of a model, when e_srclight[0].w is set (gl_alias.c R_ModelSrcLight; layout at
+//entity_t::srclight, colours exposed): ambient light from six sides plus up to four lamps, all in linear light.
+//Without a normal map all of it per vertex; with one, what arrives of each lamp per vertex and the rest per pixel from
+//the bumped world normal.  It replaces the fold's ramp, BUMPSUN and BUMPCUBE; the live cascade sun still adds on.
+"#if !defined(INSTANCED) && !defined(VC) && !defined(AMBIENTCUBE)\n"
+"#define SRCLIGHT\n"
+"uniform vec4 e_srclight[22]; //SRCLIGHT_VEC4S\n"
+"#ifdef BUMP\n"
+"varying vec4 lampreach; //how much of each lamp arrives\n"
+"varying vec3 lampplace; //where, world space\n"
+"#else\n"
+"varying vec3 lamplight;\n"
+"#endif\n"
+"#ifdef HALFLAMBERT\n"
+"#define LAMPSOFT true\n"
+"#else\n"
+"#define LAMPSOFT false\n"
+"#endif\n"
+"#define LAMP_REACH(i, p) ModelLight_Reach(e_srclight[6+4*i], e_srclight[7+4*i], e_srclight[8+4*i], e_srclight[9+4*i], p)\n"
+"#define LAMP_FACING(i, p, n) ModelLight_Facing(e_srclight[6+4*i], e_srclight[7+4*i], e_srclight[8+4*i], p, n, LAMPSOFT)\n"
+"#define LAMP_LIGHT(i, p, n) ModelLight_Lamp(e_srclight[6+4*i], e_srclight[7+4*i], e_srclight[8+4*i], e_srclight[9+4*i], p, n, LAMPSOFT)\n"
+"#define LAMP_COLOUR(i) max(e_srclight[6+4*i].rgb, vec3(0.0))\n"
+"#define LAMP_AMBIENT(n) ModelLight_Ambient(e_srclight[0].rgb, e_srclight[1].rgb, e_srclight[2].rgb, e_srclight[3].rgb, e_srclight[4].rgb, e_srclight[5].rgb, n)\n"
+"#endif\n"
+//surf text begin: surf_cube_colour
+"#ifndef GOT_SURF_LUMA\n"
+"#define GOT_SURF_LUMA\n"
+// Luminance shares of red, green and blue (BT.709).
+"const vec3 SURF_LUMA = vec3(0.2126, 0.7152, 0.0722);\n"
+"#endif\n"
+"#ifndef GOT_SURF_MOST\n"
+"#define GOT_SURF_MOST\n"
+// Limits that keep odd input from overflowing.
+"const float SURF_MOST = 65504.0; // brightest colour, largest half float\n"
+"#endif\n"
+"#ifndef GOT_surf_cube_colour\n"
+"#define GOT_surf_cube_colour\n"
+"vec3 surf_cube_colour(vec3 cube, vec3 tint, float contrast, float saturation)\n"
+"{\n"
+// The order matters: tint, contrast, saturation.
+"vec3 c = clamp(cube * tint, 0.0, SURF_MOST);\n"
+"c = mix(c, c * c, clamp(contrast, 0.0, 1.0));\n"
+
+// Saturation may lie outside 0 to 1; the limit only stops overflow.
+"float s = clamp(saturation, -SURF_MOST, SURF_MOST);\n"
+"return mix(vec3(dot(c, SURF_LUMA)), c, s);\n"
+"}\n"
+"#endif\n"
+//surf text end
+"#if defined(SRCLIGHT) || (defined(BUMPCUBE) && defined(BUMP))\n"
+//model_lamps.h begin (P3040: a copy of engine/shaders/vulkan/sys/model_lamps.h, tools/test_model_lamps.py compares them)
+// model_lamps.h: the light of a few lamps and of six-sided ambient light on a model.
+// GLSL text with functions only; the OpenGL and the Vulkan renderer both include it.
+//
+// Written from a description (clean room, 29 Dec 2026).
+//
+// This program is free software; you can redistribute it and/or modify it under the terms of the
+// GNU General Public License as published by the Free Software Foundation; either version 2 of the
+// License, or (at your option) any later version. It comes WITHOUT ANY WARRANTY; see the license.
+//
+// Units: map units, world space, linear light with 1.0 = full white and no upper limit.
+//
+// A lamp is four vec4, made by the caller:
+//   a: rgb colour; w kind: 0 = all directions, 1 = cone, 2 = sun
+//   b: xyz place; w cone power
+//   c: xyz the way the lamp shines, unit length; w cosine of the outer cone edge
+//   d: xyz the distance numbers k0 k1 k2; w 1 / (cosine of inner edge - cosine of outer edge)
+// All 16 numbers 0 means no lamp.
+//
+// Many tests below are written as !(x > 0.0) and not as x <= 0.0: a broken number (NaN) fails
+// every comparison, so this form sends it to the safe answer too.
+
+"#ifndef MODEL_LAMPS_H\n"
+"#define MODEL_LAMPS_H\n"
+
+// Unit vector along v, or 0 0 0 if v has no length.
+// The largest part is divided out first, because the square of a long distance does not fit into
+// the small floats that some phones use in pixel shaders.
+"vec3 ModelLight_Direction (vec3 v)\n"
+"{\n"
+"float big = max(max(abs(v.x), abs(v.y)), abs(v.z));\n"
+
+"if (!(big > 1.0e-30))\n"
+"return vec3(0.0);\n"
+"v /= big;\n"
+"return v / length(v);\n"
+"}\n"
+
+// One colour from linear light to its display value.
+"float ModelLight_DisplayOne (float l)\n"
+"{\n"
+"if (!(l > 0.0))\n"
+"return 0.0;\n"
+"if (l <= 0.0031308)\n"
+"return 12.92 * l;\n"
+"return 1.055 * pow(l, 1.0 / 2.4) - 0.055;\n"
+"}\n"
+
+// Ambient light from six sides. The squares of a unit normal add up to 1, so the result is a true
+// blend of the three sides the normal looks at and never brighter than the brightest of them.
+"vec3 ModelLight_Ambient (vec3 px, vec3 nx, vec3 py, vec3 ny, vec3 pz, vec3 nz, vec3 n)\n"
+"{\n"
+"vec3 part = n * n;\n"
+"vec3 light = part.x * ((n.x >= 0.0) ? px : nx);\n"
+
+"light += part.y * ((n.y >= 0.0) ? py : ny);\n"
+"light += part.z * ((n.z >= 0.0) ? pz : nz);\n"
+"return max(light, vec3(0.0));\n"
+"}\n"
+
+// How much of the lamp arrives at p, without the facing of the surface.
+// Meant for the corners of the triangles, also when the model has a normal map.
+"float ModelLight_Reach (vec4 a, vec4 b, vec4 c, vec4 d, vec3 p)\n"
+"{\n"
+"vec3 way = p - b.xyz;\n"
+"float dist;\n"
+"float sum;\n"
+"float base;\n"
+"float x;\n"
+
+// The sun comes first: it has no place, so its distance numbers must not be able to switch it off.
+"if (a.w > 1.5)\n"
+"return 1.0;\n"
+
+// Nested form of k0 + k1 * D + k2 * D * D. It never squares D alone, so a far lamp with k2 = 0
+// does not run out of the number range.
+"dist = length(way);\n"
+"sum = d.x + dist * (d.y + dist * d.z);\n"
+
+// This is also where an empty lamp (all numbers 0) ends.
+"if (!(sum > 0.0))\n"
+"return 0.0;\n"
+
+// Very close to a lamp with k0 = 0 the sum can be so small that 1 / sum is no longer a number.
+"base = 1.0 / max(sum, 1.0e-20);\n"
+
+"if (a.w < 0.5)\n"
+"return base;\n"
+
+"x = (dot(c.xyz, ModelLight_Direction(way)) - c.w) * d.w;\n"
+"if (!(x > 0.0))\n"
+"return 0.0;\n"
+"x = min(x, 1.0);\n"
+
+// x is above 0 here, so the power is always defined.
+"return base * min(pow(x, max(b.w, 0.0)), 1.0);\n"
+"}\n"
+
+// How the surface looks at the lamp.
+// Meant for the corners without a normal map and for every pixel with one.
+"float ModelLight_Facing (vec4 a, vec4 b, vec4 c, vec3 p, vec3 n, bool soft)\n"
+"{\n"
+"vec3 t;\n"
+"float x;\n"
+
+"if (a.w > 1.5)\n"
+"t = -c.xyz;\n"
+"else\n"
+"t = ModelLight_Direction(b.xyz - p);\n"
+
+// t is either a unit vector or nothing. Without a direction the soft curve would still give a
+// quarter of the light, so this case has to leave early.
+"if (dot(t, t) < 0.5)\n"
+"return 0.0;\n"
+
+"x = dot(n, t);\n"
+"if (soft)\n"
+"x = x * 0.5 + 0.5;\n"
+
+// Cut before squaring: a value below 0 would come back as light on the far side.
+"if (!(x > 0.0))\n"
+"return 0.0;\n"
+"x = min(x, 1.0);\n"
+"return soft ? x * x : x;\n"
+"}\n"
+
+// The whole light of one lamp, for models without a normal map. The caller adds up all lamps and
+// the ambient light and blends the sum over the triangle.
+"vec3 ModelLight_Lamp (vec4 a, vec4 b, vec4 c, vec4 d, vec3 p, vec3 n, bool soft)\n"
+"{\n"
+// The upper end is far above any real lamp. It only makes sure that the colour times the largest
+// possible reach, added up over four lamps, still fits into a float.
+"vec3 colour = clamp(a.rgb, 0.0, 1.0e15);\n"
+
+"return colour * (ModelLight_Reach(a, b, c, d, p) * ModelLight_Facing(a, b, c, p, n, soft));\n"
+"}\n"
+
+// Linear light to display values, sRGB standard curve. Light above 1 stays on the curve, so the
+// caller decides what to do with it.
+"vec3 ModelLight_Display (vec3 l)\n"
+"{\n"
+"return vec3(ModelLight_DisplayOne(l.r), ModelLight_DisplayOne(l.g), ModelLight_DisplayOne(l.b));\n"
+"}\n"
+
+"#endif // MODEL_LAMPS_H\n"
+//model_lamps.h end
+"#endif\n"
 
 /* CUBEMAPS ONLY */
+//FTESurf Patch 2166: up to LAMP_PER of the map's unshadowed Strata point lights, summed here instead of in light passes.
+//gl_backend.c GLBE_BindLamps fills them; the terms are rtlight.glsl's #SOURCEGROUP loop, in world space.
+"#if __VERSION__ >= 140 && !defined(GL_ES) && !defined(BUMP) //GLSL ES 3.00 has no samplerBuffer\n"
+"#define LAMPS\n"
+"#define LAMP_PER 16 //gl_backend.c GL_LAMP_PERENT\n"
+"#define FILL_PER 16 //FTESurf Patch 2763: GL_FILL_PERENT, the specular-only lights a prop lists\n"
+"uniform samplerBuffer s_lamptable; //three texels a light: origin and r^2, colour and channel, Source falloff (Patch 2189)\n"
+"#ifdef INSTANCED //each prop's counts and indices: LAMP_TEXELS texels from e_instlampbase, -1 without a table (GLBE_SubmitInstancedRun)\n"
+"uniform int e_instlampbase;\n"
+"#define LAMP_TEXELS (1 + LAMP_PER/4 + FILL_PER/4)\n"
+"#define LAMP_HEAD (e_instlampbase < 0 ? vec2(0.0) : texelFetch(s_instdata, e_instlampbase + INST_ID*LAMP_TEXELS).xy)\n"
+"#define LAMP_IDX(k) (texelFetch(s_instdata, e_instlampbase + INST_ID*LAMP_TEXELS + 1 + (k)))\n"
+"#define FILL_IDX(k) (texelFetch(s_instdata, e_instlampbase + INST_ID*LAMP_TEXELS + 1 + LAMP_PER/4 + (k)))\n"
+"#define LAMP_ORIGIN inst_origin\n"
+"#else\n"
+"uniform float e_lampcount;\n"
+"uniform vec4 e_lampidx[LAMP_PER/4];\n"
+"#define LAMP_HEAD vec2(e_lampcount, e_lampfill.w)\n"
+"#define LAMP_IDX(k) (e_lampidx[k])\n"
+"uniform vec4 e_fillidx[FILL_PER/4];\n"
+"#define FILL_IDX(k) (e_fillidx[k])\n"
+"#define LAMP_ORIGIN (m_model[3].xyz)\n"
+"#endif\n"
+"varying vec3 lamp_w, lamp_n;\n"
+"uniform vec4 e_lampfill; //FTESurf Patch 2171: Strata's specular-only lights, from texel x, y of them; z of those reach the world\n"
+"uniform vec4 e_lampfillbox[2]; //FTESurf Patch 2180: where the rest can reach (gl_backend.c GLBE_FillUniforms)\n"
+"#endif\n"
 "#ifdef REFLECTCUBEMASK\n"
 "varying vec3 eyevector;\n"
+"#endif\n"
+//FTESurf Patch 268 C: #BUMPCUBE needs invsurface too, to carry the normal map's
+//tangent-space normal back to model space -- and it has to work on a bumped prop with
+//no $envmap at all, which is exactly the prop that has no REFLECTCUBEMASK.
+"#if defined(REFLECTCUBEMASK) || defined(BUMPCUBE) || (defined(SRCLIGHT) && defined(BUMP))\n"
 "varying mat3 invsurface;\n"
-
 "#endif\n"
 
 "#ifndef ENVTINT\n"
@@ -506,13 +2625,47 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#define ENVSAT 1.0\n"
 "#endif\n"
 
+//FTESurf Patch 268 B: $envmapcontrast; 0.0, no contrast, is what a material without the key gets.
+"#ifndef ENVCONTRAST\n"
+"#define ENVCONTRAST 0.0\n"
+"#endif\n"
+
 
 "#ifdef FAKESHADOWS\n"
 "varying vec4 vtexprojcoord;\n"
+"#ifdef FAKESHADOWS_CASCADE\n"
+"varying vec3 shwpos; //FTESurf Patch 1762: world position for the sun cascades (sys/pcf.h CascadeShadowFilter)\n"
+"#endif\n"
+"uniform vec3 cvar_r_shadows_color; //FTESurf Patch 1732\n"
+"uniform vec3 cvar_r_shadows_sunfloor;\n"
+"#ifdef INSTANCED\n"
+"uniform mat4 l_cubeworld;   //FTESurf Patch 1732: the projection alone; each prop's matrix is per instance\n"
+"#else\n"
+"uniform float e_noshadowrecv;  //FTESurf Patch 1732: 1 = a Source model that casts (no self-shadow)\n"
+"#endif\n"
 "#endif\n"
 
 "#ifdef VERTEX_SHADER\n"
 "#include \"sys/skeletal.h\"\n"
+
+"#if !defined(BUMP) || defined(SRCLIGHT)\n"
+//Unbumped imports may omit a usable UV tangent. Live sun and reflections
+//still need an orthogonal frame; never normalize its zero binormal.
+//n is the unit geometric normal. Keep every usable authored frame intact.
+"void VMT_UnbumpedFrame(vec3 n, inout vec3 s, inout vec3 t)\n"
+"{\n"
+"float s2 = dot(s, s);\n"
+"float t2 = dot(t, t);\n"
+"vec3 ns = cross(n, s);\n"
+"if (!(s2 > 1e-20 && s2 < 1e20 && t2 < 1e20 &&\n"
+"t2 > 1e-12 * s2 && dot(ns, ns) > 1e-8 * s2))\n"
+"{\n"
+"vec3 axis = abs(n.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);\n"
+"s = normalize(cross(axis, n));\n"
+"t = cross(n, s);\n"
+"}\n"
+"}\n"
+"#endif\n"
 
 "float lambert(vec3 normal, vec3 dir)\n"
 "{\n"
@@ -527,9 +2680,42 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "void main (void)\n"
 "{\n"
 "vec3 n, s, t, w;\n"
-"tex_c = v_texcoord;\n"
+"tex_c = v_texcoord + e_time * vec2(SCROLL);\n"
 "gl_Position = skeletaltransform_wnst(w,n,s,t);\n"
+"#ifdef INSTANCED\n"
+//the same product ftetransform() makes, with this prop's model-view-projection
+"inst_id = gl_InstanceID;\n"
+"gl_Position = mat4(instfetch(0), instfetch(1), instfetch(2), instfetch(3)) * vec4(w, 1.0);\n"
+"#ifdef AMBIENTCUBE\n"
+"instcube();\n"
+"#endif\n"
+"#endif\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+"#ifdef INSTANCED\n"
+"rayOrigin = (m_model * vec4(w, 0.0)).xyz + inst_origin;\n"
+"#else\n"
+"rayOrigin = (m_model * vec4(w, 1.0)).xyz;\n"
+"#endif\n"
+"#endif\n"
 "norm = n = normalize(n);\n"
+"#ifdef LAMPS\n"
+"{ //world position, and the normal through the inverse of the prop's scale (rtlight.glsl #SOURCERT)\n"
+"vec3 c0 = m_model[0].xyz, c1 = m_model[1].xyz, c2 = m_model[2].xyz;\n"
+"lamp_w = (m_model * vec4(w, 0.0)).xyz + LAMP_ORIGIN;\n"
+"lamp_n = c0 * (n.x / dot(c0, c0)) + c1 * (n.y / dot(c1, c1)) + c2 * (n.z / dot(c2, c2));\n"
+"}\n"
+"#endif\n"
+"#ifdef MISSPAT\n"
+"mp_pos = w * float(MISSPAT);\n"
+"#endif\n"
+"#ifndef BUMP\n"
+"VMT_UnbumpedFrame(n, s, t);\n"
+"#elif defined(SRCLIGHT)\n"
+//FTESurf Patch 3040: the lamps light a bumped model by its normal map, so a corner without a tangent needs a
+//frame too. Repaired here because a driver may drop a test for an invalid normal in the pixel shader.
+"if (e_srclight[0].w > 0.5)\n"
+"VMT_UnbumpedFrame(n, s, t);\n"
+"#endif\n"
 "s = normalize(s);\n"
 "t = normalize(t);\n"
 "light.rgba = vec4(e_light_ambient, 1.0);\n"
@@ -541,16 +2727,97 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "nn.y * e_light_ambientcube[(norm.y<0.0)?3:2] +\n"
 "nn.z * e_light_ambientcube[(norm.z<0.0)?5:4];\n"
 "#else\n"
-"#ifdef HALFLAMBERT\n"
-"light.rgb += max(0.0,halflambert(n,e_light_dir)) * e_light_mul;\n"
+//FTESurf Patch 304: half-lambert, because e_light_ambient is now the level
+//on the UNLIT side rather than the lit one (mod_vbsp.c, the split fold).
+//A plain lambert clamps flat at that base across the whole shadow
+//hemisphere while the true irradiance there keeps falling, so the two
+//choices are not interchangeable -- the fold and the ramp are one change
+//and are driven by one cvar.  Source uses half-lambert on models for the
+//same reason.  An undefined hl2_lt_fold evaluates to 0 here, which is the
+//legacy pair, so a missing define degrades to today rather than to a mix.
+"#if defined(HALFLAMBERT) || hl2_lt_fold\n"
+"vec3 dirv = max(0.0,halflambert(n,e_light_dir)) * e_light_mul;\n"
+"#if defined(LIVESUN) && !defined(HALFLAMBERT)\n"
+//FTESurf Patch 1917: folded without the sun (e_noshadowrecv -1), the directional term is the map's lamps, which
+//Source lights a model with by lambert -- a half-lambert lit the sides of bhop_canals' barrels at half strength
+"if (e_noshadowrecv < -0.5)\n"
+"dirv = max(0.0, dot(n, e_light_dir)) * e_light_mul;\n"
+"#endif\n"
 "#else\n"
-"light.rgb += max(0.0,dot(n,e_light_dir)) * e_light_mul;\n"
+"vec3 dirv = max(0.0,dot(n,e_light_dir)) * e_light_mul;\n"
+"#endif\n"
+"light.rgb += dirv;\n"
+"#ifdef LIVESUN\n"
+"{\n"
+"vec3 tosun = -cvar_r_shadows_sundir;\n"
+"vec3 tm = vec3(dot(m_model[0].xyz, tosun), dot(m_model[1].xyz, tosun), dot(m_model[2].xyz, tosun)); //into model space\n"
+"lsun_t = vec3(dot(tm, s), dot(tm, t), dot(tm, n));\n"
+"lsun_v = dirv;\n"
+"}\n"
+"#endif\n"
+"#ifdef BUMPSUN\n"
+"sun_v = dirv;\n"
+"sun_t = vec3(dot(e_light_dir, s), dot(e_light_dir, t), dot(e_light_dir, n));\n"
+"sun_rgb = e_light_mul;\n"
 "#endif\n"
 "#endif\n"
 
+//FTESurf Patch 259.  v_colour carries VRAD's OWN per-vertex answer for this
+//exact prop instance, read out of the map's sp_N.vhv and normalised so its
+//brightest vertex is exactly 1.0 -- the gain that normalisation removed was
+//folded back into e_light_ambient, so this multiply restores the absolute
+//value rather than darkening the model.
+//
+//Greyscale on purpose (see VBSP_LoadPropBakedLight): light.rgb already
+//carries the prop's colour from the same bake's mean, so a per-channel
+//multiplier here would tint it twice.  This carries only where the light
+//falls -- which is the whole difference between a hedge and a green blob.
+//
+//Multiplied over the WHOLE of light, ambient and directional alike, the same
+//way defaultskin.glsl:115 does it.  In Patch 259's mode the directional half
+//is zero anyway: VRAD already integrated N.L into these numbers, so applying
+//ours on top would shade the prop twice.
+//
+//And the comment is // rather than /* */ deliberately: generatebuiltinsl
+//emits a line beginning /* raw and then QUOTES the lines after it, so a
+//multi-line block comment produces an unterminated C comment in
+//mat_vmt_progs.h and the plugin will not compile.  Every other comment in
+//these files is either // or a /* */ that opens and closes on one line.
+"#ifdef SRCLIGHT\n"
+"if (e_srclight[0].w > 0.5)\n"
+"{ //FTESurf Patch 1919\n"
+"vec3 sw = (m_model * vec4(w, 1.0)).xyz;\n"
+"#ifdef BUMP\n"
+"lampplace = sw;\n"
+"lampreach = vec4(LAMP_REACH(0, sw), LAMP_REACH(1, sw), LAMP_REACH(2, sw), LAMP_REACH(3, sw));\n"
+"#else\n"
+"vec3 sn = normalize((m_model * vec4(n, 0.0)).xyz);\n"
+"lamplight = LAMP_AMBIENT(sn) + LAMP_LIGHT(0, sw, sn) + LAMP_LIGHT(1, sw, sn) + LAMP_LIGHT(2, sw, sn) + LAMP_LIGHT(3, sw, sn);\n"
+"#endif\n"
+"}\n"
+"#endif\n"
+
+"#ifdef VC\n"
+"#ifdef INSTANCED\n"
+"{ //the attribute's own fetch: index value plus where this prop's surface starts\n"
+"vec4 vhv = texelFetch(s_instvc, int(instfetch(7).w) + gl_VertexID);\n"
+"light.rgb *= vhv.rgb;\n"
+"light.a = vhv.a; //FTESurf Patch 1780\n"
+"}\n"
+"#else\n"
+"light.rgb *= v_colour.rgb;\n"
+"light.a = v_colour.a; //FTESurf Patch 1780\n"
+"#endif\n"
+"#else\n"
+"light.a = 0.0;\n"
+"#endif\n"
+
 /* CUBEMAPS ONLY */
-"#ifdef REFLECTCUBEMASK\n"
+//FTESurf Patch 268 C: invsurface for #BUMPCUBE as well; see its varying.
+"#if defined(REFLECTCUBEMASK) || defined(BUMPCUBE) || (defined(SRCLIGHT) && defined(BUMP))\n"
 "invsurface = mat3(s, t, n);\n"
+"#endif\n"
+"#ifdef REFLECTCUBEMASK\n"
 
 "vec3 eyeminusvertex = e_eyepos - w.xyz;\n"
 "eyevector.x = dot(eyeminusvertex, s.xyz);\n"
@@ -559,7 +2826,17 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 
 "#ifdef FAKESHADOWS\n"
+"#ifdef INSTANCED\n"
+"vtexprojcoord = l_cubeworld * vec4((m_model * vec4(w.xyz, 0.0)).xyz + inst_origin, 1.0); //FTESurf Patch 1732\n"
+"#ifdef FAKESHADOWS_CASCADE\n"
+"shwpos = (m_model * vec4(w.xyz, 0.0)).xyz + inst_origin;\n"
+"#endif\n"
+"#else\n"
 "vtexprojcoord = (l_cubematrix*vec4(w.xyz, 1.0));\n"
+"#ifdef FAKESHADOWS_CASCADE\n"
+"shwpos = (m_model*vec4(w.xyz, 1.0)).xyz;\n"
+"#endif\n"
+"#endif\n"
 "#endif\n"
 "}\n"
 "#endif\n"
@@ -576,25 +2853,78 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 
 "void main (void)\n"
 "{\n"
+"#if defined(INSTANCED) && defined(BUMPCUBE) && defined(BUMP)\n"
+"instcube();\n"
+"#endif\n"
+"#ifdef MISSPAT\n"
+"vec3 mp_w = cross(dFdx(mp_pos), dFdy(mp_pos));\n"
+"mp_w = pow(abs(normalize(dot(mp_w, mp_w) > 1e-20 ? mp_w : norm)), vec3(4.0));\n"
+"mp_w /= dot(mp_w, vec3(1.0));\n"
+"vec4 diffuse_f = mp_w.x*texture2D(s_diffuse, mp_pos.zy) + mp_w.y*texture2D(s_diffuse, mp_pos.xz) + mp_w.z*texture2D(s_diffuse, mp_pos.xy);\n"
+"#else\n"
 "vec4 diffuse_f = texture2D(s_diffuse, tex_c);\n"
+"#endif\n"
+"diffuse_f.rgb *= vec3(COLOR);\n"
 
 "#ifdef MASKLT\n"
+"#ifdef FTE_ALPHACOVERAGE // FTESurf Patch 1262: under MSAA the test's edge is a pixel of coverage, not a cut\n"
+"float a2c = (diffuse_f.a - float(MASK)) / max(fwidth(diffuse_f.a), 0.0001) + 0.5;\n"
+"if (e_alphacoverage > 0.0 ? a2c <= 0.0 : diffuse_f.a < float(MASK))\n"
+"discard;\n"
+"#else\n"
 "if (diffuse_f.a < float(MASK))\n"
 "discard;\n"
+"#endif\n"
 "#endif\n"
 
 /* Normal/Bumpmap Shenanigans */
 "#ifdef BUMP\n"
 /* Source's normalmaps are in the DX format where the green channel is flipped */
 "vec3 normal_f = texture2D(s_normalmap, tex_c).rgb;\n"
+//FTESurf Patch 268 C: #BUMPGREENFIX drops this flip.  Source never flips G -- its bump
+//shaders take normalTexel*2-1 as it is and carry handedness on the binormal sign,
+//cross(N,T)*T.w -- and mod_hl2.c builds FTE's tangent basis from the same VVD tangent in
+//the same way, so on a model this flip mirrors the relief along V relative to Source.
+"#ifndef BUMPGREENFIX\n"
 "normal_f.g = 1.0 - normal_f.g;\n"
+"#endif\n"
 "normal_f = normalize(normal_f.rgb - 0.5);\n"
 "#else\n"
 "vec3 normal_f = vec3(0.0,0.0,1.0);\n"
 "#endif\n"
 
+//FTESurf Patch 268 B: the reflection contribution now lives in `spec`.
+//Declared OUT HERE, not inside the block below, so that the ENVSRCPOST add
+//site under the lighting multiply still compiles when REFLECTCUBEMASK is
+//off -- there it stays vec3(0.0) and the add is a no-op.
+"vec3 spec = vec3(0.0);\n"
+
 /* CUBEMAPS ONLY */
 "#ifdef REFLECTCUBEMASK\n"
+
+//FTESurf Patch 268 B: which picture masks the reflection, under #ENVSRCMASK.
+//  no mask key at all        -> no mask, full strength
+//  $basealphaenvmapmask      -> one minus the base alpha; this is the only inverted one
+//  $normalmapalphaenvmapmask -> the normal map's alpha as it is, and only when there is a normal map
+"#ifdef ENVSRCMASK\n"
+"#if defined(ENVFROMMASK) && !defined(BUMP)\n"
+//A dedicated reflectmask counts only on a material WITHOUT a normal map; with one, $envmapmask is
+//ignored and it falls through below.
+"#define refl texture2D(s_reflectmask, tex_c).r\n"
+"#else\n"
+"#if defined(ENVFROMBASE) && !defined(BUMP)\n"
+//Likewise $basealphaenvmapmask: ignored on a material with a normal map.
+"#define refl 1.0 - diffuse_f.a\n"
+"#else\n"
+"#if defined(ENVFROMNORM) && defined(BUMP)\n"
+"#define refl texture2D(s_normalmap, tex_c).a\n"
+"#else\n"
+"#define refl 1.0\n"
+"#endif\n"
+"#endif\n"
+"#endif\n"
+//FTESurf Patch 268 B: without #ENVSRCMASK the arms below are today's, verbatim.
+"#else\n"
 
 "#if defined(ENVFROMMASK)\n"
 /* We have a dedicated reflectmask */
@@ -613,31 +2943,207 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 "#endif\n"
 
-"vec3 cube_tint = vec3(ENVTINT);\n"
-"vec3 cube_sat = vec3(ENVSAT);\n"
+//FTESurf Patch 268 B: end of the ENVSRCMASK wrapper.
+"#endif\n"
 
+"float probeScale = ENVBUILT; //FTESurf Patch 2320\n"
+"vec3 cube_sat = vec3(ENVSAT);\n"
 "#if r_glsl_rtenvsphere == 1\n"
 "vec3 r = reflect(normalize(-eyevector), normal_f.rgb);\n"
 "vec2 sphereCoord = 0.5 + r.xy * 0.5;\n"
-"vec3 cube_t = env_saturation(texture2D(s_rtenvsphere, sphereCoord).rgb * 0.5, cube_sat.r);\n"
+"vec3 cube_t = texture2D(s_rtenvsphere, sphereCoord).rgb * 0.5;\n"
 "#else\n"
 "vec3 cube_c = reflect(-eyevector, normal_f.rgb);\n"
 "cube_c = cube_c.x * invsurface[0] + cube_c.y * invsurface[1] + cube_c.z * invsurface[2];\n"
 "cube_c = (m_model * vec4(cube_c.xyz, 0.0)).xyz;\n"
-"vec3 cube_t = env_saturation(textureCube(s_reflectcube, cube_c).rgb, cube_sat.r);\n"
+"vec3 cube_t = textureCube(s_reflectcube, cube_c).rgb;\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+"if ((refl) != 0.0 && any(notEqual(vec3(ENVTINT), vec3(0.0))))\n"
+"cube_t = materialEnvironment(rayOrigin, cube_c, cube_t, probeScale);\n"
+"#endif\n"
+"#endif\n"
+"vec3 cube_tint = vec3(ENVTINT) * probeScale;\n"
+
+//FTESurf Patch 268 B, P3044: under #ENVSRCSPEC the reflection takes the material's settings in the order the
+//materials were made for: mask and tint, contrast, saturation (surf_cube_colour, sys/surf_surfaces.h).
+//Without it: saturation first, then the tint, and no contrast.  The rtenvsphere sample goes the same way.
+//`refl` is a macro that may expand to `1.0 - diffuse_f.a`, so it is always
+//spelled vec3(refl,refl,refl) here and never used as a bare factor.
+//FTESurf Patch 1811: in LINEAR light, as Source: cube * mask * tint, contrast, saturation, then the tonemap scale (the
+//exposure, r_autoexposure_sky^2.2) and the add onto the linear diffuse (after the lighting multiply under ENVSRCPOST; before it, the lighting carries the exposure), encoded after (this cube is sRGB-encoded).
+"#ifdef ENVSRCSPEC\n"
+"spec = surf_cube_colour(pow(cube_t, vec3(2.2)) * vec3(refl,refl,refl), cube_tint, float(ENVCONTRAST), cube_sat.r);\n"
+//FTESurf Patch 268 B: without #ENVSRCSPEC, today's term, verbatim.
+"#else\n"
+
+"cube_t = env_saturation(pow(cube_t, vec3(2.2)), cube_sat.r) * cube_tint;\n"
+"spec = cube_t * vec3(refl,refl,refl);\n"
+
+//FTESurf Patch 268 B: end of the ENVSRCSPEC wrapper.
 "#endif\n"
 
-"cube_t.r *= cube_tint.r;\n"
-"cube_t.g *= cube_tint.g;\n"
-"cube_t.b *= cube_tint.b;\n"
-
-"diffuse_f.rgb += (cube_t * vec3(refl,refl,refl));\n"
+//FTESurf Patch 268 B: without #ENVSRCPOST the reflection lands exactly where it
+//always has -- before the lighting multiply, so the prop's own light dims it.
+"#ifndef ENVSRCPOST\n"
+"diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + spec, vec3(1.0/2.2));\n"
+"#endif\n"
 "#endif\n"
 
-"diffuse_f.rgb *= light.rgb * e_colourident.rgb;\n"
-
+//FTESurf Patch 268 C: per-pixel relief, as a ratio over the lighting the prop already has.
+//Source lights a bumped VertexLitGeneric per pixel, from the leaf's six-face ambient cube
+//and the BUMPED world-space normal.  FTE lights it per
+//vertex, and where the prop has VRAD's .vhv bake that vertex light carries the level and
+//the shadowing a cube cannot -- so keep it, and multiply in only what the bump changes,
+//    cube(n_bumped) / cube(n_vertex)
+//in LINEAR light (e_light_ambientcube is linear), taken to display space with the ~2.2
+//gamma the vertex light already went through.  A flat normal gives exactly 1.0, and so
+//does an empty cube (eps/eps) -- which r_cubelight 0 uploads and every entity without a
+//cube carries -- so off changes nothing to the bit.  Clamped, so a face the cube calls
+//black cannot divide the ratio into a blow-out.
+"vec3 lightrgb = light.rgb;\n"
+"float lsunlive = 0.0, lshlit = 1.0;\n"
+"#ifdef SRCLIGHT\n"
+"bool srcon = e_srclight[0].w > 0.5;\n"
+"if (srcon)\n"
+"{ //FTESurf Patch 1919\n"
+"#ifdef BUMP\n"
+"#ifdef BUMPGREENFIX\n"
+"vec3 stn = normal_f;\n"
+"#else\n"
+"vec3 stn = vec3(normal_f.x, -normal_f.y, normal_f.z); //as Source reads it (Patch 1763's sunn)\n"
+"#endif\n"
+"vec3 snw = normalize((m_model * vec4(stn.x * invsurface[0] + stn.y * invsurface[1] + stn.z * invsurface[2], 0.0)).xyz);\n"
+"lightrgb = ModelLight_Display(LAMP_AMBIENT(snw) +\n"
+"LAMP_COLOUR(0) * (lampreach.x * LAMP_FACING(0, lampplace, snw)) +\n"
+"LAMP_COLOUR(1) * (lampreach.y * LAMP_FACING(1, lampplace, snw)) +\n"
+"LAMP_COLOUR(2) * (lampreach.z * LAMP_FACING(2, lampplace, snw)) +\n"
+"LAMP_COLOUR(3) * (lampreach.w * LAMP_FACING(3, lampplace, snw)));\n"
+"#else\n"
+"lightrgb = ModelLight_Display(lamplight);\n"
+"#endif\n"
+"}\n"
+"bool srcsun = !srcon || e_srclight[1].w > 0.5; //the live cascade sun adds on: the state left it out\n"
+"#else\n"
+"const bool srcon = false, srcsun = true;\n"
+"#endif\n"
+"#if defined(LIVESUN) && defined(FAKESHADOWS_CASCADE)\n"
+"if (cvar_r_shadows_sunlm.r + cvar_r_shadows_sunlm.g + cvar_r_shadows_sunlm.b > 0.0 && abs(l_fakeshadowinfo[0].x - 1.0) < 0.5 && //P2230\n"
+"l_fakeshadowinfo[0].z > 0.5 && e_noshadowrecv < 0.5 && srcsun) //FTESurf Patch 1919\n"
+"{ //FTESurf Patch 1783\n"
+"lsunlive = 1.0;\n"
+"lshlit = clamp(2.0*CascadeShadowFilter(s_shadowmap, vtexprojcoord, shwpos) - 1.0, 0.0, 1.0);\n"
+//the ambient part -- unless the light was folded without the sun (e_noshadowrecv -1, FTESurf Patch 1917): then the
+//directional term is the map's own lamps, and only the sun below is added
+"if (e_noshadowrecv > -0.5 && !srcon)\n"
+"lightrgb = max(lightrgb - lsun_v, vec3(0.0));\n"
+"}\n"
+"else\n"
+"#endif\n"
+"{\n"
+"#ifdef BUMPSUN\n"
+"if (!srcon)\n"
+"lightrgb = max(lightrgb - sun_v, vec3(0.0)); //FTESurf Patch 1763: the ambient part; the directional comes per pixel below\n"
+"#endif\n"
+"}\n"
+"#if defined(BUMPCUBE) && defined(BUMP)\n"
+"if (!srcon)\n"
+"{\n"
+"#ifndef CUBEEPS\n"
+"#define CUBEEPS 0.0005\n"
+"#endif\n"
+"vec3 nb = normalize(normal_f.x * invsurface[0] + normal_f.y * invsurface[1] + normal_f.z * invsurface[2]);\n"
+"nb = normalize((m_model * vec4(nb, 0.0)).xyz);\n"
+"vec3 ng = normalize((m_model * vec4(normalize(norm), 0.0)).xyz);\n"
+"#define CUBE_AMBIENT(n) ModelLight_Ambient(e_light_ambientcube[0], e_light_ambientcube[1], e_light_ambientcube[2], e_light_ambientcube[3], e_light_ambientcube[4], e_light_ambientcube[5], n)\n"
+"vec3 cb = CUBE_AMBIENT(nb), cg = CUBE_AMBIENT(ng);\n"
+"lightrgb *= clamp(pow((cb + vec3(CUBEEPS)) / (cg + vec3(CUBEEPS)), vec3(1.0/2.2)), 0.0, 4.0);\n"
+"}\n"
+"#endif\n"
+"#ifdef LIVESUN\n"
+"if (lsunlive > 0.5)\n"
+"{ //FTESurf Patch 1783: the sun in linear light over the ambient part (lightrgb holds the exposure: e_lmscale)\n"
+"#ifdef BUMP\n"
+"#ifdef BUMPGREENFIX\n"
+"vec3 lsn = normal_f;\n"
+"#else\n"
+"vec3 lsn = vec3(normal_f.x, -normal_f.y, normal_f.z);\n"
+"#endif\n"
+"#else\n"
+"vec3 lsn = vec3(0.0, 0.0, 1.0);\n"
+"#endif\n"
+"float lndl = max(dot(lsn, lsun_t) * inversesqrt(max(dot(lsun_t, lsun_t), 1e-8)), 0.0);\n"
+"lightrgb = pow(pow(lightrgb, vec3(2.2)) + cvar_r_shadows_sunlm * pow(e_lmscale.rgb, vec3(2.2)) * (lndl * lshlit), vec3(1.0/2.2));\n"
+"}\n"
+"else\n"
+"#endif\n"
+"{\n"
+"#ifdef BUMPSUN\n"
+"if (!srcon)\n"
+"{ //FTESurf Patch 1763: the same ramp as the vertex stage, from the bumped normal (tangent space).  Its green as\n"
+//Source reads it (Patch 268 C: the default flip above mirrors the relief along V); a zero light direction
+//gives the vertex stage's flat 0.5 back.
+"#ifdef BUMPGREENFIX\n"
+"vec3 sunn = normal_f;\n"
+"#else\n"
+"vec3 sunn = vec3(normal_f.x, -normal_f.y, normal_f.z);\n"
+"#endif\n"
+"float ndl = dot(sunn, sun_t) * inversesqrt(max(dot(sun_t, sun_t), 1e-8));\n"
+"#if defined(HALFLAMBERT) || hl2_lt_fold\n"
+"lightrgb += max(0.0, ndl*0.5 + 0.5) * sun_rgb;\n"
+"#else\n"
+"lightrgb += max(0.0, ndl) * sun_rgb;\n"
+"#endif\n"
+"}\n"
+"#endif\n"
+"}\n"
+"float shsun = 1.0; //FTESurf Patch 1780: how much of the baked sun share lands (the cascade's lit fraction)\n"
 "#ifdef FAKESHADOWS\n"
-"diffuse_f.rgb *= ShadowmapFilter(s_shadowmap, vtexprojcoord);\n"
+"if (e_noshadowrecv < 0.5 && lsunlive < 0.5)\n"
+"{ //FTESurf Patch 1732: as lightmapped.glsl -- a baked prop on a cascade map loses only the sun\n"
+"#ifdef FAKESHADOWS_CASCADE\n"
+"float shlit = 2.0*CascadeShadowFilter(s_shadowmap, vtexprojcoord, shwpos) - 1.0; //FTESurf Patch 1762\n"
+"#else\n"
+"float shlit = 2.0*ShadowmapFilter(s_shadowmap, vtexprojcoord) - 1.0;\n"
+"#endif\n"
+"shsun = clamp(shlit, 0.0, 1.0);\n"
+"vec3 shfloor = cvar_r_shadows_sunfloor * e_lmscale.rgb;\n"
+"#ifdef VC\n"
+//FTESurf Patch 1780: Strata's bake holds no sun (it is in light.a, gated by shsun below): no floor for it
+"if (cvar_r_shadows_vhvsun.r + cvar_r_shadows_vhvsun.g + cvar_r_shadows_vhvsun.b > 0.0)\n"
+"{\n"
+"}\n"
+"else\n"
+"#endif\n"
+"if (shfloor.r + shfloor.g + shfloor.b > 0.0)\n"
+"{ //FTESurf Patch 1774: as lightmapped.glsl -- down to the floor's level, hue kept part-way\n"
+"float shll = dot(lightrgb, vec3(0.2126, 0.7152, 0.0722)), shlf = dot(shfloor, vec3(0.2126, 0.7152, 0.0722));\n"
+"vec3 shdark = lightrgb;\n"
+"if (shll > shlf)\n"
+"{\n"
+"float shr = shlf / shll;\n"
+"shdark = mix(lightrgb * shr, shfloor, (1.0 - shr) * 0.5);\n"
+"}\n"
+"lightrgb = mix(shdark, lightrgb, shlit);\n"
+"}\n"
+"else\n"
+"lightrgb *= mix(cvar_r_shadows_color, vec3(1.0), shlit);\n"
+"}\n"
+"#endif\n"
+"#ifdef VC\n"
+"if (light.a > 0.0)\n"
+"{ //FTESurf Patch 1780: Strata's baked direct sun, added in linear light where the cascades let it land\n"
+"vec3 vsun = cvar_r_shadows_vhvsun * (light.a * shsun);\n"
+"if (vsun.r + vsun.g + vsun.b > 0.0)\n"
+"lightrgb = pow(pow(max(lightrgb, vec3(0.0)), vec3(2.2)) + vsun * pow(e_lmscale.rgb, vec3(2.2)), vec3(1.0/2.2));\n"
+"}\n"
+"#endif\n"
+"diffuse_f.rgb *= lightrgb * e_colourident.rgb;\n"
+
+//FTESurf Patch 268 B: the reflection comes AFTER the lighting and the shadows, so neither dims it.  No
+//e_colourident on it: the entity's colormod modulates the albedo, not the
+//reflection.  With REFLECTCUBEMASK off `spec` is vec3(0.0) and this is a no-op.
+"#if defined(ENVSRCPOST) && defined(REFLECTCUBEMASK) //(the linear round trip only where there is a reflection)\n"
+"diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + spec * pow(cvar_r_autoexposure_sky, 2.2), vec3(1.0/2.2));\n"
 "#endif\n"
 
 "#ifdef FULLBRIGHT\n"
@@ -645,11 +3151,182 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 
 
-"#if 1\n"
-"gl_FragColor = diffuse_f;\n"
-"#else\n"
-"gl_FragColor = fog4(diffuse_f);\n"
+//FTESurf Patch 1218: and the entity's, as unlit.glsl: a static prop's distance fade (VBSP_DrawStaticProps
+//sets shaderRGBAf[3]) drew solid until culled -- surf_remeanian's end box popped to black.
+"diffuse_f.a *= float(ALPHA) * e_colourident.a;\n"
+
+//FTESurf Patch 255: was #if 1, so the fog branch was dead and EVERY Source
+//prop drew unfogged. NOFOG was declared above and never used; animated,
+//lightmapped and transition all spell this test the same way. See P255.
+"vec4 outcol = diffuse_f;\n"
+"#ifndef NOFOG\n"
+//FTESurf Patch 299: fog the COLOUR, and leave the alpha to the blender.
+//
+//fog4() is `vec4(fog3(rgb), 1.0) * regularcolour.a` (gl_vidcommon.c:1887)
+//-- it multiplies the fogged colour by the surface's own alpha.  That is
+//the correct arithmetic for a PREMULTIPLIED blend and the wrong one for
+//every material this plugin emits.
+//
+//Source does not treat base-texture alpha as opacity unless the material
+//says so.  On an opaque VertexLitGeneric it is a MASK -- $basealphaenvmapmask,
+//$selfillummask, $basemapalphaphongmask -- and the surface is fully solid.
+//With no fog nothing shows, because an opaque blend discards the alpha
+//entirely; the moment fog is on, that mask multiplies every pixel.
+//
+//Measured on surf_tensor2's 3D skybox at Lex's own save011 window vantage,
+//mean base-texture alpha of the eight building materials in frame:
+//   hill_cluster 0.030   gov_upscale 0.028   antenna 0.094
+//   long_building001a 0.920 (min 0.035)   buildingsheet_03a 0.963 (min 0.000)
+//   project_building02 0.984   project_building03 0.969   industrial 0.960
+//A clean bimodal split, and it matches the screen object for object: the
+//0.03 props drew at 3% of the fog colour -- a black cutout against a sky
+//that was itself correctly fogged, which is the reported "bright black"
+//buildings -- and the low-alpha WINDOW PANES inside the 0.92-0.96 textures
+//are the "black windows" half of the same report.  Under a white fog forced
+//to end at 1 unit, where saturation is 255, those props measured
+//137.7 147.4 163.3 with std 38.5; that std IS the alpha mask showing through.
+//
+//There is no premultiplied path here to protect.  mat_vmt.c:3719 and :3885
+//emit `src_alpha one_minus_src_alpha`, so GL already applies the alpha and
+//fog4() was applying it a SECOND time -- translucent Source surfaces have
+//been doubly darkened by their own alpha on every fogged map as well.
+//$alphatest is a discard, so its kept fragments were darkened by whatever
+//alpha survived the mask rather than drawn at full strength.  Additive keeps
+//fog4additive and water keeps fog4blend; neither ever multiplied, and
+//neither is touched.
+//
+//hl2_fog_alphamul 1 restores fog4() exactly, bit-for-bit.
+"#if #include \"cvar/hl2_fog_alphamul\"\n"
+"#define VMT_LEGACY_FOG_ALPHA\n"
+"outcol = fog4(outcol);\n"
 "#endif\n"
+"#endif\n"
+"#if defined(MASKLT) && defined(FTE_ALPHACOVERAGE)\n"
+"if (e_alphacoverage > 0.0)\n"
+"outcol.a = min(a2c, 1.0);\n"
+"#endif\n"
+//FTESurf Patch 1814: an alpha-blended pass blended as in linear light (GLBE_LinearBlend): the colour and alpha that make
+//the blender's mix of display values linear light's exactly over black and over white (within ~0.05 between)
+"if (e_linearout > 0.5)\n"
+"{\n"
+"vec3 s = max(outcol.rgb, vec3(0.0));\n"
+"float a = clamp(outcol.a, 0.0, 1.0);\n"
+"vec3 l = a * mix(s / 12.92, pow((s + 0.055) / 1.055, vec3(2.4)), step(0.04045, s));\n"
+"vec3 l1 = l + (1.0 - a);\n"
+"vec3 g0 = mix(l * 12.92, 1.055 * pow(l, vec3(1.0/2.4)) - 0.055, step(0.0031308, l));\n"
+"vec3 g1 = mix(l1 * 12.92, 1.055 * pow(l1, vec3(1.0/2.4)) - 0.055, step(0.0031308, l1));\n"
+"float ap = clamp(1.0 - dot(g1 - g0, vec3(0.2126, 0.7152, 0.0722)), 1e-3, 1.0);\n"
+"outcol = vec4(g0 / ap, ap);\n"
+"}\n"
+"#if !defined(NOFOG) && !defined(VMT_LEGACY_FOG_ALPHA)\n"
+// Keep fully fogged translucent props neutral against a fogged backdrop.
+"outcol.rgb = fog3(outcol.rgb);\n"
+"#endif\n"
+"#ifdef LAMPS\n"
+"vec2 lhead = LAMP_HEAD;\n"
+"float lcount = lhead.x, flisted = lhead.y; //FTESurf Patch 2763: the specular-only ones this prop lists; -1: the table's first e_lampfill.y\n"
+"if (lcount > 0.5 || (flisted < 0.0 ? e_lampfill.y : flisted) > 0.5)\n"
+"{ //added after the fog, as the additive light pass is (fog3additive)\n"
+"vec3 lbase = texture2D(s_diffuse, tex_c).rgb; //rtlight's bases: no $color2, no colour mod\n"
+"float ln2 = dot(lamp_n, lamp_n);\n"
+"vec3 ln = ln2 > 0.0 ? lamp_n * inversesqrt(ln2) : vec3(0.0); //never a NaN: it would turn the whole pixel black\n"
+"vec3 leye = normalize((m_model * vec4(e_eyepos, 0.0)).xyz + LAMP_ORIGIN - lamp_w);\n"
+"vec3 lsum = vec3(0.0);\n"
+"#ifdef SPECULAR\n"
+"vec4 lspecs = texture2D(s_specular, tex_c); //specrgb and gloss as rtlight.glsl's blinn-phong has them\n"
+"#endif\n"
+"for (int i = 0; i < LAMP_PER; ++i)\n"
+"{\n"
+"if (float(i) >= lcount)\n"
+"break;\n"
+"int li = int(LAMP_IDX(i / 4)[i - (i / 4) * 4]);\n"
+"vec4 lp = texelFetch(s_lamptable, li * 3);\n"
+"vec3 delta = lp.xyz - lamp_w;\n"
+"float ld2 = dot(delta, delta);\n"
+"float amt = lp.w > 0.0 ? max(1.0 - ld2 / lp.w, 0.0) : 0.0;\n"
+"if (amt > 0.0)\n"
+"{\n"
+"vec4 lc = texelFetch(s_lamptable, li * 3 + 1);\n"
+"vec4 la = texelFetch(s_lamptable, li * 3 + 2);\n"
+"if (la.x > 0.0)\n"
+"{ //FTESurf Patch 2189: Source's falloff, as rtlight.glsl's l_sourceattn (gl_backend.c GLBE_LampFalloff)\n"
+"float ld = sqrt(ld2);\n"
+"amt = clamp(4.0 - ld * la.w, 0.0, 1.0) / max(la.x + ld * (la.y + ld * la.z), 1e-6);\n"
+"}\n"
+"vec3 nl = normalize(delta);\n"
+"vec3 lit = vec3(0.0);\n"
+"if (lc.w >= 1.0)\n"
+"lit = lbase * max(dot(ln, nl), 0.0);\n"
+"if (lc.w < 1.0)\n"
+"{ //FTESurf Patch 2171: a specular-only light (w = -strength, -0 at 0), as rtlight.glsl draws it\n"
+"float lnl = dot(ln, nl);\n"
+"if (lnl > 0.0)\n"
+"{\n"
+"vec3 lh = leye + nl;\n"
+"float lh2 = dot(lh, lh);\n"
+"float lq = 1.0 - (lh2 > 0.0 ? max(dot(leye, lh), 0.0) * inversesqrt(lh2) : 0.0);\n"
+"float lnv = max(dot(ln, leye), 1e-4);\n"
+"lit = vec3(max(-lc.w, 0.0) * (0.04 + 0.96 * lq * lq * lq * lq * lq) * lnl * 0.5 / (lnl + lnv));\n"
+"}\n"
+"}\n"
+"#ifdef SPECULAR\n"
+"else\n"
+"{\n"
+"float scale = lc.w - 1.0;\n"
+"vec3 lh = leye + nl;\n"
+"float lhd = dot(lh, ln);\n"
+"float spec = (lhd > 0.0 && lspecs.a > 0.0) ? pow(lhd * inversesqrt(dot(lh, lh)), FTE_SPECULAR_EXPONENT * lspecs.a) * float(SPECMUL) : 0.0;\n"
+"lit += scale * spec * lspecs.rgb;\n"
+"}\n"
+"#endif\n"
+"lsum += amt * lc.rgb * lit;\n"
+"}\n"
+"}\n"
+//FTESurf Patch 2171: Strata's specular-only lights, every one (gl_backend.c GLBE_PrepareLamps): four texels each,
+//origin and r^2, colour and the spot's 1/tan^2(half cone) (0 a point light), the spot's axis, Source falloff (2189).  Strata gives a material
+//with no specular map a rough dielectric response: GGX at roughness 1 (pi*D = 1, V = 0.5/(N.L+N.V)) with F0 0.04.
+"float lnv = max(dot(ln, leye), 1e-4);\n"
+"float fcount = flisted < 0.0 ? e_lampfill.y : flisted;\n"
+"if (flisted < 0.0 && fcount > e_lampfill.z && (any(lessThan(lamp_w, e_lampfillbox[0].xyz)) || any(greaterThan(lamp_w, e_lampfillbox[1].xyz))))\n"
+"fcount = e_lampfill.z; //FTESurf Patch 2180: out of reach of the lights past the world's\n"
+"for (int i = 0; i < 256; ++i)\n"
+"{\n"
+"if (float(i) >= fcount)\n"
+"break;\n"
+"int fi = int(e_lampfill.x) + (flisted < 0.0 ? i : int(FILL_IDX(i / 4)[i - (i / 4) * 4])) * 4;\n"
+"vec4 fp = texelFetch(s_lamptable, fi);\n"
+"vec3 fd = fp.xyz - lamp_w;\n"
+"float fd2 = dot(fd, fd);\n"
+"float famt = max(1.0 - fd2 / fp.w, 0.0);\n"
+"if (famt > 0.0 && fd2 > 0.0)\n"
+"{\n"
+"vec4 fc = texelFetch(s_lamptable, fi + 1);\n"
+"vec4 fa = texelFetch(s_lamptable, fi + 3);\n"
+"if (fa.x > 0.0)\n"
+"{ //FTESurf Patch 2189\n"
+"float fdd = sqrt(fd2);\n"
+"famt = clamp(4.0 - fdd * fa.w, 0.0, 1.0) / max(fa.x + fdd * (fa.y + fdd * fa.z), 1e-6);\n"
+"}\n"
+"vec3 fl = fd * inversesqrt(fd2);\n"
+"float fnl = dot(ln, fl);\n"
+"if (fc.w > 0.0)\n"
+"{ //rtlight's #SPOT: 1 - tan^2 of the angle off the axis, over tan^2 of the half cone\n"
+"float c = -dot(fl, texelFetch(s_lamptable, fi + 2).xyz);\n"
+"famt = c > 0.0 ? famt * max(1.0 - (1.0 - c * c) / (c * c) * fc.w, 0.0) : 0.0;\n"
+"}\n"
+"if (fnl > 0.0 && famt > 0.0)\n"
+"{\n"
+"vec3 fh = fl + leye;\n"
+"float fh2 = dot(fh, fh);\n"
+"float fq = 1.0 - (fh2 > 0.0 ? max(dot(leye, fh), 0.0) * inversesqrt(fh2) : 0.0);\n"
+"lsum += fc.rgb * (famt * (0.04 + 0.96 * fq * fq * fq * fq * fq) * fnl * 0.5 / (fnl + lnv));\n"
+"}\n"
+"}\n"
+"}\n"
+"outcol.rgb += fog3additive(lsum);\n"
+"}\n"
+"#endif\n"
+"gl_FragColor = outcol;\n"
 "}\n"
 "#endif\n"
 },
@@ -658,11 +3335,21 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 {QR_OPENGL, 110, "vmt/water",
 "!!cvardf r_glsl_turbscale_reflect=1 //simpler scaler\n"
 "!!cvardf r_glsl_turbscale_refract=1 //simpler scaler\n"
+//FTESurf Patch 1019: refraction offset falls off past this many units; 0 = constant (own line: a trailing comment lands in the default)
+"!!cvarf hl2_waterrefractfalloff=512\n"
+//FTESurf Patch 1729: the map's water_lod_control pair (#CHEAPLODMAP; the engine's cvars, 0/0 without one)
+"!!cvarf r_cheapwaterstart=0\n"
+"!!cvarf r_cheapwaterend=0\n"
+"!!cvarf hl2_waterdebug=0 //P867: 1 capture untinted 2 after fog and tint 3 reflection 4 fresnel 5 fog factor 6/7 normal 8/9 the bound maps\n"
 "!!permu REFLECTCUBEMASK\n"
 "!!samps diffuse normalmap\n"
 "!!samps refract=0 //always present\n"
 "!!samps reflect=1\n"
+"!!samps =DEPTH refractdepth=2\n"
 "!!samps =REFLECTCUBEMASK reflectcube\n"
+"!!samps =ANIMBUMP bumpanim:2DArray=3\n"
+"!!samps =PARALLAX reflectdepth=4\n"
+"!!samps =FLOW upper lower\n"
 "!!permu FOG\n"
 
 "#include \"sys/defs.h\"\n"
@@ -671,7 +3358,9 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 //modifier: STRENGTH_REFL	(distortion strength - 0.1 = fairly gentle, 0.2 = big waves)
 //modifier: STRENGTH_REFL	(distortion strength - 0.1 = fairly gentle, 0.2 = big waves)
 //modifier: FRESNEL_EXP	(5=water)
-//modifier: TXSCALE		(wave size - 0.2)
+//modifier: TXSCALE1		(normal UV tiling, not animation speed)
+//modifier: MULTITEXTURE	(two more ripple layers, long and middle waves)
+//modifier: SCROLL1/SCROLL2	(signed UV units per second)
 //modifier: RIPPLEMAP		(s_t3 contains a ripplemap
 //modifier: TINT_REFR		(some colour value)
 //modifier: TINT_REFL		(some colour value)
@@ -718,8 +3407,11 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#ifndef TXSCALE1\n"
 "#define TXSCALE1 TXSCALE\n"
 "#endif\n"
-"#ifndef TXSCALE2\n"
-"#define TXSCALE2 TXSCALE\n"
+"#ifndef SCROLL1\n"
+"#define SCROLL1 0.0,0.0\n"
+"#endif\n"
+"#ifndef SCROLL2\n"
+"#define SCROLL2 0.0,0.0\n"
 "#endif\n"
 "#ifndef TINT_REFR\n"
 "#define TINT_REFR TINT\n"
@@ -730,26 +3422,264 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#ifndef FOGTINT\n"
 "#define FOGTINT 0.2,0.3,0.2\n"
 "#endif\n"
+"#ifndef FOGSTART\n"
+"#define FOGSTART 0.0\n"
+"#endif\n"
+"#ifndef FOGRANGE\n"
+"#define FOGRANGE 1024.0\n"
+"#endif\n"
+"#ifndef BUMPSCROLL\n"
+"#define BUMPSCROLL 0.0,0.0\n"
+"#endif\n"
+// Patch 990: $flowmap water (s_upper flow, s_lower noise): two ripple layers half a life apart that take turns, each
+// carried along the flow (surf_stream_places, P3044, sys/surf_water.h; the method is Alex Vlachos's, SIGGRAPH 2010).
+// FLOWPARMS = worlduvscale, normaluvscale, uvscrolldistance, bumpstrength; FLOWTIME = timescale,
+// interval seconds, noise scale. Normal and noise follow world XY; the flowmap the face's UVs.
+
+// FTESurf Patch 867: Source's AnimatedTexture on $normalmap ($bumpframe at #ANIMBUMP
+// frames a second, whole frames) samples every layer from one frame.
+// Only in vmt/wateranim (this file under !!ver 130, built by the Makefile), so every
+// other permutation keeps its version. A frame array that did not load (0 layers)
+// falls back to the shader's own normal map.
+"#ifdef ANIMBUMP\n"
+"#define BUMPSAMPLE(uv) (bumplayers > 0 ? texture2D(s_bumpanim, vec3(uv, bumplayer)) : texture2D(s_normalmap, uv))\n"
+"#else\n"
+"#define BUMPSAMPLE(uv) texture2D(s_normalmap, uv)\n"
+"#endif\n"
 
 "varying vec2 tc;\n"
 "varying vec4 tf;\n"
 "varying vec3 norm;\n"
 "varying vec3 eye;\n"
+"varying mat3 tangenttoworld;\n"
+"#ifdef FLOW\n"
+"varying vec2 wxy;\n"
+"#endif\n"
+"#ifdef SCREEN\n"
+"varying vec3 wpos; //FTESurf Patch 1020: the reflection march starts here\n"
+"#endif\n"
 
 "#ifdef VERTEX_SHADER\n"
 "void main (void)\n"
 "{\n"
 "tc = v_texcoord.st;\n"
 "tf = ftetransform();\n"
-"norm = v_normal;\n"
-"eye = e_eyepos - v_position.xyz;\n"
-"gl_Position = ftetransform();\n"
+"#ifdef FLOW\n"
+"wxy = (m_model * vec4(v_position.xyz, 1.0)).xy;\n"
+"#endif\n"
+"#ifdef SCREEN\n"
+"wpos = (m_model * vec4(v_position.xyz, 1.0)).xyz;\n"
+"#endif\n"
+"norm = normalize((m_model * vec4(v_normal, 0.0)).xyz);\n"
+"eye = (m_model * vec4(e_eyepos - v_position.xyz, 0.0)).xyz;\n"
+// VBSP negates the texture V axis when building its T attribute.
+// Undo that convention for Source tangent-space RGB normals.
+"tangenttoworld = mat3(\n"
+"normalize((m_model * vec4(v_svector, 0.0)).xyz),\n"
+"normalize((m_model * vec4(-v_tvector, 0.0)).xyz),\n"
+"norm);\n"
+"gl_Position = tf;\n"
 "}\n"
 "#endif\n"
 
 "#ifdef FRAGMENT_SHADER\n"
 "#include \"sys/fog.h\"\n"
+//surf text begin: surf_water_murk surf_water_shore surf_water_mirror surf_ripple_places surf_stream_places surf_water_bend
+"#ifndef GOT_SURF_SHORE_PART\n"
+"#define GOT_SURF_SHORE_PART\n"
+// Water: the view bends fully once the ray is this part of murky long.
+"const float SURF_SHORE_PART = 0.1;\n"
+"#endif\n"
+"#ifndef GOT_SURF_WATER_F0\n"
+"#define GOT_SURF_WATER_F0\n"
+// Water: share of light mirrored when looking straight down,
+// ((1.33 - 1) / (1.33 + 1)) squared.
+"const float SURF_WATER_F0 = 0.02006;\n"
+"#endif\n"
+"#ifndef GOT_SURF_HUGE\n"
+"#define GOT_SURF_HUGE\n"
+"const float SURF_HUGE = 1.0e9;   // longest distance\n"
+"#endif\n"
+"#ifndef GOT_SURF_TINY\n"
+"#define GOT_SURF_TINY\n"
+"const float SURF_TINY = 1.0e-6;  // smallest divisor\n"
+"#endif\n"
+"#ifndef GOT_surf_ramp\n"
+"#define GOT_surf_ramp\n"
+// 0 up to from, 1 beyond to, a straight line in between. Needs from < to.
+"float surf_ramp(float x, float from, float to)\n"
+"{\n"
+"vec3 v = clamp(vec3(x, from, to), -SURF_HUGE, SURF_HUGE);\n"
+"return clamp((v.x - v.y) / max(v.z - v.y, SURF_TINY), 0.0, 1.0);\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_water_murk\n"
+"#define GOT_surf_water_murk\n"
+"float surf_water_murk(float way, float murky)\n"
+"{\n"
+"if (murky <= 0.0)\n"
+"return 0.0;\n"
 
+// Part of the view that is still clear, squared: 3/4 covered half way,
+// and level where it reaches 1.
+"float clear = 1.0 - surf_ramp(way, 0.0, murky);\n"
+"return 1.0 - clear * clear;\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_water_shore\n"
+"#define GOT_surf_water_shore\n"
+"float surf_water_shore(float way, float murky)\n"
+"{\n"
+"if (murky <= 0.0)\n"
+"return 1.0;\n"
+
+// Soft start and soft end.
+"float t = surf_ramp(way, 0.0, murky * SURF_SHORE_PART);\n"
+"return t * t * (3.0 - 2.0 * t);\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_water_mirror\n"
+"#define GOT_surf_water_mirror\n"
+"float surf_water_mirror(vec3 to_surface, vec3 n)\n"
+"{\n"
+// abs: the normal may point to either side.
+"float x = 1.0 - min(abs(dot(to_surface, n)), 1.0);\n"
+"float x2 = x * x;\n"
+"return SURF_WATER_F0 + (1.0 - SURF_WATER_F0) * x2 * x2 * x;\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surfw_broad_turn\n"
+"#define GOT_surfw_broad_turn\n"
+// Extra ripple layers: turn and size in one pair (size * cos, size * sin).
+// Broad waves are 3.2 times as long as those at uv, turned by -28 degrees.
+"const vec2 surfw_broad_turn = vec2(0.2739, -0.1433);\n"
+"#endif\n"
+"#ifndef GOT_surfw_middle_turn\n"
+"#define GOT_surfw_middle_turn\n"
+// Middle waves are 1.7 times as long, turned by 36 degrees.
+"const vec2 surfw_middle_turn = vec2(0.4706, 0.3397);\n"
+"#endif\n"
+"#ifndef GOT_surfw_lives\n"
+"#define GOT_surfw_lives\n"
+// Stream: the parts of the picture shown repeat after this many lives.
+// Keep it a power of two, so that the wrap is exact.
+"const float surfw_lives = 64.0;\n"
+"#endif\n"
+"#ifndef GOT_surfw_part_step\n"
+"#define GOT_surfw_part_step\n"
+// Stream: way from the part shown by one copy to that of the next copy.
+"const vec2 surfw_part_step = vec2(0.7549, 0.5698);\n"
+"#endif\n"
+"#ifndef GOT_surfw_least_way\n"
+"#define GOT_surfw_least_way\n"
+// Water: smallest way that is used as a divisor, in map units.
+"const float surfw_least_way = 0.001;\n"
+"#endif\n"
+"#ifndef GOT_surfw_turn\n"
+"#define GOT_surfw_turn\n"
+// Turns and sizes p in one go.
+"vec2 surfw_turn(vec2 p, vec2 t)\n"
+"{\n"
+"return vec2(t.x * p.x - t.y * p.y, t.y * p.x + t.x * p.y);\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_ripple_places\n"
+"#define GOT_surf_ripple_places\n"
+"void surf_ripple_places(vec2 uv, vec2 move1, vec2 move2, out vec2 broad, out vec2 middle)\n"
+"{\n"
+// The grids of the three layers lie about 30 degrees apart, and the
+// sizes are chosen so that they do not meet again nearby.
+// The movement comes after the turn: a move by 1 is a whole picture.
+// A layer that has moved forward is read further back, hence the minus.
+"broad = surfw_turn(uv, surfw_broad_turn) - move1;\n"
+"middle = surfw_turn(uv, surfw_middle_turn) - move2;\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surfw_new_part\n"
+"#define GOT_surfw_new_part\n"
+// Start place in the picture for the copy with this number.
+"vec2 surfw_new_part(float number)\n"
+"{\n"
+"return fract(mod(number, 2.0 * surfw_lives) * surfw_part_step);\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_stream_places\n"
+"#define GOT_surf_stream_places\n"
+"void surf_stream_places(vec2 uv, vec2 push, float beat, out vec2 a, out vec2 b, out float share)\n"
+"{\n"
+"float life = floor(beat);\n"
+"float age_a = beat - life;\n"
+
+// Copy b starts again when copy a is in the middle of its life.
+"float later = step(0.5, age_a);\n"
+"float age_b = age_a + 0.5 - later;\n"
+
+// Copies are numbered in the order of their start: a even, b odd.
+"float number = 2.0 * mod(life, surfw_lives);\n"
+"a = uv + push * age_a + surfw_new_part(number);\n"
+"b = uv + push * age_b + surfw_new_part(number + 2.0 * later - 1.0);\n"
+
+// 1 when a starts again, 0 when b starts again, straight in between.
+"share = abs(2.0 * age_a - 1.0);\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_water_bend\n"
+"#define GOT_surf_water_bend\n"
+"float surf_water_bend(float way, float murky)\n"
+"{\n"
+// Not set: full strength everywhere.
+"if (murky <= 0.0)\n"
+"return 1.0;\n"
+"return clamp(way / max(murky, surfw_least_way), 0.0, 1.0);\n"
+"}\n"
+"#endif\n"
+//surf text end
+"uniform float cvar_hl2_waterdebug;\n"
+"uniform float cvar_hl2_waterrefractfalloff;\n"
+"#ifdef CHEAPLODMAP\n"
+"uniform float cvar_r_cheapwaterstart; //FTESurf Patch 1729\n"
+"uniform float cvar_r_cheapwaterend;\n"
+"#endif\n"
+
+"#ifdef DEPTH\n"
+// The depth capture uses the same non-oblique projection as the surface.
+// Use the matrix, not assumed near/far cvars (including infinite far planes).
+"float eyeDepth(float z)\n"
+"{\n"
+"float ndc = z * 2.0 - 1.0;\n"
+"return abs(m_projection[3][2] / max(ndc * m_projection[2][3] - m_projection[2][2], 0.000001));\n"
+"}\n"
+
+"float waterDepth(vec2 uv, float surfaceDepthAtUV)\n"
+"{\n"
+"return max(0.0, eyeDepth(texture2D(s_refractdepth, uv).r) - surfaceDepthAtUV);\n"
+"}\n"
+
+"#ifdef FTE_MATERIAL_RAYS\n"
+// Depth is nearest-filtered. Testing one texel against a subpixel hit
+// alternates between the capture and atlas in stripes on a sloping floor.
+// Interpolate window depth (affine on a plane), rejecting silhouettes.
+"float hitConfidence(vec2 uv, float distanceZ)\n"
+"{\n"
+"ivec2 size = textureSize(s_refractdepth, 0);\n"
+"vec2 px = uv * vec2(size) - 0.5;\n"
+"ivec2 p = ivec2(floor(px));\n"
+"if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p+1, size)))\n"
+"return 0.0;\n"
+"vec4 z = vec4(texelFetch(s_refractdepth, p, 0).r,\n"
+"texelFetch(s_refractdepth, p+ivec2(1,0), 0).r,\n"
+"texelFetch(s_refractdepth, p+ivec2(0,1), 0).r,\n"
+"texelFetch(s_refractdepth, p+1, 0).r);\n"
+"float farZ = max(max(z.x,z.y),max(z.z,z.w));\n"
+"float nearZ = min(min(z.x,z.y),min(z.z,z.w));\n"
+"if (farZ >= 1.0 || eyeDepth(farZ) - eyeDepth(nearZ) > max(2.0, 0.06 * distanceZ))\n"
+"return 0.0;\n"
+"vec2 row = mix(z.xz, z.yw, fract(px.x));\n"
+"float err = abs(eyeDepth(mix(row.x, row.y, fract(px.y))) - distanceZ);\n"
+"return 1.0 - smoothstep(0.25, 1.0, err / max(0.5, 0.003 * distanceZ));\n"
+"}\n"
+"#endif\n"
+"#endif\n"
 
 "void main (void)\n"
 "{\n"
@@ -757,74 +3687,384 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "vec2 ntc; //normalmap/diffuse tex coords\n"
 "vec3 n, refr, refl;\n"
 "float fres;\n"
-"float depth;\n"
+"float depth = 0.0;\n"
 "stc = (1.0 + (tf.xy / tf.w)) * 0.5;\n"
-//hack the texture coords slightly so that there are less obvious gaps
-"stc.t -= 1.5*norm.z/1080.0;\n"
-
-"#if 0//def USEMODS\n"
-"ntc = tc;\n"
-"n = texture2D(s_normalmap, ntc).xyz - 0.5;\n"
+"#if defined(FTE_CAPTUREFIX) && !defined(SCREEN)\n"
+// FTESurf Patch 1245: a reused capture (r_capturehalfrate) saw this point at m_capturefix * tf
+// (identity when fresh; a point behind that camera keeps this frame's). The ripple map is this frame's.
+"vec2 rstc = stc;\n"
+"vec4 ctf = m_capturefix * tf;\n"
+"bool cseen = ctf.w > 0.5; // P1475: that camera saw this point (else ctf falls back to this frame's)\n"
+"if (ctf.w > 0.5)\n"
+"stc = (1.0 + (ctf.xy / ctf.w)) * 0.5;\n"
+"else\n"
+"ctf = tf;\n"
 "#else\n"
-//apply q1-style warp, just for kicks
-"ntc.s = tc.s + sin(tc.t+e_time)*0.125;\n"
-"ntc.t = tc.t + sin(tc.s+e_time)*0.125;\n"
+"#define rstc stc\n"
+"#endif\n"
+"#if defined(FTE_CAPTUREFIX2) && !defined(SCREEN)\n"
+// FTESurf Patch 1474: the reflection may be from another frame than the refraction (r_capturestagger)
+"vec4 ltf = m_capturefixrefl * tf;\n"
+"vec2 lstc = ltf.w > 0.5 ? (1.0 + ltf.xy / ltf.w) * 0.5 : rstc;\n"
+"#else\n"
+"#define lstc stc\n"
+"#endif\n"
+"#if defined(FTE_CAPTUREPARALLAX) && !defined(SCREEN)\n"
+// FTESurf Patch 1475: a reused capture also moves by the eye's travel since it rendered (m_captureshift, in its
+// clip space), scaled by surface depth over its content's depth there: c = t + s * t.w / (d - s.w). One step;
+// content nearer than the surface (above-water geometry in the refraction's depth) is taken as at the surface.
+"vec2 pstc = stc; // before the shift: P877's depth gradient wants a smooth coordinate\n"
+"#ifdef DEPTH\n"
+"if (cseen && any(notEqual(m_captureshift, vec4(0.0))))\n"
+"{\n"
+"float pden = max(eyeDepth(texture2D(s_refractdepth, stc).r) - m_captureshift.w, ctf.w);\n"
+"if (pden > 1.0)\n"
+"{\n"
+"vec4 pc = ctf + m_captureshift * (ctf.w / pden);\n"
+"stc = (1.0 + pc.xy / pc.w) * 0.5;\n"
+"}\n"
+"}\n"
+"#endif\n"
+"#ifdef PARALLAX\n"
+"if (ltf.w > 0.5 && any(notEqual(m_captureshiftrefl, vec4(0.0))))\n"
+"{\n"
+"float lz = texture2D(s_reflectdepth, lstc).r; // 1: nothing drawn there, or sky -- far, no shift\n"
+"vec4 lc = m_capturedepthrefl * vec4(lstc * 2.0 - 1.0, lz * 2.0 - 1.0, 1.0);\n"
+"if (lz < 0.99999 && lc.w > 1e-6) // w <= 0: decoded behind that camera (a turned sample off its edge)\n"
+"{\n"
+"float pden = max(-lc.z / lc.w - m_captureshiftrefl.w, ltf.w);\n"
+"if (pden > 1.0)\n"
+"{\n"
+"vec4 pc = ltf + m_captureshiftrefl * (ltf.w / pden);\n"
+"lstc = (1.0 + pc.xy / pc.w) * 0.5;\n"
+"}\n"
+"}\n"
+"}\n"
+"#endif\n"
+"#else\n"
+"#define pstc stc\n"
+"#endif\n"
+"#ifdef ANIMBUMP\n"
+"int bumplayers = textureSize(s_bumpanim, 0).z;\n"
+"float bumplayer = bumplayers > 0 ? floor(mod(e_time * float(ANIMBUMP), float(bumplayers))) : 0.0;\n"
+"#endif\n"
 
-//generate the two wave patterns from the normalmap
-"n = (texture2D(s_normalmap, vec2(TXSCALE1)*tc + vec2(e_time*0.1, 0.0)).xyz);\n"
-"n += (texture2D(s_normalmap, vec2(TXSCALE2)*tc - vec2(0, e_time*0.097)).xyz);\n"
-"n -= 1.0 - 4.0/256.0;\n"
+"vec2 btc = tc * float(TXSCALE1);\n"
+// $bumptransform's TextureScroll moves the primary layer only.
+"ntc = btc + e_time * vec2(BUMPSCROLL);\n"
+// Decode RGB normally, without the old +4/256 Z/XY bias. A neutral normal must remain surface-normal.
+"#ifdef FLOW\n"
+"vec4 fl = vec4(FLOWPARMS); // bare #FLOW gates the samplers: a 0 first value would not\n"
+"vec3 ft = vec3(FLOWTIME);\n"
+"vec2 flow = texture2D(s_upper, tc * fl.x).rg * 2.0 - 1.0;\n"
+"vec2 nuv = vec2(wxy.x, -wxy.y) / fl.y;\n"
+"float ti = (e_time * ft.x + texture2D(s_lower, vec2(wxy.x, -wxy.y) * ft.z).g) / (ft.y * 2.0);\n"
+"vec2 streama, streamb;\n"
+"float streamshare;\n"
+"surf_stream_places(nuv, fl.z * flow, ti, streama, streamb, streamshare);\n"
+"vec4 nsample = mix(BUMPSAMPLE(streama), BUMPSAMPLE(streamb), streamshare);\n"
+"#else\n"
+"vec4 nsample = BUMPSAMPLE(ntc);\n"
+"#endif\n"
+"#ifdef MULTITEXTURE\n"
+// Two more layers of the same ripples; the alpha averages with them.  The material's scroll moves the place that is read.
+"vec2 broad, middle;\n"
+"surf_ripple_places(btc, -e_time * vec2(SCROLL1), -e_time * vec2(SCROLL2), broad, middle);\n"
+"nsample = (nsample + BUMPSAMPLE(broad) + BUMPSAMPLE(middle)) / 3.0;\n"
+"#endif\n"
+"n = nsample.xyz * 2.0 - 1.0;\n"
+"#ifdef FLOW\n"
+"n.xy *= fl.w;\n"
 "#endif\n"
 
 "#ifdef RIPPLEMAP\n"
-"n += texture2D(s_ripplemap, stc).rgb*3.0;\n"
+"n += texture2D(s_ripplemap, rstc).rgb*3.0;\n"
 "#endif\n"
 "n = normalize(n);\n"
 
-//the fresnel term decides how transparent the water should be
-"fres = pow(1.0-abs(dot(n, normalize(eye))), float(FRESNEL_EXP)) * float(FRESNEL_RANGE) + float(FRESNEL_MIN);\n"
+// Fresnel and cube lookup must use the SAME world-space normal/view.
+"vec3 worldnormal = normalize(tangenttoworld * n);\n"
+"vec3 viewdir = normalize(eye);\n"
+"fres = pow(1.0-clamp(dot(worldnormal, viewdir), 0.0, 1.0), float(FRESNEL_EXP)) * float(FRESNEL_RANGE) + float(FRESNEL_MIN);\n"
 
 "#ifdef DEPTH\n"
-"float far = #include \"cvar/gl_maxdist\";\n"
-"float near = #include \"cvar/gl_mindist\";\n"
-//get depth value at the surface
-"float sdepth = gl_FragCoord.z;\n"
-"sdepth = (2.0*near) / (far + near - sdepth * (far - near));\n"
-"sdepth = mix(near, far, sdepth);\n"
-
-//get depth value at the ground beyond the surface.
-"float gdepth = texture2D(s_refractdepth, stc).x;\n"
-"gdepth = (2.0*near) / (far + near - gdepth * (far - near));\n"
-"if (gdepth >= 0.5)\n"
-"{\n"
-"gdepth = sdepth;\n"
-"depth = 0.0;\n"
-"}\n"
-"else\n"
-"{\n"
-"gdepth = mix(near, far, gdepth);\n"
-"depth = gdepth - sdepth;\n"
-"}\n"
-
-//reduce the normals in shallow water (near walls, reduces the pain of linear sampling)
-"if (depth < 100.0)\n"
-"n *= depth/100.0;\n"
+"float surfaceDepth = eyeDepth(gl_FragCoord.z);\n"
+"#if defined(FTE_CAPTUREFIX) && !defined(SCREEN)\n"
+"surfaceDepth *= ctf.w / tf.w; // along the capture's forward, as s_refractdepth is (exactly 1 when fresh)\n"
+"#ifdef FTE_CAPTUREPARALLAX\n"
+"if (cseen)\n"
+"surfaceDepth = max(surfaceDepth + m_captureshift.w, 1.0); // P1475: and from where it rendered (0 fresh)\n"
+"#endif\n"
+"#endif\n"
+// P877: 1/depth is affine across the plane in screen space, so this gives the surface's depth
+// on the refracted sample's own ray, where its fog belongs.
+"float invs = 1.0 / surfaceDepth;\n"
+"vec2 dstc = vec2(dFdx(pstc.x), dFdy(pstc.y));\n"
+"vec2 invgrad = vec2(dFdx(invs), dFdy(invs)) * dstc / max(dstc * dstc, vec2(1e-12));\n"
+"depth = waterDepth(stc, surfaceDepth);\n"
+// An underside drawn with this shader (Patch 233's stand-in for a missing $bottommaterial, or water
+// with none) sits on a downward plane, as 96,033 bottom faces and 7,346 such undersides do (census).
+"bool topside = norm.z > -0.5; // not a sign test: overhanging or pitched faces round both ways\n"
+"#endif\n"
+// The normal map's alpha weakens the bending, and so does shallow water seen from above, unless the
+// material has a $basetexture (surf_water_bend, P3044, sys/surf_water.h).
+"#if defined(DEPTH) && !defined(UNDERWATER) && !defined(BASETEX) && !defined(BLURREFRACT)\n"
+"float distortion = (topside ? surf_water_bend(depth, float(FOGRANGE)) : 1.0) * nsample.a;\n"
 "#else\n"
-"depth = 1.0;\n"
-"#endif \n"
+"float distortion = nsample.a;\n"
+"#endif\n"
+"#ifdef CHEAPLOD\n"
+//FTESurf Patch 1729: far water is cheap, from the fog colour to the cubemap by the angle, laid over the
+//refraction from the start to the end distance; past the end it is all there is, and the capture may not exist
+//(GLBE_WaterLodCheap uses the same test). Here: after the depth block's derivatives, before the refraction colour is read
+//(the depth reads above are discarded past the end).
+"#ifdef CHEAPLODMAP\n"
+"float lods = cvar_r_cheapwaterstart, lode = max(cvar_r_cheapwaterend, cvar_r_cheapwaterstart);\n"
+"#else\n"
+"float lods = float(LODSTART), lode = max(float(LODEND), float(LODSTART));\n"
+"#endif\n"
+"float lodd = length(eye);\n"
+"float lodf = lode > 0.0 ? clamp((lodd - lods) / max(lode - lods, 0.001), 0.0, 1.0) : 0.0;\n"
+"vec3 cheap = vec3(FOGTINT);\n"
+"#ifdef REFLECTCUBEMASK\n"
+"#ifdef NOFRESNEL\n"
+"float cheapf = float(REFLECTBLEND);\n"
+"#else\n"
+"float cheapf = surf_water_mirror(-viewdir, worldnormal);\n"
+"#endif\n"
+"vec3 cheapRay = reflect(-viewdir, worldnormal);\n"
+"vec3 cheapEnv = textureCube(s_reflectcube, cheapRay).rgb;\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+"if (lodf > 0.0)\n"
+"cheapEnv = materialReflection(v_eyepos - eye, cheapRay, cheapEnv);\n"
+"#endif\n"
+"cheap = mix(cheap, cheapEnv * vec3(TINT_REFL), cheapf);\n"
+"#endif\n"
+"if (lode > 0.0 && lodd >= lode)\n"
+"{\n"
+"gl_FragColor = vec4(fog3(cheap), 1.0);\n"
+"return;\n"
+"}\n"
+"#endif\n"
 
 
 //refraction image (and water fog, if possible)
-"refr = texture2D(s_refract, stc + n.st*float(STRENGTH_REFR)*float(r_glsl_turbscale_refract)).rgb * vec3(TINT_REFR);\n"
+// FTESurf Patch 1019: the offset is constant on screen; past hl2_waterrefractfalloff units it is held to
+// a fixed size on the plane instead. At bhop_ceaseless save 25 (1900 units, $refractamount 1) the constant one
+// drew 16+ pixels of noise where Lex's Momentum shot is calm (fine-line energy 19.5 -> 14.1, Momentum 12.9).
+"float rfall = cvar_hl2_waterrefractfalloff > 0.0 ? min(1.0, cvar_hl2_waterrefractfalloff / max(tf.w, 1.0)) : 1.0;\n"
+"vec2 refractUV = stc + n.st * float(STRENGTH_REFR) * float(r_glsl_turbscale_refract) * distortion * rfall;\n"
 "#ifdef DEPTH\n"
-"refr = mix(refr, vec3(FOGTINT), min(depth/4096.0, 1.0));\n"
+// Reject foreground/above-water distortion instead of pulling pillars
+// across the shoreline: keep a sample only if it lies beyond the plane on its
+// own ray. invr <= 0 is a ray that never meets the plane (above the horizon).
+"vec2 rc = clamp(refractUV, 0.0, 1.0);\n"
+"float invr = invs + dot(rc - stc, invgrad);\n"
+"if (any(lessThan(refractUV, vec2(0.0))) || any(greaterThan(refractUV, vec2(1.0))) ||\n"
+"invr <= 0.0 || eyeDepth(texture2D(s_refractdepth, rc).r) * invr <= 1.0)\n"
+"{\n"
+"refractUV = stc;\n"
+"rc = stc;\n"
+"invr = invs;\n"
+"}\n"
+"depth = waterDepth(rc, 1.0 / invr);\n"
+"#endif\n"
+"refr = texture2D(s_refract, clamp(refractUV, 0.0, 1.0)).rgb;\n"
+"#if defined(FTE_MATERIAL_RAYS) && defined(DEPTH)\n"
+// From the actual interface (not last frame's projected capture UV).
+// Orient the smooth plane toward the eye and reject ripple normals that
+// would send a transmitted ray back out of the water or vice versa.
+"vec3 surface = v_eyepos - eye;\n"
+"vec3 plane = faceforward(normalize(norm), -viewdir, norm);\n"
+"vec3 wave = faceforward(worldnormal, -viewdir, worldnormal);\n"
+"if (dot(plane, wave) <= 0.0)\n"
+"wave = plane;\n"
+"#ifdef UNDERWATER\n"
+"bool entering = false;\n"
+"#else\n"
+"bool entering = topside;\n"
+"#endif\n"
+"float amount = clamp(float(STRENGTH_REFR) * float(r_glsl_turbscale_refract), 0.0, 1.0);\n"
+"vec3 refrNormal = normalize(mix(plane, wave, amount * distortion * rfall));\n"
+"vec3 transmitted = refract(-viewdir, refrNormal, mix(1.0, entering ? 0.75 : 1.333333, amount));\n"
+"bool totalReflection = dot(transmitted, transmitted) < 1e-8;\n"
+"if (!totalReflection && dot(transmitted, plane) < 0.0)\n"
+"{\n"
+"vec4 through = traceTransmission(surface, transmitted, entering);\n"
+"if (through.a > 0.0)\n"
+"{\n"
+"refr = through.rgb;\n"
+"depth = through.a;\n"
+// The atlas cannot reproduce e.g. WorldVertexTransition, decals or
+// moving lights. Reuse the capture's shading only at the *traced*
+// point, and only if the capture actually sees that depth.
+"vec4 hit = m_projection * (m_view * vec4(surface + transmitted * depth, 1.0));\n"
+"#if defined(FTE_CAPTUREFIX) && !defined(SCREEN)\n"
+"hit = m_capturefix * hit;\n"
+"#ifdef FTE_CAPTUREPARALLAX\n"
+"hit += m_captureshift;\n"
+"#endif\n"
+"#endif\n"
+"if (hit.w > 1.0 && all(lessThan(abs(hit.xy), vec2(hit.w))))\n"
+"{\n"
+"vec2 uv = hit.xy / hit.w * 0.5 + 0.5;\n"
+"float confidence = hitConfidence(uv, hit.w);\n"
+"refr = mix(refr, textureLod(s_refract, uv, 0.0).rgb, confidence);\n"
+"}\n"
+"}\n"
+"}\n"
+"#endif\n"
+"vec3 dbg_refr = refr;\n"
+"#if defined(DEPTH) && !defined(UNDERWATER)\n"
+"float fogw = topside ? surf_water_murk(depth, float(FOGRANGE)) : 1.0; // P3044, sys/surf_surfaces.h\n"
+"#else\n"
+"float fogw = 1.0; // no depth below water, so the farthest value\n"
+"#endif\n"
+// Only the blurred refraction is tinted ($blurrefract defaults 0).
+"#ifdef BLURREFRACT\n"
+"refr *= vec3(TINT_REFR);\n"
+"#endif\n"
+"#if defined(DEPTH) && !defined(NO_WATERFOG) && !defined(UNDERWATER)\n"
+// The water's own colour covers what lies below, more with every bit of depth.  In display values: on boreas
+// save 8 linear light was 39/255 off Momentum's shot, this 12 (P877).  With the eye under water the capture is
+// water-fogged already, so nothing is added there.
+"if (topside)\n"
+"refr = mix(refr, vec3(FOGTINT), fogw);\n"
+"#endif\n"
+"#if !defined(BASETEX) && defined(DEPTH) && !defined(UNDERWATER)\n"
+// Very shallow water shows no reflection, or the waterline would stand out.
+"if (topside)\n"
+"fres *= surf_water_shore(depth, float(FOGRANGE));\n"
+"#endif\n"
+"vec3 dbg_fogged = refr;\n"
+"#if defined(FTE_MATERIAL_RAYS) && defined(DEPTH)\n"
+"float ripple = clamp(float(STRENGTH_REFL) * float(r_glsl_turbscale_reflect) * distortion, 0.0, 1.0);\n"
+"vec3 reflected = reflect(-viewdir, normalize(mix(plane, wave, ripple)));\n"
+"if (dot(reflected, plane) <= 0.0)\n"
+"reflected = reflect(-viewdir, plane);\n"
+"if (totalReflection)\n"
+"fres = 1.0;\n"
+"vec4 live = vec4(0.0);\n"
+"if (fres > 0.0 || cvar_hl2_waterdebug == 3.0)\n"
+"live = traceReflection(surface, reflected);\n"
 "#endif\n"
 
 "#ifdef LQWATER\n"
-"refl = textureCube(s_reflectcube, n).rgb;// * vec3(TINT_REFL);\n"
+"#ifdef REFLECTCUBEMASK\n"
+"refl = textureCube(s_reflectcube, reflect(-viewdir, worldnormal)).rgb * vec3(TINT_REFL);\n"
 "#else\n"
-"refl = texture2D(s_reflect, stc - n.st*float(STRENGTH_REFL)*float(r_glsl_turbscale_reflect)).rgb * vec3(TINT_REFL);\n"
+"refl = vec3(FOGTINT);\n"
 "#endif\n"
+//Baked reflection is only an approximation. Preserve water body colour
+//at the horizon; full Fresnel replacement is reserved for live reflection.
+"fres *= 0.65;\n"
+"#elif defined(SCREEN) && defined(DEPTH)\n"
+// FTESurf Patch 1020: no reflection render -- find the reflection in the view's own copy.
+// FTESurf Patch 2654: the ray is the one mode 2's mirror view has at this pixel's rippled coordinate (lstc - n*...),
+// not a bounce off the bumped normal, so both modes ripple alike. The view ray and 1/distance are affine on screen
+// across the plane. (uv, 1/distance) along the ray is a straight segment on screen, out to infinity: walk it in even
+// pixels to the screen's edge, bisect the first step behind something, and go on when that was only a foreground
+// object. Sky needs no hit. Off screen, use the baked cubemap or fog colour.
+// A step is at least 4 pixels, and water under 2% reflective (looked down into) is not walked at all.
+"{\n"
+"vec3 up = normalize(norm);\n"
+"vec2 off = clamp(stc - n.st * float(STRENGTH_REFL) * float(r_glsl_turbscale_reflect) * distortion, 0.0, 1.0) - stc;\n"
+"vec3 vray = -eye * invs; // eye to surface, forward distance 1\n"
+"vec2 rk = off * dstc / max(dstc * dstc, vec2(1e-12));\n"
+"vec3 rturn = dFdx(vray) * rk.x + dFdy(vray) * rk.y;\n"
+"float drop = -dot(off, invgrad);\n"
+"float keep = drop > 0.75 * invs ? 0.75 * invs / drop : 1.0; // never over the plane's horizon\n"
+"vray += rturn * keep;\n"
+"vec3 rd = reflect(vray, up);\n"
+"vec4 c0 = m_projection * (m_view * vec4(wpos + eye + vray / (invs - drop * keep), 1.0));\n"
+"vec4 c1 = m_projection * (m_view * vec4(rd, 0.0));\n"
+"bool away = c1.w > 1e-4;\n"
+"if (!away) // towards the eye: stop a unit before its plane\n"
+"c1 = c0 + c1 * ((c0.w - 1.0) / max(-c1.w, 1e-4));\n"
+"vec3 ra = vec3(c0.xy / c0.w * 0.5 + 0.5, 1.0 / c0.w);\n"
+"vec3 rb = vec3(c1.xy / c1.w * 0.5 + 0.5, away ? 0.0 : 1.0 / c1.w) - ra;\n"
+"vec2 rlim = (step(vec2(0.0), rb.xy) - ra.xy) / (abs(rb.xy) + 1e-9) * sign(rb.xy);\n"
+"float smax = 1.0;\n"
+"if (rb.x != 0.0) smax = min(smax, rlim.x);\n"
+"if (rb.y != 0.0) smax = min(smax, rlim.y);\n"
+"float slast = 0.0, conf = 0.0;\n"
+"vec2 huv = stc;\n"
+"bool behind = false;\n"
+"vec2 rpix = rb.xy * smax / max(abs(dstc), vec2(1e-6));\n"
+"float rsteps = clamp(ceil(length(rpix) / 4.0), 4.0, 32.0);\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+"if (live.a == 0.0)\n"
+"#endif\n"
+"if (smax > 0.0 && fres > 0.02)\n"
+"for (int ri = 1; ri <= 32; ri++)\n"
+"{\n"
+"if (float(ri) > rsteps)\n"
+"break;\n"
+"float sn = smax * float(ri) / rsteps;\n"
+"vec3 rp = ra + rb * sn;\n"
+"bool bh = rp.z * eyeDepth(texture2D(s_refractdepth, rp.xy).r) < 0.999;\n"
+"if (bh && !behind)\n"
+"{\n"
+"float lo = slast, hi = sn;\n"
+"for (int rj = 0; rj < 5; rj++)\n"
+"{\n"
+"float mid = (lo + hi) * 0.5;\n"
+"vec3 mp = ra + rb * mid;\n"
+"if (mp.z * eyeDepth(texture2D(s_refractdepth, mp.xy).r) < 0.999)\n"
+"hi = mid;\n"
+"else\n"
+"lo = mid;\n"
+"}\n"
+"rp = ra + rb * hi;\n"
+"float hz = texture2D(s_refractdepth, rp.xy).r;\n"
+"float rw = 1.0 / max(rp.z, 1e-6);\n"
+"if (hz >= 0.99999 || rw - eyeDepth(hz) < 16.0 + 0.05 * rw)\n"
+"{\n"
+"huv = rp.xy;\n"
+"conf = 1.0;\n"
+"break;\n"
+"}\n"
+"}\n"
+"behind = bh;\n"
+"slast = sn;\n"
+"}\n"
+"vec2 hedge = min(huv, 1.0 - huv);\n"
+"conf *= clamp(min(hedge.x, hedge.y) * 16.0, 0.0, 1.0) * clamp((fres - 0.02) * 50.0, 0.0, 1.0);\n"
+"vec3 miss = vec3(FOGTINT);\n"
+"#ifdef REFLECTCUBEMASK\n"
+// A map without baked cubemaps binds a black one: all of its smallest mip is 0.
+"if (conf < 1.0 && dot(textureCube(s_reflectcube, vec3(0.0, 0.0, 1.0), 16.0).rgb + textureCube(s_reflectcube, vec3(1.0, 0.0, 0.0), 16.0).rgb +\n"
+"textureCube(s_reflectcube, vec3(0.0, -1.0, 0.0), 16.0).rgb, vec3(1.0)) > 0.0)\n"
+"miss = textureCube(s_reflectcube, rd).rgb;\n"
+"#endif\n"
+"refl = mix(miss, texture2D(s_refract, huv).rgb, conf) * vec3(TINT_REFL);\n"
+"}\n"
+"#else\n"
+"refl = texture2D(s_reflect, clamp(lstc - n.st * float(STRENGTH_REFL) * float(r_glsl_turbscale_reflect) * distortion, 0.0, 1.0)).rgb * vec3(TINT_REFL);\n"
+"#endif\n"
+
+"#if defined(FTE_MATERIAL_RAYS) && defined(DEPTH)\n"
+// Choose one source. The existing SSR / planar / cheap path owns misses.
+"if (live.a > 0.0)\n"
+"refl = live.rgb * vec3(TINT_REFL);\n"
+"#endif\n"
+"if (cvar_hl2_waterdebug > 0.5)\n"
+"{\n"
+"int dm = int(cvar_hl2_waterdebug + 0.5);\n"
+"vec3 o = dbg_refr;\n"
+"if (dm == 2) o = dbg_fogged;\n"
+"else if (dm == 3) o = refl;\n"
+"else if (dm == 4) o = vec3(fres);\n"
+"else if (dm == 5) o = vec3(fogw);\n"
+"else if (dm == 6) o = n * 0.5 + 0.5;\n"
+"else if (dm == 7) o = worldnormal * 0.5 + 0.5;\n"
+"else if (dm == 8) o = texture2D(s_normalmap, gl_FragCoord.xy / 256.0).rgb;\n"
+"#ifdef ANIMBUMP\n"
+"else if (dm == 9) o = texture2D(s_bumpanim, vec3(gl_FragCoord.xy / 256.0, bumplayer)).rgb;\n"
+"#endif\n"
+"gl_FragColor = vec4(o, 1.0);\n"
+"return;\n"
+"}\n"
 
 //interplate by fresnel
 "refr = mix(refr, refl, fres);\n"
@@ -837,8 +4077,216 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "refr = fog3(refr); \n"
 "#endif\n"
 
+"#ifdef CHEAPLOD\n"
+"refr = mix(refr, fog3(cheap), lodf); //over the finished pass, base layer included\n"
+"#endif\n"
 //done
 "gl_FragColor = vec4(refr, 1.0);\n"
+"}\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
+{QR_OPENGL, 110, "vmt/waterbudget",
+"!!ver 110\n"
+"!!permu FOG\n"
+"!!permu BUMP\n"
+"!!permu REFLECTCUBEMASK\n"
+"!!samps =BUMP normalmap\n"
+"!!samps =REFLECTCUBEMASK reflectcube\n"
+"!!samps =CHEAPANIM bumpanim:2DArray=0\n"
+
+"#include \"sys/defs.h\"\n"
+
+// Capture-free approximation: no scene/depth samplers, no screen-space warp.
+// FTESurf Patch 879: CHEAPOPAQUE ($forcecheap) moves as Source's cheap water does: P867's AnimatedTexture
+// frames in vmt/waterbudgetanim (this file under GLSL 130, built by the Makefile; a frame array that did not
+// load falls back to the normal map) and $scroll1/$scroll2, but no $bumptransform scroll: only the
+// expensive water moves by that.
+"#ifdef CHEAPANIM\n"
+"#define CHEAPBUMP(uv) (bumplayers > 0 ? texture2D(s_bumpanim, vec3(uv, bumplayer)) : texture2D(s_normalmap, uv))\n"
+"#else\n"
+"#define CHEAPBUMP(uv) texture2D(s_normalmap, uv)\n"
+"#endif\n"
+"#ifndef FOGTINT\n"
+"#define FOGTINT 0.1,0.2,0.3\n"
+"#endif\n"
+"#ifndef TINT_REFL\n"
+"#define TINT_REFL 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef TXSCALE1\n"
+"#define TXSCALE1 1.0\n"
+"#endif\n"
+"#ifndef SCROLL1\n"
+"#define SCROLL1 0.0,0.0\n"
+"#endif\n"
+"#ifndef SCROLL2\n"
+"#define SCROLL2 0.0,0.0\n"
+"#endif\n"
+"#ifndef ALPHA\n"
+"#define ALPHA 0.65\n"
+"#endif\n"
+
+"varying vec2 tc;\n"
+"varying vec3 eye;\n"
+"varying vec3 geometricnormal;\n"
+"#ifdef BUMP\n"
+"varying mat3 tangenttoworld;\n"
+"#endif\n"
+
+"#ifdef VERTEX_SHADER\n"
+"void main ()\n"
+"{\n"
+"gl_Position = ftetransform();\n"
+"tc = v_texcoord.st;\n"
+"eye = (m_model * vec4(e_eyepos - v_position.xyz, 0.0)).xyz;\n"
+"geometricnormal = normalize((m_model * vec4(v_normal, 0.0)).xyz);\n"
+"#ifdef BUMP\n"
+// FTE stores the opposite Source T direction; preserve normal-map handedness.
+"tangenttoworld = mat3(\n"
+"normalize((m_model * vec4(v_svector, 0.0)).xyz),\n"
+"-normalize((m_model * vec4(v_tvector, 0.0)).xyz),\n"
+"geometricnormal);\n"
+"#endif\n"
+"}\n"
+"#endif\n"
+
+"#ifdef FRAGMENT_SHADER\n"
+"#include \"sys/fog.h\"\n"
+//surf text begin: surf_water_mirror surf_ripple_places
+"#ifndef GOT_SURF_WATER_F0\n"
+"#define GOT_SURF_WATER_F0\n"
+// Water: share of light mirrored when looking straight down,
+// ((1.33 - 1) / (1.33 + 1)) squared.
+"const float SURF_WATER_F0 = 0.02006;\n"
+"#endif\n"
+"#ifndef GOT_surf_water_mirror\n"
+"#define GOT_surf_water_mirror\n"
+"float surf_water_mirror(vec3 to_surface, vec3 n)\n"
+"{\n"
+// abs: the normal may point to either side.
+"float x = 1.0 - min(abs(dot(to_surface, n)), 1.0);\n"
+"float x2 = x * x;\n"
+"return SURF_WATER_F0 + (1.0 - SURF_WATER_F0) * x2 * x2 * x;\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surfw_broad_turn\n"
+"#define GOT_surfw_broad_turn\n"
+// Extra ripple layers: turn and size in one pair (size * cos, size * sin).
+// Broad waves are 3.2 times as long as those at uv, turned by -28 degrees.
+"const vec2 surfw_broad_turn = vec2(0.2739, -0.1433);\n"
+"#endif\n"
+"#ifndef GOT_surfw_middle_turn\n"
+"#define GOT_surfw_middle_turn\n"
+// Middle waves are 1.7 times as long, turned by 36 degrees.
+"const vec2 surfw_middle_turn = vec2(0.4706, 0.3397);\n"
+"#endif\n"
+"#ifndef GOT_surfw_turn\n"
+"#define GOT_surfw_turn\n"
+// Turns and sizes p in one go.
+"vec2 surfw_turn(vec2 p, vec2 t)\n"
+"{\n"
+"return vec2(t.x * p.x - t.y * p.y, t.y * p.x + t.x * p.y);\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_ripple_places\n"
+"#define GOT_surf_ripple_places\n"
+"void surf_ripple_places(vec2 uv, vec2 move1, vec2 move2, out vec2 broad, out vec2 middle)\n"
+"{\n"
+// The grids of the three layers lie about 30 degrees apart, and the
+// sizes are chosen so that they do not meet again nearby.
+// The movement comes after the turn: a move by 1 is a whole picture.
+// A layer that has moved forward is read further back, hence the minus.
+"broad = surfw_turn(uv, surfw_broad_turn) - move1;\n"
+"middle = surfw_turn(uv, surfw_middle_turn) - move2;\n"
+"}\n"
+"#endif\n"
+//surf text end
+"void main ()\n"
+"{\n"
+"vec3 normal = normalize(geometricnormal);\n"
+"#ifdef BUMP\n"
+"vec2 ntc = tc * float(TXSCALE1);\n"
+"#ifdef CHEAPANIM\n"
+"int bumplayers = textureSize(s_bumpanim, 0).z;\n"
+"float bumplayer = bumplayers > 0 ? floor(mod(e_time * float(CHEAPANIM), float(bumplayers))) : 0.0;\n"
+"#endif\n"
+"vec3 n = CHEAPBUMP(ntc).xyz * 2.0 - 1.0;\n"
+"#ifdef MULTITEXTURE\n"
+"vec2 broad, middle; //P3044, sys/surf_water.h; the material's scroll moves the place that is read\n"
+"surf_ripple_places(ntc, -e_time * vec2(SCROLL1), -e_time * vec2(SCROLL2), broad, middle);\n"
+"vec3 n1 = CHEAPBUMP(broad).xyz * 2.0 - 1.0;\n"
+"vec3 n2 = CHEAPBUMP(middle).xyz * 2.0 - 1.0;\n"
+"n = (n + n1 + n2) / 3.0;\n"
+"#endif\n"
+"normal = normalize(tangenttoworld * normalize(n));\n"
+"#endif\n"
+"vec3 viewdir = normalize(eye);\n"
+"#ifdef REFLECTCUBEMASK\n"
+"vec3 envLight = textureCube(s_reflectcube, reflect(-viewdir, normal)).rgb;\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+"envLight = materialReflection(v_eyepos - eye, reflect(-viewdir, normal), envLight);\n"
+"#endif\n"
+"#endif\n"
+"if (dot(normal, viewdir) < 0.0)\n"
+"normal = -normal;\n"
+"#ifdef CHEAPOPAQUE\n"
+//$forcecheap: opaque, from the fog colour to the cubemap by the angle, no refraction.
+"vec3 cheap = vec3(FOGTINT);\n"
+"#ifdef REFLECTCUBEMASK\n"
+"#ifdef NOFRESNEL\n"
+"float f = float(REFLECTBLEND); //$nofresnel: by $reflectblendfactor instead\n"
+"#else\n"
+"float f = surf_water_mirror(-viewdir, normal); //P3044, sys/surf_surfaces.h\n"
+"#endif\n"
+"cheap = mix(cheap, envLight * vec3(TINT_REFL), f);\n"
+"#endif\n"
+"gl_FragColor = vec4(fog3(cheap), 1.0);\n"
+"return;\n"
+"#endif\n"
+"float fresnel = 0.05 + 0.95 * pow(1.0 - clamp(dot(normal, viewdir), 0.0, 1.0), 5.0);\n"
+// Mild surface shading keeps normals visible even without a loaded cubemap.
+"float shade = 0.9 + 0.1 * max(dot(normal, normalize(vec3(0.3,-0.4,0.85))), 0.0);\n"
+"vec3 colour = vec3(FOGTINT) * shade;\n"
+"float alpha = float(ALPHA);\n"
+"#ifdef REFLECTCUBEMASK\n"
+"vec3 reflected = envLight * vec3(TINT_REFL);\n"
+//A baked cube can have dark faces unrelated to the live sky. Retain
+//water body colour at grazing angles instead of becoming a black rim.
+"colour = mix(colour, reflected, 0.65 * fresnel);\n"
+"alpha = mix(alpha, 0.90, fresnel);\n"
+"#endif\n"
+// Scene fog affects colour, not the authored/translucent coverage.
+"gl_FragColor = vec4(fog3(colour), alpha);\n"
+"}\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
+{QR_OPENGL, 110, "vmt/watersheet",
+"!!ver 110\n"
+"!!permu FOG\n"
+
+"#include \"sys/fog.h\"\n"
+
+"#ifndef FOGTINT\n"
+"#define FOGTINT 0.2,0.3,0.35\n"
+"#endif\n"
+"#ifndef ALPHA\n"
+"#define ALPHA 0.7\n"
+"#endif\n"
+
+"#ifdef VERTEX_SHADER\n"
+"void main()\n"
+"{\n"
+"gl_Position = ftetransform();\n"
+"}\n"
+"#endif\n"
+
+"#ifdef FRAGMENT_SHADER\n"
+"void main()\n"
+"{\n"
+"gl_FragColor = fog4blend(vec4(vec3(FOGTINT), float(ALPHA)));\n"
 "}\n"
 "#endif\n"
 },
@@ -866,7 +4314,2924 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "void main ()\n"
 "{\n"
 "vec4 diffuse_f = texture2D( s_diffuse, fract(tex_c) );\n"
+//FTESurf Patch 299: fog the colour, leave the alpha to the blender.
+//fog4() multiplies by regularcolour.a, which on a Source material is a
+//MASK ($basealphaenvmapmask and friends), not opacity.  Reasoning and
+//measurements in vertexlit.glsl.  hl2_fog_alphamul 1 restores fog4().
+"#if #include \"cvar/hl2_fog_alphamul\"\n"
 "gl_FragColor = fog4( diffuse_f );\n"
+"#else\n"
+"gl_FragColor = vec4(fog3(diffuse_f.rgb), diffuse_f.a);\n"
+"#endif\n"
+"}\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
+{QR_OPENGL, 110, "vmt/flatdither",
+"!!ver 110\n"
+"!!fixed\n"
+"!!permu FOG\n"
+"!!samps flat=0\n"
+
+// FTESurf Patch 151 -- ordered-dither stand-in for Source's expensive surfaces.
+//
+// WHY A DITHER RATHER THAN A BLEND.  Source water compiles to $refraction +
+// $reflection and Source glass to $currentrender; all three are RENDER TARGETS,
+// and the backend fills them by rendering the scene again, per batch.  Turning
+// them off still left a translucent sheet, which is cheap to fill but is NOT
+// free: a blended surface cannot write depth, so it has to be sorted back to
+// front and everything behind it is drawn whether or not you can see it.
+//
+// An ordered dither is opaque geometry with a discard.  No blend, no sort, no
+// framebuffer copy, no render target, and it WRITES DEPTH -- so the geometry
+// behind it is z-rejected instead of overdrawn.  It is strictly cheaper than
+// the translucent version it replaces, and it is a look you choose rather than
+// a degradation you tolerate.
+//
+// The colour and the coverage are the material's own: mat_vmt.c feeds them in
+// through the pass's rgbgen/alphagen const, which arrive here as v_colour, so
+// each material still looks like itself and no shader permutation is spent on
+// them.
+//
+// FTESurf Patch 159 -- `!!fixed` IS LOAD-BEARING AND BUILD 12 SHIPPED WITHOUT IT.
+//
+// GenerateColourMods -- the only thing that ever evaluates an rgbgen or an
+// alphagen -- runs from gl_backend.c:4354 under `if (p->calcgens)`, and
+// calcgens is set by exactly two things: `!!fixed` at the top of the GLSL, or
+// `#usemods` in the program name (gl_shader.c:1831-1834, 2247-2248).  This had
+// neither, so v_colour was never written for this program: the pass inherited
+// whatever colour array the previous draw happened to leave bound.
+//
+// That is the whole of "hl2_water 3 makes the water a white dithered surface"
+// and "hl2_dither_alpha does nothing at hl2_water 3".  The colour came out
+// near-white because it was not $fogcolor, and the coverage varied because it
+// was not $alpha either.  hl2_water 0 looked right the entire time for the one
+// reason that matters here: mode 0 emits no program at all, so it takes the
+// legacy path where colourgen always runs.
+//
+// Same trap as Patch 132's `#CHROME` (see engine/gl/model_hl.h): a generated
+// shader asking for a gen that nothing was ever going to compute.  It costs one
+// CPU pass over the vertices and it is what makes the mode work at all.
+
+"#include \"sys/defs.h\"\n"
+"#include \"sys/fog.h\"\n"
+
+"varying vec2 tex_c;\n"
+"varying vec4 vc;\n"
+
+"#ifdef VERTEX_SHADER\n"
+"void main ()\n"
+"{\n"
+"tex_c = v_texcoord;\n"
+"vc = v_colour;\n"
+"gl_Position = ftetransform();\n"
+"}\n"
+"#endif\n"
+
+"#ifdef FRAGMENT_SHADER\n"
+
+// The 2x2 Bayer cell, [[0,2],[3,1]], written as arithmetic rather than as an
+// array: GLSL 1.10 does not guarantee dynamic indexing of arrays in a fragment
+// shader, and this has to run on whatever the driver is.
+"float b2 (float x, float y)\n"
+"{\n"
+"return mod(2.0*x + 3.0*y, 4.0);\n"
+"}\n"
+
+// The standard 4x4 from the recursion M2n = [[4Mn, 4Mn+2],[4Mn+3, 4Mn+1]],
+// returned as a threshold in (0,1).
+"float bayer4 (vec2 p)\n"
+"{\n"
+"#ifdef WATER\n"
+//gl_FragCoord is at half-pixel centres. Bayer cells need integer pixels;
+//otherwise even alpha 1 discards 2/16 samples. Keep glass unchanged.
+"p = floor(p);\n"
+"#endif\n"
+"float lo = b2(mod(p.x, 2.0), mod(p.y, 2.0));\n"
+"float hi = b2(mod(floor(p.x*0.5), 2.0), mod(floor(p.y*0.5), 2.0));\n"
+"return (4.0*lo + hi + 0.5) * (1.0/16.0);\n"
+"}\n"
+
+"void main ()\n"
+"{\n"
+// s_flat is the pass's own map -- $whiteimage for water (so the colour is
+// entirely $fogcolor) and the real base texture for glass, which has a frame
+// and a pattern worth keeping.
+"vec4 col = texture2D(s_flat, tex_c) * vc;\n"
+
+// Screen space, deliberately: a dither locked to the surface's own UVs
+// swims and moires as you move.  gl_FragCoord makes the pattern stand
+// still on the screen, which is what reads as a stipple rather than as a
+// broken texture.
+"if (col.a < bayer4(gl_FragCoord.xy))\n"
+"discard;\n"
+
+"gl_FragColor = fog4(vec4(col.rgb, 1.0));\n"
+"}\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
+{QR_OPENGL, 110, "vmt/animated",
+"!!ver 130-450\n"
+"!!permu FOG\n"
+"!!permu LIGHTSTYLED\n"
+"!!permu NOFOG\n"
+"!!permu VC   // FTESurf Patch 1218: MODELLIT's VRAD bake, as vertexlit.glsl's\n"
+"!!cvardf hl2_lt_fold=1\n"
+"!!cvarf r_autoexposure_sky\n"
+"!!cvardf r_lightmap_bicubic_world=0\n"
+"!!samps anim:2DArray=0\n"
+
+"!!samps !UNLIT lightmap\n"
+"!!samps !UNLIT =LIGHTSTYLED lightmap1 lightmap2 lightmap3\n"
+"!!samps !UNLIT sunvis\n"
+"!!cvar3f r_shadows_sunlm=0 0 0\n"
+"!!cvarf gl_overbright\n"
+
+// ftesurf (P195): the AnimatedTexture proxy -- a flipbook whose frames all live
+// in ONE VTF.  3,342 materials across 741 maps drive one, and every one of them
+// has always rendered as frame 0, because img_vtf.c read
+// `frames = 1;//vtf->numframes;`.
+//
+// WHY THIS IS ITS OWN SHADER rather than a permutation of vmt/lightmapped.
+// Sampling a flipbook needs sampler2DArray, and that needs GLSL 130; the four
+// vmt shaders are `!!ver 110` and raising them would move every permutation of
+// every Source material onto a newer context to serve one feature.  A separate
+// file is selected per material by mat_vmt.c, exactly the way vmt/transition is,
+// so a map with no animated materials compiles none of this.
+//
+// THE FRAME COUNT is read from the texture with textureSize rather than passed
+// in as a define, so no permutation is spent per frame count and the plugin does
+// not have to open the VTF to write the shader.  Same idiom as the engine's own
+// default2danim.glsl, which is the shipped precedent for an array sampler here.
+//
+// The frames of one mip level are contiguous in a VTF, which is exactly the
+// PTI_2D_ARRAY layout, so the loader change is a reinterpretation and not a
+// decode.  It is opt-in on IF_TEXTYPE_2D_ARRAY, which the shader script spells
+// `map "$2darray:name"` -- so this shader asking is what makes the frames appear.
+//
+// Deliberately NARROW: no cubemaps, no bumpmapping, no fake shadows.  A flipbook
+// is smoke, fire, a screen or water, and none of those want an envmap.  Keeping
+// the permutation set small is also what keeps this from being a second copy of
+// vmt/lightmapped that has to be maintained beside it.
+//
+// #UNLIT, and why this shader cannot just always sample the lightmap.
+// UnlitGeneric is 456 of the 927 materials a `hl2_animated 1` actually reroutes
+// -- 49% of them -- and mat_vmt.c's own UnlitGeneric arm (:1979) emits a plain
+// PASS with no program and no lightmap, because unlit means unlit.  Sampling one
+// here would not merely be wasted work: `!!samps lightmap` sets
+// prog->defaulttextures |= S_LIGHTMAP0, Shader_Finish then sets
+// SHADER_HASLIGHTMAP, and Mod_LightmapAllocSurf gates on exactly that -- so the
+// surface is GIVEN a real lightmap page with the map's real lighting in it, and
+// every animated sign, screen and light panel in the library would be multiplied
+// by the room's shadows and go dark.  It would have looked like the flipbook was
+// "too dim" rather than like a lighting bug.
+//
+// So the lightmap is permutation-gated at the DECLARATION with `!UNLIT`
+// (gl_shader.c:2137-2143 -- a leading '!' means "only when this permutation is
+// not set"), not merely skipped in the fragment: that is what keeps
+// SHADER_HASLIGHTMAP off and stops the page being allocated at all.
+
+"#include \"sys/defs.h\"\n"
+
+"#ifndef ANIMRATE\n"
+"#define ANIMRATE 10.0\n"
+"#endif\n"
+
+"#ifndef ALPHA\n"
+"#define ALPHA 1.0\n"
+"#endif\n"
+
+"#ifndef SCROLL\n"
+"#define SCROLL 0.0,0.0\n"
+"#endif\n"
+
+"#ifndef COLOR\n"
+"#define COLOR 1.0,1.0,1.0\n"
+"#endif\n"
+
+"varying vec2 tex_c;\n"
+"#if defined(VERTEXCOL) || defined(VERTEXALPHA)\n"
+"varying vec4 vex_color;\n"
+"#endif\n"
+// FTESurf Patch 1218: MODELLIT, a VertexLitGeneric model's flipbook, lit as vertexlit.glsl lights
+// one without its ambient cube: half-lambert under hl2_lt_fold, the VRAD bake (VC). No $vertexcolor.
+"#ifdef MODELLIT\n"
+"varying vec3 mlight;\n"
+"#endif\n"
+
+"#ifndef UNLIT\n"
+"varying vec2 lm0;\n"
+"#ifdef LIGHTSTYLED\n"
+"varying vec2 lm1, lm2, lm3;\n"
+"#endif\n"
+"#endif\n"
+
+"#ifdef VERTEX_SHADER\n"
+"void main ()\n"
+"{\n"
+"#ifndef UNLIT\n"
+"lm0 = v_lmcoord;\n"
+"#ifdef LIGHTSTYLED\n"
+"lm1 = v_lmcoord2;\n"
+"lm2 = v_lmcoord3;\n"
+"lm3 = v_lmcoord4;\n"
+"#endif\n"
+"#endif\n"
+"tex_c = v_texcoord + e_time * vec2(SCROLL);\n"
+"#ifdef MODELLIT\n"
+"#if hl2_lt_fold\n"
+"mlight = e_light_ambient + max(0.0, dot(v_normal, e_light_dir) * 0.5 + 0.5) * e_light_mul;\n"
+"#else\n"
+"mlight = e_light_ambient + max(dot(v_normal, e_light_dir), 0.0) * e_light_mul;\n"
+"#endif\n"
+"#ifdef VC\n"
+"mlight *= v_colour.rgb;\n"
+"#endif\n"
+"#endif\n"
+"#if defined(VERTEXCOL) || defined(VERTEXALPHA)\n"
+"vex_color = v_colour;\n"
+"#endif\n"
+"gl_Position = ftetransform();\n"
+"}\n"
+"#endif\n"
+
+"#ifdef FRAGMENT_SHADER\n"
+"uniform float cvar_r_autoexposure_sky; //FTESurf Patch 1784: an unlit one (a sprite) takes the exposure as unlit.glsl does\n"
+"uniform vec3 cvar_r_shadows_sunlm;  //FTESurf Patch 1781\n"
+"uniform float cvar_gl_overbright;\n"
+"#include \"sys/fog.h\"\n"
+
+"#ifndef UNLIT\n"
+//FTESurf Patch 1275: a cubic B-spline over the lightmap in four bilinear taps, as HL2's 20th-anniversary
+//update filters it. Each face's block has a one-texel copy of its edge around it (r_surf.c SURF_LMPAD).
+"#if r_lightmap_bicubic_world\n"
+"vec3 lm_bicubic(sampler2D s, vec2 c)\n"
+"{\n"
+"vec2 p = c * e_lmsize.xy - 0.5;\n"
+"vec2 f = fract(p);\n"
+"vec2 f2 = f * f, f3 = f2 * f;\n"
+"vec2 w0 = (1.0 - 3.0*f + 3.0*f2 - f3) / 6.0;\n"
+"vec2 w1 = (4.0 - 6.0*f2 + 3.0*f3) / 6.0;\n"
+"vec2 w3 = f3 / 6.0;\n"
+"vec2 g0 = w0 + w1, g1 = 1.0 - g0;\n"
+"vec2 b = p - f + 0.5;\n"
+"vec2 h0 = (b - 1.0 + w1 / g0) * e_lmsize.zw, h1 = (b + 1.0 + w3 / g1) * e_lmsize.zw;\n"
+"return g0.y * (g0.x * texture2D(s, h0).rgb + g1.x * texture2D(s, vec2(h1.x, h0.y)).rgb) +\n"
+"g1.y * (g0.x * texture2D(s, vec2(h0.x, h1.y)).rgb + g1.x * texture2D(s, h1).rgb);\n"
+"}\n"
+"#define LMSAMPLE(s,c) lm_bicubic(s, c)\n"
+"#else\n"
+"#define LMSAMPLE(s,c) texture2D(s, c).rgb\n"
+"#endif\n"
+"#ifdef LIGHTSTYLED\n"
+"#define LIGHTMAP0 LMSAMPLE(s_lightmap0, lm0)\n"
+"#define LIGHTMAP1 LMSAMPLE(s_lightmap1, lm1)\n"
+"#define LIGHTMAP2 LMSAMPLE(s_lightmap2, lm2)\n"
+"#define LIGHTMAP3 LMSAMPLE(s_lightmap3, lm3)\n"
+"#else\n"
+"#define LIGHTMAP LMSAMPLE(s_lightmap, lm0)\n"
+"#endif\n"
+
+"vec3 lightmap_fragment()\n"
+"{\n"
+"vec3 lightmaps;\n"
+"#ifdef LIGHTSTYLED\n"
+"lightmaps  = LIGHTMAP0 * e_lmscale[0].rgb;\n"
+"lightmaps += LIGHTMAP1 * e_lmscale[1].rgb;\n"
+"lightmaps += LIGHTMAP2 * e_lmscale[2].rgb;\n"
+"lightmaps += LIGHTMAP3 * e_lmscale[3].rgb;\n"
+"#else\n"
+"lightmaps  = LIGHTMAP * e_lmscale.rgb;\n"
+"#endif\n"
+"return lightmaps;\n"
+"}\n"
+"#ifdef LDRLIGHT\n"
+//FTESurf Patch 2883 (Lex: surf_anubis "a bit dark compared to momentum mod"): a map with no HDR light, lit as Source
+//lights it. The light is kept as half its 1/2.2 power in a byte, read back through the sRGB curve, scaled by 2^2.2
+//and multiplied in linear light: about a tenth more light in the dark, none in the bright. k: the light's display scale.
+"vec3 ldr_lit(vec3 tex, vec3 lmv, vec3 k, float bump)\n"
+"{\n"
+"vec3 l = max(lmv, vec3(0.0)) / k, t = max(tex, vec3(0.0));\n"
+"l = mix(l / 12.92, pow((l + 0.055) / 1.055, vec3(2.4)), step(0.04045, l));\n"
+"l = min(0.5 * pow(l, vec3(1.0/2.2)), vec3(1.0));\n"
+"l = mix(l / 12.92, pow((l + 0.055) / 1.055, vec3(2.4)), step(0.04045, l)) * (4.5947934 * bump);\n"
+"l *= mix(t / 12.92, pow((t + 0.055) / 1.055, vec3(2.4)), step(0.04045, t));\n"
+"return k * mix(l * 12.92, 1.055 * pow(l, vec3(1.0/2.4)) - 0.055, step(0.0031308, l));\n"
+"}\n"
+"#endif\n"
+"#endif\n"
+
+"void main (void)\n"
+"{\n"
+"vec4 diffuse_f;\n"
+
+// which frame.  sz.z is the layer count, so the modulo keeps the index
+// inside [0, frames) and the flipbook wraps on its own without the CPU
+// having to know how long the loop is.
+"ivec3 sz = textureSize(s_anim, 0);\n"
+"float layer = mod(e_time * float(ANIMRATE), float(sz.z));\n"
+
+"diffuse_f = texture2D(s_anim, vec3(tex_c, layer));\n"
+"#if defined(UNLIT) || defined(MODELLIT)\n"
+"diffuse_f.rgb *= e_colourident.rgb * vec3(COLOR);\n"
+"#else //FTESurf Patch 1288: a lightmapped brush takes $color in linear light (lightmapped.glsl)\n"
+"diffuse_f.rgb *= e_colourident.rgb * pow(vec3(COLOR), vec3(1.0/2.2));\n"
+"#endif\n"
+"#ifdef MODELLIT\n"
+"diffuse_f.rgb *= mlight;\n"
+"#elif defined(VERTEXCOL)\n"
+"diffuse_f.rgb *= vex_color.rgb;\n"
+"#endif\n"
+"#ifdef VERTEXALPHA\n"
+"float coverage = vex_color.a;\n"
+"diffuse_f.a *= coverage;\n"
+// ONE/ONE blending ignores output alpha; painted fades must mask RGB.
+"#ifdef ADDITIVE\n"
+"diffuse_f.rgb *= coverage;\n"
+"#endif\n"
+"#endif\n"
+
+"#ifdef MASKLT\n"
+"#ifdef FTE_ALPHACOVERAGE // FTESurf Patch 1262: under MSAA the test's edge is a pixel of coverage, not a cut\n"
+"float a2c = (diffuse_f.a - float(MASK)) / max(fwidth(diffuse_f.a), 0.0001) + 0.5;\n"
+"if (e_alphacoverage > 0.0 ? a2c <= 0.0 : diffuse_f.a < float(MASK))\n"
+"discard;\n"
+"#else\n"
+"if (diffuse_f.a < float(MASK))\n"
+"discard;\n"
+"#endif\n"
+"#endif\n"
+
+"#ifndef UNLIT\n"
+"{\n"
+"vec3 alm = lightmap_fragment();\n"
+"if (cvar_r_shadows_sunlm.r + cvar_r_shadows_sunlm.g + cvar_r_shadows_sunlm.b > 0.0)\n"
+"{ //FTESurf Patch 1781: style 0 is the indirect light on a Strata page map: the baked sun goes back on, as\n"
+//lightmapped.glsl does with no cascades (an animated face is not drawn with them)
+"#ifdef LIGHTSTYLED\n"
+"vec3 ak = max(e_lmscale[0].rgb / exp2(clamp(floor(cvar_gl_overbright), 0.0, 2.0)), vec3(1e-4));\n"
+"#else\n"
+"vec3 ak = max(e_lmscale.rgb / exp2(clamp(floor(cvar_gl_overbright), 0.0, 2.0)), vec3(1e-4));\n"
+"#endif\n"
+"vec3 al = max(alm, vec3(0.0)) / ak;\n"
+"al = mix(al / 12.92, pow((al + 0.055) / 1.055, vec3(2.4)), step(0.04045, al));\n"
+"al += cvar_r_shadows_sunlm * (1.0 - LMSAMPLE(s_sunvis, lm0).r);\n"
+"alm = ak * mix(al * 12.92, 1.055 * pow(al, vec3(1.0/2.4)) - 0.055, step(0.0031308, al));\n"
+"}\n"
+"#ifdef LDRLIGHT\n"
+"#ifdef LIGHTSTYLED\n"
+"vec3 ldrk = max(e_lmscale[0].rgb / exp2(clamp(floor(cvar_gl_overbright), 0.0, 2.0)), vec3(1e-4));\n"
+"#else\n"
+"vec3 ldrk = max(e_lmscale.rgb / exp2(clamp(floor(cvar_gl_overbright), 0.0, 2.0)), vec3(1e-4));\n"
+"#endif\n"
+"diffuse_f.rgb = ldr_lit(diffuse_f.rgb, alm, ldrk, 1.0);\n"
+"#else\n"
+"diffuse_f.rgb *= alm;\n"
+"#endif\n"
+"}\n"
+"#endif\n"
+"diffuse_f.a *= float(ALPHA) * e_colourident.a; //FTESurf Patch 1218: a fading prop or brush entity, as unlit.glsl\n"
+"#if defined(UNLIT) && !defined(MODELLIT)\n"
+"diffuse_f.rgb *= cvar_r_autoexposure_sky; //FTESurf Patch 1784 (MODELLIT's light already carries it: BE_ModelExposure)\n"
+"#endif\n"
+
+"#ifdef NOFOG\n"
+"gl_FragColor = diffuse_f;\n"
+"#elif defined(ADDITIVE)\n"
+"gl_FragColor = fog4additive(diffuse_f);\n"
+"#else\n"
+//FTESurf Patch 299: fog the colour, leave the alpha to the blender.
+//fog4() multiplies by regularcolour.a, which on a Source material is a
+//MASK ($basealphaenvmapmask and friends), not opacity.  Reasoning and
+//measurements in vertexlit.glsl.  hl2_fog_alphamul 1 restores fog4().
+"#if #include \"cvar/hl2_fog_alphamul\"\n"
+"gl_FragColor = fog4(diffuse_f);\n"
+"#else\n"
+"gl_FragColor = vec4(fog3(diffuse_f.rgb), diffuse_f.a);\n"
+"#endif\n"
+"#endif\n"
+"#if defined(MASKLT) && defined(FTE_ALPHACOVERAGE)\n"
+"if (e_alphacoverage > 0.0)\n"
+"gl_FragColor.a = min(a2c, 1.0);\n"
+"#endif\n"
+"}\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
+{QR_OPENGL, 110, "vmt/emissive",
+"!!ver 110\n"
+"!!permu FOG\n"
+"!!samps diffuse lower fullbright\n"
+"!!samps =OPAQUEBASE upper\n"
+
+// ftesurf (P250): the $emissiveblend pass: a glowing sign with light that moves inside it, which is what makes a
+// rune circle appear to churn rather than merely slide.  The light is surf_sign_glow (P3044, sys/surf_surfaces.h).
+//
+// The flow picture is a table of places in the light picture; it does not shift the surface's own coordinates.
+// mat_vmt.c forces st->additive for this arm, so the pass is added and its alpha is 0.
+
+// s_diffuse  = $emissiveblendbasetexture -- the shape, e.g. the circle artwork
+// s_lower    = $emissiveblendflowtexture -- the dudv/flow lookup
+// s_fullbright = $emissiveblendtexture   -- the thing that scrolls through it
+
+"#include \"sys/defs.h\"\n"
+"#include \"sys/fog.h\"\n"
+
+"#ifndef SCROLL\n"
+"#define SCROLL 0.11,0.124 // what a material without $emissiveblendscrollvector gets\n"
+"#endif\n"
+
+"#ifndef TINT\n"
+"#define TINT 1.0,1.0,1.0 // not clamped: [10 0 0] is authored\n"
+"#endif\n"
+
+"#ifndef STRENGTH\n"
+"#define STRENGTH 1.0  // the default in Source\n"
+"#endif\n"
+
+"#ifndef EMISUVSCALE\n"
+"#define EMISUVSCALE 1.0,1.0\n"
+"#endif\n"
+
+"varying vec2 tex_c;\n"
+// Patch 1559: OPAQUEBASE -- a material with an opaque $basetexture (beyond2's ramp_effect: cs_italy/black).
+// Source draws the lit base, then this pass added; here one opaque draw does both, the base under a
+// plain lambert (s_upper), not vertexlit.glsl's full model.  Without it the black added nothing and
+// the ramp was see-through.
+"#ifdef OPAQUEBASE\n"
+"varying vec2 base_c;\n"
+"varying vec3 lit_c;\n"
+"#endif\n"
+
+"#ifdef VERTEX_SHADER\n"
+"void main ()\n"
+"{\n"
+"tex_c = v_texcoord * vec2(EMISUVSCALE);\n"
+"#ifdef OPAQUEBASE\n"
+"base_c = v_texcoord;\n"
+"lit_c = e_light_ambient + max(0.0, dot(v_normal, e_light_dir)) * e_light_mul;\n"
+"#endif\n"
+"gl_Position = ftetransform();\n"
+"}\n"
+"#endif\n"
+
+"#ifdef FRAGMENT_SHADER\n"
+//surf text begin: surf_sign_glow
+"#if __VERSION__ < 130\n"
+"#define texture texture2D\n"
+"#endif\n"
+"#ifndef GOT_SURF_MOST\n"
+"#define GOT_SURF_MOST\n"
+// Limits that keep odd input from overflowing.
+"const float SURF_MOST = 65504.0; // brightest colour, largest half float\n"
+"#endif\n"
+"#ifndef GOT_SURF_HUGE\n"
+"#define GOT_SURF_HUGE\n"
+"const float SURF_HUGE = 1.0e9;   // longest distance\n"
+"#endif\n"
+"#ifndef GOT_surf_sign_glow\n"
+"#define GOT_surf_sign_glow\n"
+"vec3 surf_sign_glow(sampler2D shape, sampler2D guide, sampler2D pattern,\n"
+"vec2 uv, vec2 drift, float time, vec3 tint)\n"
+"{\n"
+// Only the part after the point counts, as the pattern repeats.
+// This keeps the position exact after a long time.
+"vec2 moved = fract(clamp(drift * time, -SURF_HUGE, SURF_HUGE));\n"
+
+// Minus: the light itself then moves towards +drift.
+"vec2 place = texture(guide, uv).rg - moved;\n"
+
+// A plain product, so black in any of the three stays black.
+"return texture(shape, uv).rgb * texture(pattern, place).rgb\n"
+"* clamp(tint, 0.0, SURF_MOST);\n"
+"}\n"
+"#endif\n"
+//surf text end
+"void main ()\n"
+"{\n"
+"vec4 result;\n"
+//the material's scroll moves the place that is read, so the light itself drifts the other way
+"result.rgb = surf_sign_glow(s_diffuse, s_lower, s_fullbright, tex_c, -vec2(SCROLL), e_time, vec3(TINT) * float(STRENGTH));\n"
+
+"#ifdef OPAQUEBASE\n"
+"result.rgb += texture2D(s_upper, base_c).rgb * lit_c;\n"
+"result.a = 1.0;\n"
+"gl_FragColor = fog4(result);\n"
+"#else\n"
+"result.a = 0.0;\n"
+
+"gl_FragColor = fog4additive(result);\n"
+"#endif\n"
+"}\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
+{QR_OPENGL, 110, "vmt/imposter",
+"!!ver 110\n"
+"!!permu FOG\n"
+"!!samps reflectcube\n"
+
+"#include \"sys/defs.h\"\n"
+
+//FTESurf Patch 263: Source's WindowImposter.
+//
+//A brush/displacement shader that draws ONE thing -- its $envmap cubemap,
+//sampled by the VIEW DIRECTION -- and nothing else.  No basetexture, no
+//lightmap, no lighting.  What separates it from every other envmap in this
+//directory is one sentence of Valve's documentation: the face's orientation is
+//not taken into account when reflecting the cubemap, which makes it convenient
+//for windows and doors that hide what is behind them while looking like they do
+//not -- and for faking more than one simultaneous skybox.
+//
+//So the single line that IS this shader is that the sample direction is the view
+//ray itself and not reflect(view, normal).  Reflecting off the surface normal --
+//which is what lightmapped.glsl and vertexlit.glsl correctly do for a real
+//$envmap -- would make the pane behave like a mirror: the image would slide the
+//wrong way as the camera moves, and a flat ceiling would smear one cubemap texel
+//across the whole face.  Sampling the view ray makes the surface behave like a
+//window onto a cube, which is exactly a second skybox.
+//
+//WHY THIS EXISTS: surf_monolith's bonus 4 is roofed and walled by a 2-unit slab
+//of materials/fakeskies/mpa45.vmt, laid 4 units UNDER the map's real sky brush,
+//so the room shows a red sky while the rest of the map shows sky138a.  With no
+//WindowImposter arm in the parser that material fell through to vmt/unlit, whose
+//diffusemap resolved to the cubemap file itself -- img_vtf.c loads it as
+//PTI_CUBE, not a 2D base -- so the backend substituted missing_texture and the
+//whole room drew as the notexture checkerboard.  155 materials, 59 maps.
+//
+//WORLD SPACE, computed straight from the position rather than through the
+//tangent basis.  e_eyepos is the eye in MODEL space, so v_position - e_eyepos is
+//a model-space direction and m_model takes it to world -- the same space
+//lightmapped.glsl's cube_c ends up in, so a cubemap looks identical whichever
+//material samples it.  Going via mat3(v_svector, v_tvector, v_normal) the way
+//that shader does would be equivalent for an orthonormal basis and would need
+//three vertex attributes this shader has no other use for; the direct form needs
+//only v_position, which every surface has.
+//
+//Not normalised: textureCube takes a direction of any length.
+//
+//NOTE FOR THE NEXT PERSON ADDING A FILE HERE: plugins/hl2/Makefile carries a
+//hand-maintained VMTPROGSBASE list, and a .glsl that is not in it is silently
+//left out of the DLL while make reports success.  This file cost one build to
+//rediscover that.  Essays go in // comments, never /* */: generatebuiltinsl
+//passes // lines through as C comments but turns everything else into string
+//literals, so a quotation mark inside a block comment breaks the generated
+//header.  That cost the second build.
+
+"varying vec3 cubedir;\n"
+
+"#ifdef VERTEX_SHADER\n"
+"void main ()\n"
+"{\n"
+"gl_Position = ftetransform();\n"
+"cubedir = (m_model * vec4(v_position.xyz - e_eyepos, 0.0)).xyz;\n"
+"}\n"
+"#endif\n"
+
+"#ifdef FRAGMENT_SHADER\n"
+"#include \"sys/fog.h\"\n"
+
+//$alpha and $color, which first-party Source does not accept on this shader and
+//which the library uses anyway.  Censused over all 155 WindowImposter materials:
+//$envmap 155 (100%), $nofog 150, $color 25, $alpha 22, $ignorez 18, $nocull 6.
+//So roughly 30% of them say something about tint or opacity, and a version of
+//this shader that ignored both would draw those at the wrong colour while
+//looking like it worked.
+//
+//Both arrive through the generic progargs the parser has already built -- they
+//are value defines rather than permutations, so they need no !!permu and an
+//unused one costs nothing.  $nocull needs nothing here either: the shared tail in
+//mat_vmt.c emits cull disable for it ($ignorez is not honoured, see Patch 290).
+//
+//Opaque by default: hiding what is behind it is the entire point of an imposter,
+//and a blended one would have to sort.
+"#ifndef ALPHA\n"
+"#define ALPHA 1.0\n"
+"#endif\n"
+
+"#ifndef COLOR\n"
+"#define COLOR 1.0,1.0,1.0\n"
+"#endif\n"
+
+"void main ()\n"
+"{\n"
+//Patch 1014: a func_areaportalwindow pane fades by its entity alpha (cl_portal.qc APW_Predraw)
+"vec4 imposter_f = vec4(textureCube(s_reflectcube, cubedir).rgb, float(ALPHA) * e_colourident.a);\n"
+"imposter_f.rgb *= vec3(COLOR);\n"
+//FTESurf Patch 299: fog the colour, leave the alpha to the blender.
+//fog4() multiplies by regularcolour.a, which on a Source material is a
+//MASK ($basealphaenvmapmask and friends), not opacity.  Reasoning and
+//measurements in vertexlit.glsl.  hl2_fog_alphamul 1 restores fog4().
+"#if #include \"cvar/hl2_fog_alphamul\"\n"
+"gl_FragColor = fog4( imposter_f );\n"
+"#else\n"
+"gl_FragColor = vec4(fog3(imposter_f.rgb), imposter_f.a);\n"
+"#endif\n"
+"}\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
+{QR_OPENGL, 110, "vmt/twotexture",
+"!!ver 130-450\n"
+"!!permu FOG\n"
+"!!permu NOFOG\n"
+"!!cvarf hl2_twoframes\n"
+"!!cvarf r_autoexposure_sky\n"
+"!!samps !FRAMES diffuse upper\n"
+"!!samps =FRAMES shield:2DArray=0\n"
+
+// ftesurf: UnlitTwoTexture, and the material-proxy chain that animates it.
+//
+// Reported as: "the portals in the main spawn area are a solid glow web
+// texture. but in counter-strike they are not visible until you move closer to
+// them, and visually it looks like a mask moving diagonally, and maybe mipmap
+// coming in and showing you more as you get closer."
+//
+// Every one of those observations is a separate feature of one material,
+// effects/combineshield/comshieldwall.vmt, and mat_vmt.c's UnlitTwoTexture arm
+// implemented none of them -- it emitted a single pass with $basetexture and a
+// blendfunc, which is exactly "a solid glow web".
+//
+// WHAT THE MATERIAL ACTUALLY ASKS FOR, read out of the VMT rather than guessed:
+//
+//   $basetexture / $texture2   two layers, MULTIPLIED.  That is what
+//                              UnlitTwoTexture means, and drawing only the
+//                              first is why the web never moved.
+//   TextureScroll on
+//   $texture2transform         rate .1, angle -45 -> the second layer slides
+//                              diagonally across the first.  "a mask moving
+//                              diagonally", precisely.
+//   PlayerProximity 0.0009
+//     -> Subtract from $gnoise
+//     -> Sine -> $alpha         alpha ~= 0.9 - dist*0.0009, so it reaches zero
+//                              at about 1000 units.  "not visible until you
+//                              move closer".
+//   PlayerProximity 0.2
+//     -> Subtract 24 -> Clamp
+//     -> $frame                 comshieldwall.vtf has THIRTY-ONE frames, and
+//                              the frame index is chosen by DISTANCE, not by
+//                              time: frame 0 inside 120 units, frame 30 beyond
+//                              270.  That is the "mipmap coming in and showing
+//                              you more as you get closer" -- a good guess at
+//                              the effect from a wrong mechanism.
+//
+// THE FRAME RAMP, AND #FRAMES (Patch 286).  This was the one item on that list
+// that Patch 279 resolved and could not apply.  Sampling a flipbook needs a
+// sampler2DArray, which has to be filled by `map "$2darray:…"` -- a PASS
+// keyword -- and every arrangement of that with a SECOND texture was tried and
+// failed:
+//
+//   program inside the pass + top-level `uppermap`   both samplers came out
+//                                                    black (a red/green debug
+//                                                    build showed neither)
+//   top-level program + one pass per sampler         `prog 1 passes 2`, and the
+//                                                    surface stopped reaching
+//                                                    the rasteriser entirely --
+//                                                    a shader forced to output
+//                                                    opaque red drew nothing
+//
+// The way past that is to stop needing two samplers.  comshieldwall.vmt points
+// BOTH $basetexture and $texture2 at the same file, and it drives BOTH $frame
+// and $frame2 from the same Clamp proxy -- two identical Clamp blocks, one per
+// var, read out of the VMT.  So the material is one array read twice, at two
+// texcoords and one layer, and that is exactly vmt/animated's proven shape:
+// one pass, one `map "$2darray:…"`, `!!samps =FRAMES shield:2DArray=0`.
+//
+// 7 of the library's 48 UnlitTwoTexture materials are same-texture like this.
+// The rest -- including comshieldwall2, which pairs this 31-frame base with a
+// different single-frame texture -- keep the two-sampler, no-flipbook draw and
+// are counted as declined in the census line.  On surf_tensor2 that is 42 of
+// the 44 shield faces covered and 2 not.
+//
+// Without #FRAMES this draws frame 0, which is the CLOSE-UP frame and therefore
+// the right one to be stuck on.
+//
+// WHY THE PROXIES ARE COMPILED IN RATHER THAN EVALUATED.  A general Source
+// material-proxy interpreter would need a per-material scalar that the CPU
+// updates every frame and the shader can read, which FTE has no channel for.
+// But this whole chain is a pure function of two things the shader already has:
+// the distance from the eye, and time.  So mat_vmt.c walks the proxy graph once
+// at load, extracts the two coefficients, and bakes them in as #defines.  What
+// cannot be expressed that way is not attempted -- see the honest list at the
+// bottom of the UnlitTwoTexture arm in mat_vmt.c.
+//
+// PER-PIXEL, NOT PER-ENTITY, and that is a deliberate difference.  Source's
+// PlayerProximity is the distance from the player to the ENTITY, so a large
+// shield fades as one unit.  e_eyepos is the eye in model space, so
+// length(v_position - e_eyepos) is the distance to this fragment, and a shield
+// you stand beside fades in across its own surface instead of all at once.  It
+// is a better-looking answer to the same question and it costs nothing, but it
+// is not a transcription and should not be described as one.
+//
+// THE ARRAY SAMPLER IS THE SAME IDIOM vmt/animated USES (Patch 195): the frames
+// of one mip level are contiguous in a VTF, which is the 2D-array layout, and
+// `map "$2darray:name"` is what asks the loader for all of them.  Reused rather
+// than reinvented, including the textureSize() frame count so no permutation is
+// spent per frame count.  A single-frame VTF loads as a one-layer array and the
+// clamp below keeps the index at 0, so the same shader serves both.
+//
+// WHY THE NON-FRAMES PATH USES NO PASSES.  The first version of this shader
+// declared `base:2DArray=0` beside a bare `upper`, expecting the second layer to
+// arrive through the top-level `uppermap` default-texture slot while the program
+// sat in a pass -- and nothing arrived at all: the shield drew black, and a
+// debug build that painted the two samples into red and green came out black in
+// both channels.  The obvious repair, one pass per sampler with the program at
+// the top level, was worse: `prog 1 passes 2` and no rasterised fragments at
+// all.  What ships instead is a top-level program with `diffusemap` and
+// `uppermap` and NO passes -- default textures are shader-scoped, so the program
+// reads both without a pass list existing.  The samplers below are declared as
+// bare default names for that reason, not as `name:type=idx`.
+//
+// #FRAMES is the exception and it is a one-sampler shader, which is the only
+// arrangement that has ever bound an array here.  Its `shield:2DArray=0` pairs
+// with the single `{ program … map "$2darray:…" }` pass in mat_vmt.c.
+// vmt/animated has been running that exact shape on 927 materials.
+
+"#include \"sys/defs.h\"\n"
+
+"#ifndef SCROLL\n"
+"#define SCROLL 0.0,0.0\n"
+"#endif\n"
+"#ifndef SCROLL2\n"
+"#define SCROLL2 0.0,0.0\n"
+"#endif\n"
+"#ifndef COLOR\n"
+"#define COLOR 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef ALPHA\n"
+"#define ALPHA 1.0\n"
+"#endif\n"
+
+//alpha = clamp(PROXBASE - PROXFADE*dist, 0, 1).  PROXFADE 0 disables it.
+"#ifndef PROXFADE\n"
+"#define PROXFADE 0.0\n"
+"#endif\n"
+"#ifndef PROXBASE\n"
+"#define PROXBASE 1.0\n"
+"#endif\n"
+
+//layer = clamp(PROXFRAME.x*dist - PROXFRAME.y, PROXFRAME.z, PROXFRAME.w)
+"#ifndef PROXFRAME\n"
+"#define PROXFRAME 0.0,0.0,0.0,0.0\n"
+"#endif\n"
+
+//the Sine proxy: amplitude, period in seconds.  0 amplitude disables it.
+"#ifndef FLICKER\n"
+"#define FLICKER 0.0,1.0\n"
+"#endif\n"
+
+"varying vec2 tex_c;\n"
+"varying vec2 tex2_c;\n"
+"varying float eyedist;\n"
+
+"#ifdef VERTEX_SHADER\n"
+"void main ()\n"
+"{\n"
+"tex_c  = v_texcoord + e_time * vec2(SCROLL);\n"
+"tex2_c = v_texcoord + e_time * vec2(SCROLL2);\n"
+//e_eyepos is the eye in MODEL space, so this is a world-unit distance
+//for a brush and for a moving entity alike, with no matrix of our own.
+"eyedist = length(v_position.xyz - e_eyepos);\n"
+"gl_Position = ftetransform();\n"
+"}\n"
+"#endif\n"
+
+"#ifdef FRAGMENT_SHADER\n"
+"uniform float cvar_r_autoexposure_sky; //FTESurf Patch 1784: Source scales its output by the exposure, additive included (1 when off)\n"
+"#include \"sys/fog.h\"\n"
+
+//from !!cvarf at the top -- live, re-read every frame.  Declared
+//unconditionally rather than under #ifdef FRAMES because the !! directive
+//is scanned out of the whole file and the uniform exists in every
+//permutation; an unused uniform costs nothing.
+"uniform float cvar_hl2_twoframes;\n"
+
+"void main (void)\n"
+"{\n"
+"vec4 diffuse_f;\n"
+
+//THE MULTIPLY IS THE WHOLE POINT OF UnlitTwoTexture.  Source's
+//UnlitTwoTexture combines $basetexture and $texture2 and then modulates
+//by the vertex colour; with the second layer scrolling, the product is
+//an interference pattern that moves across a stationary web.  Drawing
+//layer one alone is a still image of the same texture, which is what
+//was on screen.
+"#ifdef FRAMES\n"
+//WHICH FRAME, and it is chosen by DISTANCE rather than by time -- the
+//one thing about this material that is not like every other flipbook.
+//frame 0 inside 120 units, frame 30 beyond 270, so the web gets DENSER
+//as you approach.  "mipmap coming in and showing you more as you get
+//closer" was a good description of the effect from a wrong mechanism.
+//
+//The layer count comes from textureSize rather than a define, the same
+//way vmt/animated does it, so no permutation is spent per frame count
+//and mat_vmt.c never has to open the VTF.  The second clamp is not
+//redundant with the material's own: Source's Clamp says 0..30 because
+//the author knew there were 31 frames, and a material whose proxy
+//outruns its texture would sample past the end of the array.
+//
+//ONE LAYER FOR BOTH READS, because the VMT drives $frame and $frame2
+//from two identical Clamp proxies.  That is transcription, not an
+//economy -- see the essay at the top.
+"vec4 pf = vec4(PROXFRAME);\n"
+"ivec3 sz = textureSize(s_shield, 0);\n"
+"float layer = clamp(pf.x * eyedist - pf.y, pf.z, pf.w);\n"
+"layer = clamp(layer, 0.0, float(sz.z - 1));\n"
+
+//THE A/B SWITCH, AND WHY IT HAD TO BE A LIVE UNIFORM.
+//
+//hl2_twoframes is read at MAP LOAD to choose this arm at all, and the
+//first attempt to verify the flipbook toggled it in the console and
+//compared screenshots.  It changed nothing: a plugin cvar's flags are
+//masked to `flags&1` on the way through Plug_Cvar_GetNVFDG, so
+//CVAR_SHADERSYSTEM never reaches Cvar_Get2 and no shader reload
+//happens.  Both arms of that A/B were the same arm, and the 12.5% of
+//the frame that differed was this material's own scroll and its 1.08s
+//alpha sine between the two shots.
+//
+//!!cvarf is re-read every frame, so 0 pins the layer at 0 -- exactly
+//what the load-time gate produces -- with the map still loaded and
+//nothing else changing between the pictures.  Fractional values are
+//useful too: .5 walks the ramp at half rate.
+"layer = layer * clamp(cvar_hl2_twoframes, 0.0, 1.0);\n"
+
+"diffuse_f  = texture2D(s_shield, vec3(tex_c,  layer));\n"
+"diffuse_f *= texture2D(s_shield, vec3(tex2_c, layer));\n"
+"#else\n"
+"diffuse_f  = texture2D(s_diffuse, tex_c);\n"
+"diffuse_f *= texture2D(s_upper,   tex2_c);\n"
+"#endif\n"
+
+"diffuse_f.rgb *= e_colourident.rgb * vec3(COLOR);\n"
+"#ifdef ADDITIVE //before the fade below, so a fade stays linear in the light\n"
+//FTESurf Patch 1784: Source adds light in LINEAR light, this renderer adds display values: the source's linear value
+//is the closer stand-in (within 0.6-1.7x of Source's increment over dark to bright backgrounds, where the display
+//value is 1.4-20x over).  bhop_canals' barn shafts (rendercolor 21 18 13) drew a visible fan Momentum does not.
+"diffuse_f.rgb = pow(max(diffuse_f.rgb * cvar_r_autoexposure_sky, vec3(0.0)), vec3(2.2));\n"
+"#else\n"
+"diffuse_f.rgb *= cvar_r_autoexposure_sky; //FTESurf Patch 1784: Source scales its output by the exposure (1 when off)\n"
+"#endif\n"
+
+//THE DISTANCE FADE, and the reason the shield is invisible across the
+//room.  Clamped at both ends: Source's chain can produce a value above
+//1 when the noise term is high and the player is close.
+//
+//Unconditional rather than #ifdef'd on purpose -- the GLSL preprocessor
+//compares INTEGERS, so `#if PROXFADE != 0.0` is a syntax error and not
+//a switch.  With the defaults (fade 0, base 1) this is clamp(1,0,1),
+//which the compiler folds away, so the permutation is not worth its
+//risk of being written wrong.
+"float a = float(ALPHA);\n"
+"a *= clamp(float(PROXBASE) - float(PROXFADE) * eyedist, 0.0, 1.0);\n"
+"{\n"
+"vec2 fl = vec2(FLICKER);\n"
+"if (fl.x > 0.0)\n"
+"a *= 1.0 + fl.x * sin(e_time * 6.2831853 / max(fl.y, 0.001));\n"
+"}\n"
+
+//WHICH CHANNEL THE FADE GOES INTO DEPENDS ON THE BLEND, and writing it
+//into alpha alone was wrong for exactly the material this shader
+//exists for.
+//
+//Reported as "the scrolling effect doesn't really diminish over
+//distance", with the scroll itself visibly working -- so the two
+//layers and their transform had arrived and only the fade had not.
+//The reason is that comshieldwall is $additive 1, which becomes
+//blendFunc add, which is GL_ONE GL_ONE: the destination factor never
+//involves the source alpha, so `diffuse_f.a *= a` is discarded by the
+//blender and the shield is exactly as bright at 900 units as at 90.
+//
+//An additive surface fades by getting DARKER, an alpha-blended one by
+//getting more transparent.  The permutation comes from the material's
+//own $additive rather than a guess, because a material may write both
+//$additive and $translucent and Source resolves that the way
+//mat_vmt.c's blend chain does -- additive wins.
+//
+//NOTE FOR ANYONE EDITING THIS FILE: line comments only.  A /* */ block
+//breaks engine/shaders/generatebuiltinsl, which wraps the whole shader
+//in a C comment when it bakes it into mat_vmt_progs.h -- the first */
+//inside ends that comment early and the build dies on stray tokens
+//three lines later.  Every other vmt/*.glsl uses // for this reason.
+"#ifdef ADDITIVE\n"
+"diffuse_f.rgb *= a;\n"
+"#else\n"
+"diffuse_f.a *= a;\n"
+"#endif\n"
+
+"#ifdef NOFOG\n"
+"gl_FragColor = diffuse_f;\n"
+"#elif defined(ADDITIVE)\n"
+//FTESurf Patch 1769: additive light fades to BLACK in fog (Patch 300's rule, missed here) -- toward the fog colour
+//every quad of bhop_canals' barn shafts added the fog's grey wherever it covered the screen, a white column seen
+//from 2000 units away that dimmed inside 512 (the fog's start).
+"gl_FragColor = fog4additive(diffuse_f);\n"
+"#else\n"
+//FTESurf Patch 299: fog the colour, leave the alpha to the blender.
+//fog4() multiplies by regularcolour.a, which on a Source material is a
+//MASK ($basealphaenvmapmask and friends), not opacity.  Reasoning and
+//measurements in vertexlit.glsl.  hl2_fog_alphamul 1 restores fog4().
+"#if #include \"cvar/hl2_fog_alphamul\"\n"
+"gl_FragColor = fog4(diffuse_f);\n"
+"#else\n"
+"gl_FragColor = vec4(fog3(diffuse_f.rgb), diffuse_f.a);\n"
+"#endif\n"
+"#endif\n"
+"}\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
+{QR_OPENGL, 110, "vmt/ccorrect",
+"!!ver 130-450\n"
+"!!cvarf hl2_colourcorrection\n"
+"!!cvarf hl2_colour_hue\n"
+"!!cvarf hl2_colour_hue_strength\n"
+"!!samps screen=0\n"
+"!!samps =LUT0 lut0:3D=1\n"
+"!!samps =LUT1 lut1:3D=2\n"
+"!!samps =LUT2 lut2:3D=3\n"
+"!!samps =LUT3 lut3:3D=4\n"
+
+// ftesurf Patch 288: Source's colour_correction, which FTE has never applied.
+//
+// Reported as part of "[the portal particles] are slightly to small and wayy to
+// blue.  maybe the hue is actually colourcorrection, maybe they actually white."
+//
+// The hunch was right and it is worth being precise about why.  The PCF really
+// is blue -- portal_blue's Color Random runs [51,51,80] to [0,96,255] -- and
+// particle_glow_01.vtf is provably neutral (its reflectivity is R=G=B exactly).
+// So the particles are not wrong.  What is wrong is everything AROUND them: in
+// Source, surf_tensor2 runs two color_correction entities over the whole frame
+// and the entire scene is graded cool, so the particles do not stand out.  In
+// FTE the scene was ungraded and they did.  Fixing the particles' colour would
+// have been fixing the wrong thing twice.
+//
+// WHAT SOURCE DOES, and it is a short list:
+//
+//     out = (1 - W) * in + sum( w[i] * LUT[i](in) ),  W = min(sum(w[i]), 1)
+//
+// with each LUT a 32x32x32 RGB lattice in a headerless .raw.  See img_ccraw.c
+// for the file, and its essay for how the axis order was established (a corner
+// probe gets it wrong; only a whole-volume correlation separates the six
+// possible orders).
+//
+// THE HALF-TEXEL INSET IS NOT OPTIONAL.  A 32-cube stores its values AT the grid
+// points, so input 0.0 must land on the centre of texel 0 and input 1.0 on the
+// centre of texel 31 -- (c*(N-1) + 0.5)/N.  Sampling with the raw colour instead
+// puts 1.0 half a texel past the last sample, where GL_CLAMP_TO_EDGE flattens
+// it: highlights lose their top end and read as "crushed", which is exactly the
+// artefact that would be blamed on the LUT rather than on the sampler.
+//
+// WHY THE WEIGHTS ARE #defineS AND NOT UNIFORMS.  color_correction has a
+// fadeInDuration and can be Enabled and Disabled by entity I/O, so in Source the
+// weights are live.  Nothing in this build implements that: the entities this
+// applies to are enabled at map spawn by a logic_auto and never touched again,
+// which is the common idiom and both of tensor2's.  Baking them means no uniform
+// plumbing between the plugin and the renderer at all, and a map that really
+// does animate its grade will hold the wrong weight rather than crash -- a
+// visible-but-small error, and counted in the map's census line.
+//
+// SAMPLER 0 IS THE SCREEN AND THE REST ARE PASSES.  A post-process shader with
+// more than one sampler is not a shape that has to be guessed at here:
+// scenepp_waterwarp (gl_rmain.c:110-126) is a shipped top-level program with
+// THREE passes and its underwaterwarp.glsl declares `!!samps screen=0 warp=1
+// edge=2`.  That is the precedent this follows exactly.  It is worth writing
+// down because the same shape FAILS for a world surface -- see the essay in
+// mat_vmt.c's UnlitTwoTexture arm, where it produced `prog 1 passes 2` and no
+// rasterised fragments at all.  Post-process and world are not the same case.
+//
+// NOTE FOR ANYONE EDITING THIS FILE: line comments only.  A /* */ block breaks
+// engine/shaders/generatebuiltinsl, which wraps the whole shader in a C comment
+// when it bakes it into mat_vmt_progs.h.
+
+"#include \"sys/defs.h\"\n"
+
+// the weight of each LUT.  0 is "not present", and with the defaults the whole
+// thing folds to `out = in`.
+"#ifndef W0\n"
+"#define W0 0.0\n"
+"#endif\n"
+"#ifndef W1\n"
+"#define W1 0.0\n"
+"#endif\n"
+"#ifndef W2\n"
+"#define W2 0.0\n"
+"#endif\n"
+"#ifndef W3\n"
+"#define W3 0.0\n"
+"#endif\n"
+
+"#ifndef MAPHUE\n"
+"#define MAPHUE 0.0\n"
+"#endif\n"
+"#ifndef MAPSAT\n"
+"#define MAPSAT 1.0\n"
+"#endif\n"
+
+"varying vec2 texcoord;\n"
+
+"#ifdef VERTEX_SHADER\n"
+"void main ()\n"
+"{\n"
+// same flip fxaa.glsl and underwaterwarp.glsl use: $sourcecolour is an FBO
+// and its origin is the other way up from the screen's.
+"texcoord = vec2(v_texcoord.x, 1.0 - v_texcoord.y);\n"
+"gl_Position = ftetransform();\n"
+"}\n"
+"#endif\n"
+
+"#ifdef FRAGMENT_SHADER\n"
+// !!cvarf gives a LIVE uniform, re-read every frame, not a #define that would
+// recompile.  That is what makes the A/B one command with the map already
+// loaded: hl2_colourcorrection 0 / 1 / 0 at a fixed vantage, with nothing else
+// changing between the three pictures.  Fractional values work and are useful --
+// .5 is "half the grade", which is how you tell a wrong LUT from a right LUT
+// applied too strongly.
+//
+// The same cvar ALSO gates generation at map load (mod_vbsp.c), so 0 at launch
+// costs nothing at all: no LUT textures, no post-process pass, no FBO round
+// trip.  Setting it to 1 afterwards needs a map load to build the shader; the
+// live path exists for a map that was loaded with it on.
+"uniform float cvar_hl2_colourcorrection;\n"
+"uniform float cvar_hl2_colour_hue;\n"
+"uniform float cvar_hl2_colour_hue_strength;\n"
+
+//HSV rotation: grey/white and value stay intact, unlike a colour overlay.
+"vec3 shiftHue(vec3 rgb, float degrees)\n"
+"{\n"
+"vec4 K = vec4(0.0, -1.0/3.0, 2.0/3.0, -1.0);\n"
+"vec4 p = mix(vec4(rgb.bg, K.wz), vec4(rgb.gb, K.xy), step(rgb.b, rgb.g));\n"
+"vec4 q = mix(vec4(p.xyw, rgb.r), vec4(rgb.r, p.yzx), step(p.x, rgb.r));\n"
+"float d = q.x - min(q.w, q.y);\n"
+"float h = abs(q.z + (q.w-q.y)/(6.0*d+1e-10)) + degrees/360.0;\n"
+"float s = d/(q.x+1e-10);\n"
+"vec3 wheel = abs(fract(vec3(h)+vec3(0.0, 2.0/3.0, 1.0/3.0))*6.0-3.0);\n"
+"return q.x * mix(vec3(1.0), clamp(wheel-1.0, 0.0, 1.0), s);\n"
+"}\n"
+
+"void main (void)\n"
+"{\n"
+"vec4 scene = texture2D(s_screen, texcoord);\n"
+"vec3 c = clamp(scene.rgb, 0.0, 1.0);\n"
+"vec3 uvw;\n"
+"vec3 graded = vec3(0.0);\n"
+"float n, w = 0.0;\n"
+
+// the lattice size is read from the texture rather than assumed, so the
+// shader cannot disagree with the loader about it.  Same idiom vmt/animated
+// uses for its frame count.
+"#ifdef LUT0\n"
+"n = float(textureSize(s_lut0, 0).x);\n"
+"uvw = (c * (n - 1.0) + 0.5) / n;\n"
+
+"graded += float(W0) * texture2D(s_lut0, uvw).rgb;\n"
+"w += float(W0);\n"
+"#endif\n"
+"#ifdef LUT1\n"
+"graded += float(W1) * texture2D(s_lut1, uvw).rgb;\n"
+"w += float(W1);\n"
+"#endif\n"
+"#ifdef LUT2\n"
+"graded += float(W2) * texture2D(s_lut2, uvw).rgb;\n"
+"w += float(W2);\n"
+"#endif\n"
+"#ifdef LUT3\n"
+"graded += float(W3) * texture2D(s_lut3, uvw).rgb;\n"
+"w += float(W3);\n"
+"#endif\n"
+
+// THE TOTAL WEIGHT IS WHAT SATURATES, not each one, and the normalise below
+// is the difference between saturating and over-brightening.  Three
+// corrections at .5 each are not 1.5x the grade: with w clamped to 1 the
+// scene term vanishes and the sum of the LUT terms would still be 1.5, so
+// the screen washes out.  Scaling the accumulator by 1/w when w > 1 keeps
+// this a convex combination for every possible set of weights.
+"if (w > 1.0)\n"
+"{\n"
+"graded /= w;\n"
+"w = 1.0;\n"
+"}\n"
+
+// the live switch, applied to the blend and not to the result, so 0 is
+// bit-for-bit the ungraded scene rather than "the scene, times something
+// that happens to be one".
+"{\n"
+"float on = clamp(cvar_hl2_colourcorrection, 0.0, 1.0);\n"
+"graded *= on;\n"
+"w *= on;\n"
+"}\n"
+
+"vec3 rgb = (1.0 - w) * scene.rgb + graded;\n"
+"float hue = cvar_hl2_colour_hue < -360.0 ? float(MAPHUE) : cvar_hl2_colour_hue;\n"
+"float strength = clamp(cvar_hl2_colour_hue_strength, 0.0, 1.0);\n"
+"if (hue != 0.0 && strength != 0.0)\n"
+"{\n"
+"vec3 shifted = shiftHue(clamp(rgb, 0.0, 1.0), hue);\n"
+// Map-only pastel grade; explicit user hue retains its original semantics.
+"if (cvar_hl2_colour_hue < -360.0)\n"
+"shifted = mix(vec3(max(max(shifted.r, shifted.g), shifted.b)), shifted, float(MAPSAT));\n"
+"rgb = mix(rgb, shifted, strength);\n"
+"}\n"
+"gl_FragColor = vec4(rgb, scene.a);\n"
+"}\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
+{QR_OPENGL, 110, "vmt/unlitreflect",
+"!!ver 110\n"
+"!!permu FOG\n"
+"!!permu FRAMEBLEND\n"
+"!!permu SKELETAL\n"
+"!!samps reflectcube\n"
+"!!samps =BASE diffuse\n"
+"!!samps =DETAILMASK upper\n"
+"!!samps =ENVFROMMASK reflectmask\n"
+
+"#include \"sys/defs.h\"\n"
+
+"#ifndef ENVTINT\n"
+"#define ENVTINT 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef ENVSAT\n"
+"#define ENVSAT 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef ENVCONTRAST\n"
+"#define ENVCONTRAST 0.0\n"
+"#endif\n"
+"#ifndef COLOR\n"
+"#define COLOR 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef ALPHA\n"
+"#define ALPHA 1.0\n"
+"#endif\n"
+"#ifndef SCROLL\n"
+"#define SCROLL 0.0,0.0\n"
+"#endif\n"
+"#ifndef DETAILSCALE\n"
+"#define DETAILSCALE 4.0\n"
+"#endif\n"
+"#ifndef DETAILSCROLL\n"
+"#define DETAILSCROLL 0.0,0.0\n"
+"#endif\n"
+"#ifndef DETAILBLEND\n"
+"#define DETAILBLEND 1.0\n"
+"#endif\n"
+
+// UnlitGeneric with an $envmap: base x $color plus the reflection. Without #BASE the base is black.
+// $color never scales the reflection (Patch 990: bhop_ceaseless's $color2 {0 0 0} props drew black).
+"varying vec3 incident;\n"
+"varying vec3 normal;\n"
+"#ifdef BASE\n"
+"varying vec2 tex_c;\n"
+"#endif\n"
+"#if defined(VERTEXCOL) || defined(VERTEXALPHA)\n"
+"varying vec4 vertex_colour;\n"
+"#endif\n"
+
+"#ifdef VERTEX_SHADER\n"
+"#include \"sys/skeletal.h\"\n"
+"void main()\n"
+"{\n"
+"vec3 w, n, s, t;\n"
+"gl_Position = skeletaltransform_wnst(w, n, s, t);\n"
+"incident = w - e_eyepos;\n"
+"normal = n;\n"
+"#ifdef BASE\n"
+"tex_c = v_texcoord;\n"
+"#endif\n"
+"#if defined(VERTEXCOL) || defined(VERTEXALPHA)\n"
+"vertex_colour = v_colour;\n"
+"#endif\n"
+"}\n"
+"#endif\n"
+
+"#ifdef FRAGMENT_SHADER\n"
+"#include \"sys/fog.h\"\n"
+//surf text begin: surf_cube_colour
+"#ifndef GOT_SURF_LUMA\n"
+"#define GOT_SURF_LUMA\n"
+// Luminance shares of red, green and blue (BT.709).
+"const vec3 SURF_LUMA = vec3(0.2126, 0.7152, 0.0722);\n"
+"#endif\n"
+"#ifndef GOT_SURF_MOST\n"
+"#define GOT_SURF_MOST\n"
+// Limits that keep odd input from overflowing.
+"const float SURF_MOST = 65504.0; // brightest colour, largest half float\n"
+"#endif\n"
+"#ifndef GOT_surf_cube_colour\n"
+"#define GOT_surf_cube_colour\n"
+"vec3 surf_cube_colour(vec3 cube, vec3 tint, float contrast, float saturation)\n"
+"{\n"
+// The order matters: tint, contrast, saturation.
+"vec3 c = clamp(cube * tint, 0.0, SURF_MOST);\n"
+"c = mix(c, c * c, clamp(contrast, 0.0, 1.0));\n"
+
+// Saturation may lie outside 0 to 1; the limit only stops overflow.
+"float s = clamp(saturation, -SURF_MOST, SURF_MOST);\n"
+"return mix(vec3(dot(c, SURF_LUMA)), c, s);\n"
+"}\n"
+"#endif\n"
+//surf text end
+"void main()\n"
+"{\n"
+"vec3 ray = reflect(incident, normalize(normal));\n"
+"ray = (m_model * vec4(ray, 0.0)).xyz;\n"
+"vec3 rgb = textureCube(s_reflectcube, ray).rgb;\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+"rgb = materialReflection(v_eyepos + (m_model * vec4(incident, 0.0)).xyz, ray, rgb);\n"
+"#endif\n"
+"float alpha = float(ALPHA);\n"
+"#ifdef BASE\n"
+"vec2 btc = tex_c + e_time * vec2(SCROLL);\n"
+"vec4 base = texture2D(s_diffuse, btc);\n"
+"#ifdef DETAILMASK\n"
+//$detailblendmode 9: the detail picture's alpha cuts into the base's, as much as $detailblendfactor says
+"base.a = mix(base.a, base.a * texture2D(s_upper, (tex_c + e_time * vec2(DETAILSCROLL)) * float(DETAILSCALE)).a, float(DETAILBLEND)); //the scroll is scaled too\n"
+"#endif\n"
+"#if defined(MASKLT) && !defined(ENVFROMBASE) //base alpha as the mask turns the alpha test off\n"
+"#ifdef FTE_ALPHACOVERAGE // FTESurf Patch 1262, as vmt/lightmapped\n"
+"float a2c = (base.a - float(MASK)) / max(fwidth(base.a), 0.0001) + 0.5;\n"
+"if (e_alphacoverage > 0.0 ? a2c <= 0.0 : base.a < float(MASK))\n"
+"discard;\n"
+"#else\n"
+"if (base.a < float(MASK))\n"
+"discard;\n"
+"#endif\n"
+"#endif\n"
+"#ifdef ENVFROMMASK\n"
+"rgb *= texture2D(s_reflectmask, btc).rgb; //at the base's coordinates\n"
+"#endif\n"
+"#ifdef ENVFROMBASE\n"
+"rgb *= 1.0 - base.a; //the base alpha masks inverted\n"
+"#endif\n"
+"#endif\n"
+//this material type wants saturation, contrast, tint, unlike the walls; saturation by channel (P3044: sys/surf_surfaces.h)
+"rgb = mix(surf_cube_colour(rgb, vec3(1.0), 0.0, 0.0), rgb, vec3(ENVSAT));\n"
+"rgb = surf_cube_colour(rgb, vec3(1.0), float(ENVCONTRAST), 1.0) * vec3(ENVTINT) * e_colourident.rgb;\n"
+"#ifdef ADDALPHA\n"
+"rgb *= float(ADDALPHA); //an additive $alpha, folded into COLOR for the base (mat_vmt.c)\n"
+"#endif\n"
+"#ifdef BASE\n"
+"base.rgb *= vec3(COLOR);\n"
+"#ifdef VERTEXCOL\n"
+"base.rgb *= vertex_colour.rgb;\n"
+"#endif\n"
+"rgb += base.rgb;\n"
+"#ifndef ENVFROMBASE\n"
+"alpha *= base.a;\n"
+"#endif\n"
+"#elif defined(VERTEXCOL)\n"
+"rgb *= vertex_colour.rgb;\n"
+"#endif\n"
+"vec4 result = vec4(rgb, alpha * e_colourident.a);\n"
+"#ifdef VERTEXALPHA\n"
+"result.a *= vertex_colour.a;\n"
+"#endif\n"
+"#ifdef NOFOG\n"
+"gl_FragColor = result;\n"
+"#elif defined(ADDITIVE)\n"
+"gl_FragColor = fog4additive(result);\n"
+"#else\n"
+"gl_FragColor = vec4(fog3(result.rgb), result.a);\n"
+"#endif\n"
+"#if defined(BASE) && defined(MASKLT) && !defined(ENVFROMBASE) && defined(FTE_ALPHACOVERAGE) //as the test above\n"
+"if (e_alphacoverage > 0.0)\n"
+"gl_FragColor.a = min(a2c, 1.0);\n"
+"#endif\n"
+"}\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
+{QR_OPENGL, 110, "vmt/refractflat",
+"!!ver 110\n"
+"!!permu FOG\n"
+"!!permu FRAMEBLEND\n"
+"!!permu SKELETAL\n"
+"!!permu REFLECTCUBEMASK\n"
+"!!samps bump=0 tint=1\n"
+"!!samps =ENVPASS reflectcube\n"
+
+"#include \"sys/defs.h\"\n"
+
+// FTESurf Patch 859: hl2_refract 0, the glass of refract.glsl without the screen copy, so without the warp.  Two passes:
+//   default: screen *= mix(1, REFRTINT * tint, normal.a), drawn with GL_DST_COLOR
+//            GL_SRC_COLOR (2*src*dst), so the output is half the factor.
+//   ENVPASS: the reflection, added.  Gamma-space, as lightmapped.glsl's.  Only
+//            under REFLECTCUBEMASK, the engine's gate (r_reflectcube, r_envcubemap).
+// #TINTTEX: the picture doubles linear light; 2^(1/2.2) is the same factor here.
+// #ADDITIVE: $additive without $envmap adds the result to the screen: 1 + f*a, in linear light.
+// #NOCOVER: Source does not blend this pane by the alpha (opaque, or additive ONE ONE; VMT_RefractBlend).
+
+"#ifndef REFRTINT\n"
+"#define REFRTINT 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef SCROLL\n"
+"#define SCROLL 0.0,0.0\n"
+"#endif\n"
+"#ifndef ENVTINT\n"
+"#define ENVTINT 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef ENVSAT\n"
+"#define ENVSAT 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef ENVCONTRAST\n"
+"#define ENVCONTRAST 0.0\n"
+"#endif\n"
+
+"varying vec2 tex_c;\n"
+"#ifdef ENVPASS\n"
+"varying vec3 incident;\n"
+"varying mat3 invsurface;\n"
+"#endif\n"
+
+"#ifdef VERTEX_SHADER\n"
+"#include \"sys/skeletal.h\"\n"
+"void main()\n"
+"{\n"
+"vec3 w, n, s, t;\n"
+"gl_Position = skeletaltransform_wnst(w, n, s, t);\n"
+"tex_c = v_texcoord + e_time * vec2(SCROLL);\n"
+"#ifdef ENVPASS\n"
+"incident = w - e_eyepos;\n"
+"invsurface = mat3(s, t, n);\n"
+"#endif\n"
+"}\n"
+"#endif\n"
+
+"#ifdef FRAGMENT_SHADER\n"
+"#include \"sys/fog.h\"\n"
+//surf text begin: surf_cube_colour
+"#ifndef GOT_SURF_LUMA\n"
+"#define GOT_SURF_LUMA\n"
+// Luminance shares of red, green and blue (BT.709).
+"const vec3 SURF_LUMA = vec3(0.2126, 0.7152, 0.0722);\n"
+"#endif\n"
+"#ifndef GOT_SURF_MOST\n"
+"#define GOT_SURF_MOST\n"
+// Limits that keep odd input from overflowing.
+"const float SURF_MOST = 65504.0; // brightest colour, largest half float\n"
+"#endif\n"
+"#ifndef GOT_surf_cube_colour\n"
+"#define GOT_surf_cube_colour\n"
+"vec3 surf_cube_colour(vec3 cube, vec3 tint, float contrast, float saturation)\n"
+"{\n"
+// The order matters: tint, contrast, saturation.
+"vec3 c = clamp(cube * tint, 0.0, SURF_MOST);\n"
+"c = mix(c, c * c, clamp(contrast, 0.0, 1.0));\n"
+
+// Saturation may lie outside 0 to 1; the limit only stops overflow.
+"float s = clamp(saturation, -SURF_MOST, SURF_MOST);\n"
+"return mix(vec3(dot(c, SURF_LUMA)), c, s);\n"
+"}\n"
+"#endif\n"
+//surf text end
+"void main()\n"
+"{\n"
+"vec4 nrm = texture2D(s_bump, tex_c);\n"
+"#ifdef ALPHATEST\n"
+"if (nrm.a < 0.5)\n"
+"discard;\n"
+"#endif\n"
+"#ifdef ENVPASS\n"
+"#ifndef REFLECTCUBEMASK\n"
+"discard;\n"
+"#endif\n"
+// Source's normal maps are DX: green is flipped (lightmapped.glsl).
+"vec3 tn = normalize(vec3(nrm.r, 1.0 - nrm.g, nrm.b) - 0.5);\n"
+"vec3 ray = reflect(incident, normalize(invsurface * tn));\n"
+"ray = (m_model * vec4(ray, 0.0)).xyz;\n"
+"vec3 spec = textureCube(s_reflectcube, ray).rgb;\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+"if (nrm.a != 0.0 && any(notEqual(vec3(ENVTINT), vec3(0.0))))\n"
+"spec = materialReflection(v_eyepos + (m_model * vec4(incident, 0.0)).xyz, ray, spec);\n"
+"#endif\n"
+//$envmapsaturation may differ from channel to channel here
+"spec *= nrm.a;\n"
+"spec = mix(surf_cube_colour(spec, vec3(ENVTINT), float(ENVCONTRAST), 0.0), surf_cube_colour(spec, vec3(ENVTINT), float(ENVCONTRAST), 1.0), vec3(ENVSAT));\n"
+"#ifndef NOFOG\n"
+"spec = fog3additive(spec);\n"
+"#endif\n"
+"gl_FragColor = vec4(spec, 1.0);\n"
+"#else\n"
+"vec3 f = vec3(REFRTINT);\n"
+"#ifdef TINTTEX\n"
+"f *= 1.3703 * texture2D(s_tint, tex_c).rgb;\n"
+"#endif\n"
+"float cov = nrm.a; // no $envmap: the alpha is coverage\n"
+"#if defined(ENVMAPPED) || defined(NOCOVER)\n"
+"cov = 1.0;\n"
+"#endif\n"
+"#ifdef ADDITIVE\n"
+"f = pow(vec3(1.0) + pow(f, vec3(2.2)) * cov, vec3(1.0 / 2.2)); // Source adds in linear light\n"
+"#else\n"
+"f = mix(vec3(1.0), f, cov);\n"
+"#endif\n"
+"#ifndef NOFOG\n"
+"f = mix(vec3(1.0), f, fog3additive(vec3(1.0)).r);\n"
+"#endif\n"
+"gl_FragColor = vec4(f * 0.5, 1.0);\n"
+"#endif\n"
+"}\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
+{QR_OPENGL, 110, "vmt/wateranim",
+"!!ver 130-450\n"
+"!!cvardf r_glsl_turbscale_reflect=1 //simpler scaler\n"
+"!!cvardf r_glsl_turbscale_refract=1 //simpler scaler\n"
+//FTESurf Patch 1019: refraction offset falls off past this many units; 0 = constant (own line: a trailing comment lands in the default)
+"!!cvarf hl2_waterrefractfalloff=512\n"
+//FTESurf Patch 1729: the map's water_lod_control pair (#CHEAPLODMAP; the engine's cvars, 0/0 without one)
+"!!cvarf r_cheapwaterstart=0\n"
+"!!cvarf r_cheapwaterend=0\n"
+"!!cvarf hl2_waterdebug=0 //P867: 1 capture untinted 2 after fog and tint 3 reflection 4 fresnel 5 fog factor 6/7 normal 8/9 the bound maps\n"
+"!!permu REFLECTCUBEMASK\n"
+"!!samps diffuse normalmap\n"
+"!!samps refract=0 //always present\n"
+"!!samps reflect=1\n"
+"!!samps =DEPTH refractdepth=2\n"
+"!!samps =REFLECTCUBEMASK reflectcube\n"
+"!!samps =ANIMBUMP bumpanim:2DArray=3\n"
+"!!samps =PARALLAX reflectdepth=4\n"
+"!!samps =FLOW upper lower\n"
+"!!permu FOG\n"
+
+"#include \"sys/defs.h\"\n"
+
+//modifier: REFLECT		(s_t2 is a reflection instead of diffusemap)
+//modifier: STRENGTH_REFL	(distortion strength - 0.1 = fairly gentle, 0.2 = big waves)
+//modifier: STRENGTH_REFL	(distortion strength - 0.1 = fairly gentle, 0.2 = big waves)
+//modifier: FRESNEL_EXP	(5=water)
+//modifier: TXSCALE1		(normal UV tiling, not animation speed)
+//modifier: MULTITEXTURE	(two more ripple layers, long and middle waves)
+//modifier: SCROLL1/SCROLL2	(signed UV units per second)
+//modifier: RIPPLEMAP		(s_t3 contains a ripplemap
+//modifier: TINT_REFR		(some colour value)
+//modifier: TINT_REFL		(some colour value)
+//modifier: ALPHA		(mix in the normal water texture over the top)
+//modifier: USEMODS		(use single-texture scrolling via tcmods - note, also forces the engine to actually use tcmod etc)
+
+//a few notes on DP compat:
+//'dpwater' makes numerous assumptions about DP internals
+//by default there is a single pass that uses the pass's normal tcmods
+//the fresnel has a user-supplied min+max rather than an exponent
+//both parts are tinted individually
+//if alpha is enabled, the regular water texture is blended over the top, again using the same crappy tcmods...
+
+//legacy crap
+"#ifndef FRESNEL\n"
+"#define FRESNEL 5.0\n"
+"#endif\n"
+"#ifndef TINT\n"
+"#define TINT 0.7,0.8,0.7\n"
+"#endif\n"
+"#ifndef STRENGTH\n"
+"#define STRENGTH 0.25\n"
+"#endif\n"
+"#ifndef TXSCALE\n"
+"#define TXSCALE 1\n"
+"#endif\n"
+
+//current values (referring to legacy defaults where needed)
+"#ifndef FRESNEL_EXP\n"
+"#define FRESNEL_EXP 5.0\n"
+"#endif\n"
+"#ifndef FRESNEL_MIN\n"
+"#define FRESNEL_MIN 0.0\n"
+"#endif\n"
+"#ifndef FRESNEL_RANGE\n"
+"#define FRESNEL_RANGE 1.0\n"
+"#endif\n"
+"#ifndef STRENGTH_REFL\n"
+"#define STRENGTH_REFL STRENGTH\n"
+"#endif\n"
+"#ifndef STRENGTH_REFR\n"
+"#define STRENGTH_REFR STRENGTH\n"
+"#endif\n"
+"#ifndef TXSCALE1\n"
+"#define TXSCALE1 TXSCALE\n"
+"#endif\n"
+"#ifndef SCROLL1\n"
+"#define SCROLL1 0.0,0.0\n"
+"#endif\n"
+"#ifndef SCROLL2\n"
+"#define SCROLL2 0.0,0.0\n"
+"#endif\n"
+"#ifndef TINT_REFR\n"
+"#define TINT_REFR TINT\n"
+"#endif\n"
+"#ifndef TINT_REFL\n"
+"#define TINT_REFL 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef FOGTINT\n"
+"#define FOGTINT 0.2,0.3,0.2\n"
+"#endif\n"
+"#ifndef FOGSTART\n"
+"#define FOGSTART 0.0\n"
+"#endif\n"
+"#ifndef FOGRANGE\n"
+"#define FOGRANGE 1024.0\n"
+"#endif\n"
+"#ifndef BUMPSCROLL\n"
+"#define BUMPSCROLL 0.0,0.0\n"
+"#endif\n"
+// Patch 990: $flowmap water (s_upper flow, s_lower noise): two ripple layers half a life apart that take turns, each
+// carried along the flow (surf_stream_places, P3044, sys/surf_water.h; the method is Alex Vlachos's, SIGGRAPH 2010).
+// FLOWPARMS = worlduvscale, normaluvscale, uvscrolldistance, bumpstrength; FLOWTIME = timescale,
+// interval seconds, noise scale. Normal and noise follow world XY; the flowmap the face's UVs.
+
+// FTESurf Patch 867: Source's AnimatedTexture on $normalmap ($bumpframe at #ANIMBUMP
+// frames a second, whole frames) samples every layer from one frame.
+// Only in vmt/wateranim (this file under !!ver 130, built by the Makefile), so every
+// other permutation keeps its version. A frame array that did not load (0 layers)
+// falls back to the shader's own normal map.
+"#ifdef ANIMBUMP\n"
+"#define BUMPSAMPLE(uv) (bumplayers > 0 ? texture2D(s_bumpanim, vec3(uv, bumplayer)) : texture2D(s_normalmap, uv))\n"
+"#else\n"
+"#define BUMPSAMPLE(uv) texture2D(s_normalmap, uv)\n"
+"#endif\n"
+
+"varying vec2 tc;\n"
+"varying vec4 tf;\n"
+"varying vec3 norm;\n"
+"varying vec3 eye;\n"
+"varying mat3 tangenttoworld;\n"
+"#ifdef FLOW\n"
+"varying vec2 wxy;\n"
+"#endif\n"
+"#ifdef SCREEN\n"
+"varying vec3 wpos; //FTESurf Patch 1020: the reflection march starts here\n"
+"#endif\n"
+
+"#ifdef VERTEX_SHADER\n"
+"void main (void)\n"
+"{\n"
+"tc = v_texcoord.st;\n"
+"tf = ftetransform();\n"
+"#ifdef FLOW\n"
+"wxy = (m_model * vec4(v_position.xyz, 1.0)).xy;\n"
+"#endif\n"
+"#ifdef SCREEN\n"
+"wpos = (m_model * vec4(v_position.xyz, 1.0)).xyz;\n"
+"#endif\n"
+"norm = normalize((m_model * vec4(v_normal, 0.0)).xyz);\n"
+"eye = (m_model * vec4(e_eyepos - v_position.xyz, 0.0)).xyz;\n"
+// VBSP negates the texture V axis when building its T attribute.
+// Undo that convention for Source tangent-space RGB normals.
+"tangenttoworld = mat3(\n"
+"normalize((m_model * vec4(v_svector, 0.0)).xyz),\n"
+"normalize((m_model * vec4(-v_tvector, 0.0)).xyz),\n"
+"norm);\n"
+"gl_Position = tf;\n"
+"}\n"
+"#endif\n"
+
+"#ifdef FRAGMENT_SHADER\n"
+"#include \"sys/fog.h\"\n"
+//surf text begin: surf_water_murk surf_water_shore surf_water_mirror surf_ripple_places surf_stream_places surf_water_bend
+"#ifndef GOT_SURF_SHORE_PART\n"
+"#define GOT_SURF_SHORE_PART\n"
+// Water: the view bends fully once the ray is this part of murky long.
+"const float SURF_SHORE_PART = 0.1;\n"
+"#endif\n"
+"#ifndef GOT_SURF_WATER_F0\n"
+"#define GOT_SURF_WATER_F0\n"
+// Water: share of light mirrored when looking straight down,
+// ((1.33 - 1) / (1.33 + 1)) squared.
+"const float SURF_WATER_F0 = 0.02006;\n"
+"#endif\n"
+"#ifndef GOT_SURF_HUGE\n"
+"#define GOT_SURF_HUGE\n"
+"const float SURF_HUGE = 1.0e9;   // longest distance\n"
+"#endif\n"
+"#ifndef GOT_SURF_TINY\n"
+"#define GOT_SURF_TINY\n"
+"const float SURF_TINY = 1.0e-6;  // smallest divisor\n"
+"#endif\n"
+"#ifndef GOT_surf_ramp\n"
+"#define GOT_surf_ramp\n"
+// 0 up to from, 1 beyond to, a straight line in between. Needs from < to.
+"float surf_ramp(float x, float from, float to)\n"
+"{\n"
+"vec3 v = clamp(vec3(x, from, to), -SURF_HUGE, SURF_HUGE);\n"
+"return clamp((v.x - v.y) / max(v.z - v.y, SURF_TINY), 0.0, 1.0);\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_water_murk\n"
+"#define GOT_surf_water_murk\n"
+"float surf_water_murk(float way, float murky)\n"
+"{\n"
+"if (murky <= 0.0)\n"
+"return 0.0;\n"
+
+// Part of the view that is still clear, squared: 3/4 covered half way,
+// and level where it reaches 1.
+"float clear = 1.0 - surf_ramp(way, 0.0, murky);\n"
+"return 1.0 - clear * clear;\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_water_shore\n"
+"#define GOT_surf_water_shore\n"
+"float surf_water_shore(float way, float murky)\n"
+"{\n"
+"if (murky <= 0.0)\n"
+"return 1.0;\n"
+
+// Soft start and soft end.
+"float t = surf_ramp(way, 0.0, murky * SURF_SHORE_PART);\n"
+"return t * t * (3.0 - 2.0 * t);\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_water_mirror\n"
+"#define GOT_surf_water_mirror\n"
+"float surf_water_mirror(vec3 to_surface, vec3 n)\n"
+"{\n"
+// abs: the normal may point to either side.
+"float x = 1.0 - min(abs(dot(to_surface, n)), 1.0);\n"
+"float x2 = x * x;\n"
+"return SURF_WATER_F0 + (1.0 - SURF_WATER_F0) * x2 * x2 * x;\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surfw_broad_turn\n"
+"#define GOT_surfw_broad_turn\n"
+// Extra ripple layers: turn and size in one pair (size * cos, size * sin).
+// Broad waves are 3.2 times as long as those at uv, turned by -28 degrees.
+"const vec2 surfw_broad_turn = vec2(0.2739, -0.1433);\n"
+"#endif\n"
+"#ifndef GOT_surfw_middle_turn\n"
+"#define GOT_surfw_middle_turn\n"
+// Middle waves are 1.7 times as long, turned by 36 degrees.
+"const vec2 surfw_middle_turn = vec2(0.4706, 0.3397);\n"
+"#endif\n"
+"#ifndef GOT_surfw_lives\n"
+"#define GOT_surfw_lives\n"
+// Stream: the parts of the picture shown repeat after this many lives.
+// Keep it a power of two, so that the wrap is exact.
+"const float surfw_lives = 64.0;\n"
+"#endif\n"
+"#ifndef GOT_surfw_part_step\n"
+"#define GOT_surfw_part_step\n"
+// Stream: way from the part shown by one copy to that of the next copy.
+"const vec2 surfw_part_step = vec2(0.7549, 0.5698);\n"
+"#endif\n"
+"#ifndef GOT_surfw_least_way\n"
+"#define GOT_surfw_least_way\n"
+// Water: smallest way that is used as a divisor, in map units.
+"const float surfw_least_way = 0.001;\n"
+"#endif\n"
+"#ifndef GOT_surfw_turn\n"
+"#define GOT_surfw_turn\n"
+// Turns and sizes p in one go.
+"vec2 surfw_turn(vec2 p, vec2 t)\n"
+"{\n"
+"return vec2(t.x * p.x - t.y * p.y, t.y * p.x + t.x * p.y);\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_ripple_places\n"
+"#define GOT_surf_ripple_places\n"
+"void surf_ripple_places(vec2 uv, vec2 move1, vec2 move2, out vec2 broad, out vec2 middle)\n"
+"{\n"
+// The grids of the three layers lie about 30 degrees apart, and the
+// sizes are chosen so that they do not meet again nearby.
+// The movement comes after the turn: a move by 1 is a whole picture.
+// A layer that has moved forward is read further back, hence the minus.
+"broad = surfw_turn(uv, surfw_broad_turn) - move1;\n"
+"middle = surfw_turn(uv, surfw_middle_turn) - move2;\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surfw_new_part\n"
+"#define GOT_surfw_new_part\n"
+// Start place in the picture for the copy with this number.
+"vec2 surfw_new_part(float number)\n"
+"{\n"
+"return fract(mod(number, 2.0 * surfw_lives) * surfw_part_step);\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_stream_places\n"
+"#define GOT_surf_stream_places\n"
+"void surf_stream_places(vec2 uv, vec2 push, float beat, out vec2 a, out vec2 b, out float share)\n"
+"{\n"
+"float life = floor(beat);\n"
+"float age_a = beat - life;\n"
+
+// Copy b starts again when copy a is in the middle of its life.
+"float later = step(0.5, age_a);\n"
+"float age_b = age_a + 0.5 - later;\n"
+
+// Copies are numbered in the order of their start: a even, b odd.
+"float number = 2.0 * mod(life, surfw_lives);\n"
+"a = uv + push * age_a + surfw_new_part(number);\n"
+"b = uv + push * age_b + surfw_new_part(number + 2.0 * later - 1.0);\n"
+
+// 1 when a starts again, 0 when b starts again, straight in between.
+"share = abs(2.0 * age_a - 1.0);\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_water_bend\n"
+"#define GOT_surf_water_bend\n"
+"float surf_water_bend(float way, float murky)\n"
+"{\n"
+// Not set: full strength everywhere.
+"if (murky <= 0.0)\n"
+"return 1.0;\n"
+"return clamp(way / max(murky, surfw_least_way), 0.0, 1.0);\n"
+"}\n"
+"#endif\n"
+//surf text end
+"uniform float cvar_hl2_waterdebug;\n"
+"uniform float cvar_hl2_waterrefractfalloff;\n"
+"#ifdef CHEAPLODMAP\n"
+"uniform float cvar_r_cheapwaterstart; //FTESurf Patch 1729\n"
+"uniform float cvar_r_cheapwaterend;\n"
+"#endif\n"
+
+"#ifdef DEPTH\n"
+// The depth capture uses the same non-oblique projection as the surface.
+// Use the matrix, not assumed near/far cvars (including infinite far planes).
+"float eyeDepth(float z)\n"
+"{\n"
+"float ndc = z * 2.0 - 1.0;\n"
+"return abs(m_projection[3][2] / max(ndc * m_projection[2][3] - m_projection[2][2], 0.000001));\n"
+"}\n"
+
+"float waterDepth(vec2 uv, float surfaceDepthAtUV)\n"
+"{\n"
+"return max(0.0, eyeDepth(texture2D(s_refractdepth, uv).r) - surfaceDepthAtUV);\n"
+"}\n"
+
+"#ifdef FTE_MATERIAL_RAYS\n"
+// Depth is nearest-filtered. Testing one texel against a subpixel hit
+// alternates between the capture and atlas in stripes on a sloping floor.
+// Interpolate window depth (affine on a plane), rejecting silhouettes.
+"float hitConfidence(vec2 uv, float distanceZ)\n"
+"{\n"
+"ivec2 size = textureSize(s_refractdepth, 0);\n"
+"vec2 px = uv * vec2(size) - 0.5;\n"
+"ivec2 p = ivec2(floor(px));\n"
+"if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p+1, size)))\n"
+"return 0.0;\n"
+"vec4 z = vec4(texelFetch(s_refractdepth, p, 0).r,\n"
+"texelFetch(s_refractdepth, p+ivec2(1,0), 0).r,\n"
+"texelFetch(s_refractdepth, p+ivec2(0,1), 0).r,\n"
+"texelFetch(s_refractdepth, p+1, 0).r);\n"
+"float farZ = max(max(z.x,z.y),max(z.z,z.w));\n"
+"float nearZ = min(min(z.x,z.y),min(z.z,z.w));\n"
+"if (farZ >= 1.0 || eyeDepth(farZ) - eyeDepth(nearZ) > max(2.0, 0.06 * distanceZ))\n"
+"return 0.0;\n"
+"vec2 row = mix(z.xz, z.yw, fract(px.x));\n"
+"float err = abs(eyeDepth(mix(row.x, row.y, fract(px.y))) - distanceZ);\n"
+"return 1.0 - smoothstep(0.25, 1.0, err / max(0.5, 0.003 * distanceZ));\n"
+"}\n"
+"#endif\n"
+"#endif\n"
+
+"void main (void)\n"
+"{\n"
+"vec2 stc; //screen tex coords\n"
+"vec2 ntc; //normalmap/diffuse tex coords\n"
+"vec3 n, refr, refl;\n"
+"float fres;\n"
+"float depth = 0.0;\n"
+"stc = (1.0 + (tf.xy / tf.w)) * 0.5;\n"
+"#if defined(FTE_CAPTUREFIX) && !defined(SCREEN)\n"
+// FTESurf Patch 1245: a reused capture (r_capturehalfrate) saw this point at m_capturefix * tf
+// (identity when fresh; a point behind that camera keeps this frame's). The ripple map is this frame's.
+"vec2 rstc = stc;\n"
+"vec4 ctf = m_capturefix * tf;\n"
+"bool cseen = ctf.w > 0.5; // P1475: that camera saw this point (else ctf falls back to this frame's)\n"
+"if (ctf.w > 0.5)\n"
+"stc = (1.0 + (ctf.xy / ctf.w)) * 0.5;\n"
+"else\n"
+"ctf = tf;\n"
+"#else\n"
+"#define rstc stc\n"
+"#endif\n"
+"#if defined(FTE_CAPTUREFIX2) && !defined(SCREEN)\n"
+// FTESurf Patch 1474: the reflection may be from another frame than the refraction (r_capturestagger)
+"vec4 ltf = m_capturefixrefl * tf;\n"
+"vec2 lstc = ltf.w > 0.5 ? (1.0 + ltf.xy / ltf.w) * 0.5 : rstc;\n"
+"#else\n"
+"#define lstc stc\n"
+"#endif\n"
+"#if defined(FTE_CAPTUREPARALLAX) && !defined(SCREEN)\n"
+// FTESurf Patch 1475: a reused capture also moves by the eye's travel since it rendered (m_captureshift, in its
+// clip space), scaled by surface depth over its content's depth there: c = t + s * t.w / (d - s.w). One step;
+// content nearer than the surface (above-water geometry in the refraction's depth) is taken as at the surface.
+"vec2 pstc = stc; // before the shift: P877's depth gradient wants a smooth coordinate\n"
+"#ifdef DEPTH\n"
+"if (cseen && any(notEqual(m_captureshift, vec4(0.0))))\n"
+"{\n"
+"float pden = max(eyeDepth(texture2D(s_refractdepth, stc).r) - m_captureshift.w, ctf.w);\n"
+"if (pden > 1.0)\n"
+"{\n"
+"vec4 pc = ctf + m_captureshift * (ctf.w / pden);\n"
+"stc = (1.0 + pc.xy / pc.w) * 0.5;\n"
+"}\n"
+"}\n"
+"#endif\n"
+"#ifdef PARALLAX\n"
+"if (ltf.w > 0.5 && any(notEqual(m_captureshiftrefl, vec4(0.0))))\n"
+"{\n"
+"float lz = texture2D(s_reflectdepth, lstc).r; // 1: nothing drawn there, or sky -- far, no shift\n"
+"vec4 lc = m_capturedepthrefl * vec4(lstc * 2.0 - 1.0, lz * 2.0 - 1.0, 1.0);\n"
+"if (lz < 0.99999 && lc.w > 1e-6) // w <= 0: decoded behind that camera (a turned sample off its edge)\n"
+"{\n"
+"float pden = max(-lc.z / lc.w - m_captureshiftrefl.w, ltf.w);\n"
+"if (pden > 1.0)\n"
+"{\n"
+"vec4 pc = ltf + m_captureshiftrefl * (ltf.w / pden);\n"
+"lstc = (1.0 + pc.xy / pc.w) * 0.5;\n"
+"}\n"
+"}\n"
+"}\n"
+"#endif\n"
+"#else\n"
+"#define pstc stc\n"
+"#endif\n"
+"#ifdef ANIMBUMP\n"
+"int bumplayers = textureSize(s_bumpanim, 0).z;\n"
+"float bumplayer = bumplayers > 0 ? floor(mod(e_time * float(ANIMBUMP), float(bumplayers))) : 0.0;\n"
+"#endif\n"
+
+"vec2 btc = tc * float(TXSCALE1);\n"
+// $bumptransform's TextureScroll moves the primary layer only.
+"ntc = btc + e_time * vec2(BUMPSCROLL);\n"
+// Decode RGB normally, without the old +4/256 Z/XY bias. A neutral normal must remain surface-normal.
+"#ifdef FLOW\n"
+"vec4 fl = vec4(FLOWPARMS); // bare #FLOW gates the samplers: a 0 first value would not\n"
+"vec3 ft = vec3(FLOWTIME);\n"
+"vec2 flow = texture2D(s_upper, tc * fl.x).rg * 2.0 - 1.0;\n"
+"vec2 nuv = vec2(wxy.x, -wxy.y) / fl.y;\n"
+"float ti = (e_time * ft.x + texture2D(s_lower, vec2(wxy.x, -wxy.y) * ft.z).g) / (ft.y * 2.0);\n"
+"vec2 streama, streamb;\n"
+"float streamshare;\n"
+"surf_stream_places(nuv, fl.z * flow, ti, streama, streamb, streamshare);\n"
+"vec4 nsample = mix(BUMPSAMPLE(streama), BUMPSAMPLE(streamb), streamshare);\n"
+"#else\n"
+"vec4 nsample = BUMPSAMPLE(ntc);\n"
+"#endif\n"
+"#ifdef MULTITEXTURE\n"
+// Two more layers of the same ripples; the alpha averages with them.  The material's scroll moves the place that is read.
+"vec2 broad, middle;\n"
+"surf_ripple_places(btc, -e_time * vec2(SCROLL1), -e_time * vec2(SCROLL2), broad, middle);\n"
+"nsample = (nsample + BUMPSAMPLE(broad) + BUMPSAMPLE(middle)) / 3.0;\n"
+"#endif\n"
+"n = nsample.xyz * 2.0 - 1.0;\n"
+"#ifdef FLOW\n"
+"n.xy *= fl.w;\n"
+"#endif\n"
+
+"#ifdef RIPPLEMAP\n"
+"n += texture2D(s_ripplemap, rstc).rgb*3.0;\n"
+"#endif\n"
+"n = normalize(n);\n"
+
+// Fresnel and cube lookup must use the SAME world-space normal/view.
+"vec3 worldnormal = normalize(tangenttoworld * n);\n"
+"vec3 viewdir = normalize(eye);\n"
+"fres = pow(1.0-clamp(dot(worldnormal, viewdir), 0.0, 1.0), float(FRESNEL_EXP)) * float(FRESNEL_RANGE) + float(FRESNEL_MIN);\n"
+
+"#ifdef DEPTH\n"
+"float surfaceDepth = eyeDepth(gl_FragCoord.z);\n"
+"#if defined(FTE_CAPTUREFIX) && !defined(SCREEN)\n"
+"surfaceDepth *= ctf.w / tf.w; // along the capture's forward, as s_refractdepth is (exactly 1 when fresh)\n"
+"#ifdef FTE_CAPTUREPARALLAX\n"
+"if (cseen)\n"
+"surfaceDepth = max(surfaceDepth + m_captureshift.w, 1.0); // P1475: and from where it rendered (0 fresh)\n"
+"#endif\n"
+"#endif\n"
+// P877: 1/depth is affine across the plane in screen space, so this gives the surface's depth
+// on the refracted sample's own ray, where its fog belongs.
+"float invs = 1.0 / surfaceDepth;\n"
+"vec2 dstc = vec2(dFdx(pstc.x), dFdy(pstc.y));\n"
+"vec2 invgrad = vec2(dFdx(invs), dFdy(invs)) * dstc / max(dstc * dstc, vec2(1e-12));\n"
+"depth = waterDepth(stc, surfaceDepth);\n"
+// An underside drawn with this shader (Patch 233's stand-in for a missing $bottommaterial, or water
+// with none) sits on a downward plane, as 96,033 bottom faces and 7,346 such undersides do (census).
+"bool topside = norm.z > -0.5; // not a sign test: overhanging or pitched faces round both ways\n"
+"#endif\n"
+// The normal map's alpha weakens the bending, and so does shallow water seen from above, unless the
+// material has a $basetexture (surf_water_bend, P3044, sys/surf_water.h).
+"#if defined(DEPTH) && !defined(UNDERWATER) && !defined(BASETEX) && !defined(BLURREFRACT)\n"
+"float distortion = (topside ? surf_water_bend(depth, float(FOGRANGE)) : 1.0) * nsample.a;\n"
+"#else\n"
+"float distortion = nsample.a;\n"
+"#endif\n"
+"#ifdef CHEAPLOD\n"
+//FTESurf Patch 1729: far water is cheap, from the fog colour to the cubemap by the angle, laid over the
+//refraction from the start to the end distance; past the end it is all there is, and the capture may not exist
+//(GLBE_WaterLodCheap uses the same test). Here: after the depth block's derivatives, before the refraction colour is read
+//(the depth reads above are discarded past the end).
+"#ifdef CHEAPLODMAP\n"
+"float lods = cvar_r_cheapwaterstart, lode = max(cvar_r_cheapwaterend, cvar_r_cheapwaterstart);\n"
+"#else\n"
+"float lods = float(LODSTART), lode = max(float(LODEND), float(LODSTART));\n"
+"#endif\n"
+"float lodd = length(eye);\n"
+"float lodf = lode > 0.0 ? clamp((lodd - lods) / max(lode - lods, 0.001), 0.0, 1.0) : 0.0;\n"
+"vec3 cheap = vec3(FOGTINT);\n"
+"#ifdef REFLECTCUBEMASK\n"
+"#ifdef NOFRESNEL\n"
+"float cheapf = float(REFLECTBLEND);\n"
+"#else\n"
+"float cheapf = surf_water_mirror(-viewdir, worldnormal);\n"
+"#endif\n"
+"vec3 cheapRay = reflect(-viewdir, worldnormal);\n"
+"vec3 cheapEnv = textureCube(s_reflectcube, cheapRay).rgb;\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+"if (lodf > 0.0)\n"
+"cheapEnv = materialReflection(v_eyepos - eye, cheapRay, cheapEnv);\n"
+"#endif\n"
+"cheap = mix(cheap, cheapEnv * vec3(TINT_REFL), cheapf);\n"
+"#endif\n"
+"if (lode > 0.0 && lodd >= lode)\n"
+"{\n"
+"gl_FragColor = vec4(fog3(cheap), 1.0);\n"
+"return;\n"
+"}\n"
+"#endif\n"
+
+
+//refraction image (and water fog, if possible)
+// FTESurf Patch 1019: the offset is constant on screen; past hl2_waterrefractfalloff units it is held to
+// a fixed size on the plane instead. At bhop_ceaseless save 25 (1900 units, $refractamount 1) the constant one
+// drew 16+ pixels of noise where Lex's Momentum shot is calm (fine-line energy 19.5 -> 14.1, Momentum 12.9).
+"float rfall = cvar_hl2_waterrefractfalloff > 0.0 ? min(1.0, cvar_hl2_waterrefractfalloff / max(tf.w, 1.0)) : 1.0;\n"
+"vec2 refractUV = stc + n.st * float(STRENGTH_REFR) * float(r_glsl_turbscale_refract) * distortion * rfall;\n"
+"#ifdef DEPTH\n"
+// Reject foreground/above-water distortion instead of pulling pillars
+// across the shoreline: keep a sample only if it lies beyond the plane on its
+// own ray. invr <= 0 is a ray that never meets the plane (above the horizon).
+"vec2 rc = clamp(refractUV, 0.0, 1.0);\n"
+"float invr = invs + dot(rc - stc, invgrad);\n"
+"if (any(lessThan(refractUV, vec2(0.0))) || any(greaterThan(refractUV, vec2(1.0))) ||\n"
+"invr <= 0.0 || eyeDepth(texture2D(s_refractdepth, rc).r) * invr <= 1.0)\n"
+"{\n"
+"refractUV = stc;\n"
+"rc = stc;\n"
+"invr = invs;\n"
+"}\n"
+"depth = waterDepth(rc, 1.0 / invr);\n"
+"#endif\n"
+"refr = texture2D(s_refract, clamp(refractUV, 0.0, 1.0)).rgb;\n"
+"#if defined(FTE_MATERIAL_RAYS) && defined(DEPTH)\n"
+// From the actual interface (not last frame's projected capture UV).
+// Orient the smooth plane toward the eye and reject ripple normals that
+// would send a transmitted ray back out of the water or vice versa.
+"vec3 surface = v_eyepos - eye;\n"
+"vec3 plane = faceforward(normalize(norm), -viewdir, norm);\n"
+"vec3 wave = faceforward(worldnormal, -viewdir, worldnormal);\n"
+"if (dot(plane, wave) <= 0.0)\n"
+"wave = plane;\n"
+"#ifdef UNDERWATER\n"
+"bool entering = false;\n"
+"#else\n"
+"bool entering = topside;\n"
+"#endif\n"
+"float amount = clamp(float(STRENGTH_REFR) * float(r_glsl_turbscale_refract), 0.0, 1.0);\n"
+"vec3 refrNormal = normalize(mix(plane, wave, amount * distortion * rfall));\n"
+"vec3 transmitted = refract(-viewdir, refrNormal, mix(1.0, entering ? 0.75 : 1.333333, amount));\n"
+"bool totalReflection = dot(transmitted, transmitted) < 1e-8;\n"
+"if (!totalReflection && dot(transmitted, plane) < 0.0)\n"
+"{\n"
+"vec4 through = traceTransmission(surface, transmitted, entering);\n"
+"if (through.a > 0.0)\n"
+"{\n"
+"refr = through.rgb;\n"
+"depth = through.a;\n"
+// The atlas cannot reproduce e.g. WorldVertexTransition, decals or
+// moving lights. Reuse the capture's shading only at the *traced*
+// point, and only if the capture actually sees that depth.
+"vec4 hit = m_projection * (m_view * vec4(surface + transmitted * depth, 1.0));\n"
+"#if defined(FTE_CAPTUREFIX) && !defined(SCREEN)\n"
+"hit = m_capturefix * hit;\n"
+"#ifdef FTE_CAPTUREPARALLAX\n"
+"hit += m_captureshift;\n"
+"#endif\n"
+"#endif\n"
+"if (hit.w > 1.0 && all(lessThan(abs(hit.xy), vec2(hit.w))))\n"
+"{\n"
+"vec2 uv = hit.xy / hit.w * 0.5 + 0.5;\n"
+"float confidence = hitConfidence(uv, hit.w);\n"
+"refr = mix(refr, textureLod(s_refract, uv, 0.0).rgb, confidence);\n"
+"}\n"
+"}\n"
+"}\n"
+"#endif\n"
+"vec3 dbg_refr = refr;\n"
+"#if defined(DEPTH) && !defined(UNDERWATER)\n"
+"float fogw = topside ? surf_water_murk(depth, float(FOGRANGE)) : 1.0; // P3044, sys/surf_surfaces.h\n"
+"#else\n"
+"float fogw = 1.0; // no depth below water, so the farthest value\n"
+"#endif\n"
+// Only the blurred refraction is tinted ($blurrefract defaults 0).
+"#ifdef BLURREFRACT\n"
+"refr *= vec3(TINT_REFR);\n"
+"#endif\n"
+"#if defined(DEPTH) && !defined(NO_WATERFOG) && !defined(UNDERWATER)\n"
+// The water's own colour covers what lies below, more with every bit of depth.  In display values: on boreas
+// save 8 linear light was 39/255 off Momentum's shot, this 12 (P877).  With the eye under water the capture is
+// water-fogged already, so nothing is added there.
+"if (topside)\n"
+"refr = mix(refr, vec3(FOGTINT), fogw);\n"
+"#endif\n"
+"#if !defined(BASETEX) && defined(DEPTH) && !defined(UNDERWATER)\n"
+// Very shallow water shows no reflection, or the waterline would stand out.
+"if (topside)\n"
+"fres *= surf_water_shore(depth, float(FOGRANGE));\n"
+"#endif\n"
+"vec3 dbg_fogged = refr;\n"
+"#if defined(FTE_MATERIAL_RAYS) && defined(DEPTH)\n"
+"float ripple = clamp(float(STRENGTH_REFL) * float(r_glsl_turbscale_reflect) * distortion, 0.0, 1.0);\n"
+"vec3 reflected = reflect(-viewdir, normalize(mix(plane, wave, ripple)));\n"
+"if (dot(reflected, plane) <= 0.0)\n"
+"reflected = reflect(-viewdir, plane);\n"
+"if (totalReflection)\n"
+"fres = 1.0;\n"
+"vec4 live = vec4(0.0);\n"
+"if (fres > 0.0 || cvar_hl2_waterdebug == 3.0)\n"
+"live = traceReflection(surface, reflected);\n"
+"#endif\n"
+
+"#ifdef LQWATER\n"
+"#ifdef REFLECTCUBEMASK\n"
+"refl = textureCube(s_reflectcube, reflect(-viewdir, worldnormal)).rgb * vec3(TINT_REFL);\n"
+"#else\n"
+"refl = vec3(FOGTINT);\n"
+"#endif\n"
+//Baked reflection is only an approximation. Preserve water body colour
+//at the horizon; full Fresnel replacement is reserved for live reflection.
+"fres *= 0.65;\n"
+"#elif defined(SCREEN) && defined(DEPTH)\n"
+// FTESurf Patch 1020: no reflection render -- find the reflection in the view's own copy.
+// FTESurf Patch 2654: the ray is the one mode 2's mirror view has at this pixel's rippled coordinate (lstc - n*...),
+// not a bounce off the bumped normal, so both modes ripple alike. The view ray and 1/distance are affine on screen
+// across the plane. (uv, 1/distance) along the ray is a straight segment on screen, out to infinity: walk it in even
+// pixels to the screen's edge, bisect the first step behind something, and go on when that was only a foreground
+// object. Sky needs no hit. Off screen, use the baked cubemap or fog colour.
+// A step is at least 4 pixels, and water under 2% reflective (looked down into) is not walked at all.
+"{\n"
+"vec3 up = normalize(norm);\n"
+"vec2 off = clamp(stc - n.st * float(STRENGTH_REFL) * float(r_glsl_turbscale_reflect) * distortion, 0.0, 1.0) - stc;\n"
+"vec3 vray = -eye * invs; // eye to surface, forward distance 1\n"
+"vec2 rk = off * dstc / max(dstc * dstc, vec2(1e-12));\n"
+"vec3 rturn = dFdx(vray) * rk.x + dFdy(vray) * rk.y;\n"
+"float drop = -dot(off, invgrad);\n"
+"float keep = drop > 0.75 * invs ? 0.75 * invs / drop : 1.0; // never over the plane's horizon\n"
+"vray += rturn * keep;\n"
+"vec3 rd = reflect(vray, up);\n"
+"vec4 c0 = m_projection * (m_view * vec4(wpos + eye + vray / (invs - drop * keep), 1.0));\n"
+"vec4 c1 = m_projection * (m_view * vec4(rd, 0.0));\n"
+"bool away = c1.w > 1e-4;\n"
+"if (!away) // towards the eye: stop a unit before its plane\n"
+"c1 = c0 + c1 * ((c0.w - 1.0) / max(-c1.w, 1e-4));\n"
+"vec3 ra = vec3(c0.xy / c0.w * 0.5 + 0.5, 1.0 / c0.w);\n"
+"vec3 rb = vec3(c1.xy / c1.w * 0.5 + 0.5, away ? 0.0 : 1.0 / c1.w) - ra;\n"
+"vec2 rlim = (step(vec2(0.0), rb.xy) - ra.xy) / (abs(rb.xy) + 1e-9) * sign(rb.xy);\n"
+"float smax = 1.0;\n"
+"if (rb.x != 0.0) smax = min(smax, rlim.x);\n"
+"if (rb.y != 0.0) smax = min(smax, rlim.y);\n"
+"float slast = 0.0, conf = 0.0;\n"
+"vec2 huv = stc;\n"
+"bool behind = false;\n"
+"vec2 rpix = rb.xy * smax / max(abs(dstc), vec2(1e-6));\n"
+"float rsteps = clamp(ceil(length(rpix) / 4.0), 4.0, 32.0);\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+"if (live.a == 0.0)\n"
+"#endif\n"
+"if (smax > 0.0 && fres > 0.02)\n"
+"for (int ri = 1; ri <= 32; ri++)\n"
+"{\n"
+"if (float(ri) > rsteps)\n"
+"break;\n"
+"float sn = smax * float(ri) / rsteps;\n"
+"vec3 rp = ra + rb * sn;\n"
+"bool bh = rp.z * eyeDepth(texture2D(s_refractdepth, rp.xy).r) < 0.999;\n"
+"if (bh && !behind)\n"
+"{\n"
+"float lo = slast, hi = sn;\n"
+"for (int rj = 0; rj < 5; rj++)\n"
+"{\n"
+"float mid = (lo + hi) * 0.5;\n"
+"vec3 mp = ra + rb * mid;\n"
+"if (mp.z * eyeDepth(texture2D(s_refractdepth, mp.xy).r) < 0.999)\n"
+"hi = mid;\n"
+"else\n"
+"lo = mid;\n"
+"}\n"
+"rp = ra + rb * hi;\n"
+"float hz = texture2D(s_refractdepth, rp.xy).r;\n"
+"float rw = 1.0 / max(rp.z, 1e-6);\n"
+"if (hz >= 0.99999 || rw - eyeDepth(hz) < 16.0 + 0.05 * rw)\n"
+"{\n"
+"huv = rp.xy;\n"
+"conf = 1.0;\n"
+"break;\n"
+"}\n"
+"}\n"
+"behind = bh;\n"
+"slast = sn;\n"
+"}\n"
+"vec2 hedge = min(huv, 1.0 - huv);\n"
+"conf *= clamp(min(hedge.x, hedge.y) * 16.0, 0.0, 1.0) * clamp((fres - 0.02) * 50.0, 0.0, 1.0);\n"
+"vec3 miss = vec3(FOGTINT);\n"
+"#ifdef REFLECTCUBEMASK\n"
+// A map without baked cubemaps binds a black one: all of its smallest mip is 0.
+"if (conf < 1.0 && dot(textureCube(s_reflectcube, vec3(0.0, 0.0, 1.0), 16.0).rgb + textureCube(s_reflectcube, vec3(1.0, 0.0, 0.0), 16.0).rgb +\n"
+"textureCube(s_reflectcube, vec3(0.0, -1.0, 0.0), 16.0).rgb, vec3(1.0)) > 0.0)\n"
+"miss = textureCube(s_reflectcube, rd).rgb;\n"
+"#endif\n"
+"refl = mix(miss, texture2D(s_refract, huv).rgb, conf) * vec3(TINT_REFL);\n"
+"}\n"
+"#else\n"
+"refl = texture2D(s_reflect, clamp(lstc - n.st * float(STRENGTH_REFL) * float(r_glsl_turbscale_reflect) * distortion, 0.0, 1.0)).rgb * vec3(TINT_REFL);\n"
+"#endif\n"
+
+"#if defined(FTE_MATERIAL_RAYS) && defined(DEPTH)\n"
+// Choose one source. The existing SSR / planar / cheap path owns misses.
+"if (live.a > 0.0)\n"
+"refl = live.rgb * vec3(TINT_REFL);\n"
+"#endif\n"
+"if (cvar_hl2_waterdebug > 0.5)\n"
+"{\n"
+"int dm = int(cvar_hl2_waterdebug + 0.5);\n"
+"vec3 o = dbg_refr;\n"
+"if (dm == 2) o = dbg_fogged;\n"
+"else if (dm == 3) o = refl;\n"
+"else if (dm == 4) o = vec3(fres);\n"
+"else if (dm == 5) o = vec3(fogw);\n"
+"else if (dm == 6) o = n * 0.5 + 0.5;\n"
+"else if (dm == 7) o = worldnormal * 0.5 + 0.5;\n"
+"else if (dm == 8) o = texture2D(s_normalmap, gl_FragCoord.xy / 256.0).rgb;\n"
+"#ifdef ANIMBUMP\n"
+"else if (dm == 9) o = texture2D(s_bumpanim, vec3(gl_FragCoord.xy / 256.0, bumplayer)).rgb;\n"
+"#endif\n"
+"gl_FragColor = vec4(o, 1.0);\n"
+"return;\n"
+"}\n"
+
+//interplate by fresnel
+"refr = mix(refr, refl, fres);\n"
+
+"#ifdef ALPHA\n"
+"vec4 ts = texture2D(s_diffuse, ntc);\n"
+"vec4 surf = fog4blend(vec4(ts.rgb, float(ALPHA)*ts.a));\n"
+"refr = mix(refr, surf.rgb, surf.a);\n"
+"#else\n"
+"refr = fog3(refr); \n"
+"#endif\n"
+
+"#ifdef CHEAPLOD\n"
+"refr = mix(refr, fog3(cheap), lodf); //over the finished pass, base layer included\n"
+"#endif\n"
+//done
+"gl_FragColor = vec4(refr, 1.0);\n"
+"}\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
+{QR_OPENGL, 110, "vmt/waterbudgetanim",
+"!!ver 130-450\n"
+"!!permu FOG\n"
+"!!permu BUMP\n"
+"!!permu REFLECTCUBEMASK\n"
+"!!samps =BUMP normalmap\n"
+"!!samps =REFLECTCUBEMASK reflectcube\n"
+"!!samps =CHEAPANIM bumpanim:2DArray=0\n"
+
+"#include \"sys/defs.h\"\n"
+
+// Capture-free approximation: no scene/depth samplers, no screen-space warp.
+// FTESurf Patch 879: CHEAPOPAQUE ($forcecheap) moves as Source's cheap water does: P867's AnimatedTexture
+// frames in vmt/waterbudgetanim (this file under GLSL 130, built by the Makefile; a frame array that did not
+// load falls back to the normal map) and $scroll1/$scroll2, but no $bumptransform scroll: only the
+// expensive water moves by that.
+"#ifdef CHEAPANIM\n"
+"#define CHEAPBUMP(uv) (bumplayers > 0 ? texture2D(s_bumpanim, vec3(uv, bumplayer)) : texture2D(s_normalmap, uv))\n"
+"#else\n"
+"#define CHEAPBUMP(uv) texture2D(s_normalmap, uv)\n"
+"#endif\n"
+"#ifndef FOGTINT\n"
+"#define FOGTINT 0.1,0.2,0.3\n"
+"#endif\n"
+"#ifndef TINT_REFL\n"
+"#define TINT_REFL 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef TXSCALE1\n"
+"#define TXSCALE1 1.0\n"
+"#endif\n"
+"#ifndef SCROLL1\n"
+"#define SCROLL1 0.0,0.0\n"
+"#endif\n"
+"#ifndef SCROLL2\n"
+"#define SCROLL2 0.0,0.0\n"
+"#endif\n"
+"#ifndef ALPHA\n"
+"#define ALPHA 0.65\n"
+"#endif\n"
+
+"varying vec2 tc;\n"
+"varying vec3 eye;\n"
+"varying vec3 geometricnormal;\n"
+"#ifdef BUMP\n"
+"varying mat3 tangenttoworld;\n"
+"#endif\n"
+
+"#ifdef VERTEX_SHADER\n"
+"void main ()\n"
+"{\n"
+"gl_Position = ftetransform();\n"
+"tc = v_texcoord.st;\n"
+"eye = (m_model * vec4(e_eyepos - v_position.xyz, 0.0)).xyz;\n"
+"geometricnormal = normalize((m_model * vec4(v_normal, 0.0)).xyz);\n"
+"#ifdef BUMP\n"
+// FTE stores the opposite Source T direction; preserve normal-map handedness.
+"tangenttoworld = mat3(\n"
+"normalize((m_model * vec4(v_svector, 0.0)).xyz),\n"
+"-normalize((m_model * vec4(v_tvector, 0.0)).xyz),\n"
+"geometricnormal);\n"
+"#endif\n"
+"}\n"
+"#endif\n"
+
+"#ifdef FRAGMENT_SHADER\n"
+"#include \"sys/fog.h\"\n"
+//surf text begin: surf_water_mirror surf_ripple_places
+"#ifndef GOT_SURF_WATER_F0\n"
+"#define GOT_SURF_WATER_F0\n"
+// Water: share of light mirrored when looking straight down,
+// ((1.33 - 1) / (1.33 + 1)) squared.
+"const float SURF_WATER_F0 = 0.02006;\n"
+"#endif\n"
+"#ifndef GOT_surf_water_mirror\n"
+"#define GOT_surf_water_mirror\n"
+"float surf_water_mirror(vec3 to_surface, vec3 n)\n"
+"{\n"
+// abs: the normal may point to either side.
+"float x = 1.0 - min(abs(dot(to_surface, n)), 1.0);\n"
+"float x2 = x * x;\n"
+"return SURF_WATER_F0 + (1.0 - SURF_WATER_F0) * x2 * x2 * x;\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surfw_broad_turn\n"
+"#define GOT_surfw_broad_turn\n"
+// Extra ripple layers: turn and size in one pair (size * cos, size * sin).
+// Broad waves are 3.2 times as long as those at uv, turned by -28 degrees.
+"const vec2 surfw_broad_turn = vec2(0.2739, -0.1433);\n"
+"#endif\n"
+"#ifndef GOT_surfw_middle_turn\n"
+"#define GOT_surfw_middle_turn\n"
+// Middle waves are 1.7 times as long, turned by 36 degrees.
+"const vec2 surfw_middle_turn = vec2(0.4706, 0.3397);\n"
+"#endif\n"
+"#ifndef GOT_surfw_turn\n"
+"#define GOT_surfw_turn\n"
+// Turns and sizes p in one go.
+"vec2 surfw_turn(vec2 p, vec2 t)\n"
+"{\n"
+"return vec2(t.x * p.x - t.y * p.y, t.y * p.x + t.x * p.y);\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_ripple_places\n"
+"#define GOT_surf_ripple_places\n"
+"void surf_ripple_places(vec2 uv, vec2 move1, vec2 move2, out vec2 broad, out vec2 middle)\n"
+"{\n"
+// The grids of the three layers lie about 30 degrees apart, and the
+// sizes are chosen so that they do not meet again nearby.
+// The movement comes after the turn: a move by 1 is a whole picture.
+// A layer that has moved forward is read further back, hence the minus.
+"broad = surfw_turn(uv, surfw_broad_turn) - move1;\n"
+"middle = surfw_turn(uv, surfw_middle_turn) - move2;\n"
+"}\n"
+"#endif\n"
+//surf text end
+"void main ()\n"
+"{\n"
+"vec3 normal = normalize(geometricnormal);\n"
+"#ifdef BUMP\n"
+"vec2 ntc = tc * float(TXSCALE1);\n"
+"#ifdef CHEAPANIM\n"
+"int bumplayers = textureSize(s_bumpanim, 0).z;\n"
+"float bumplayer = bumplayers > 0 ? floor(mod(e_time * float(CHEAPANIM), float(bumplayers))) : 0.0;\n"
+"#endif\n"
+"vec3 n = CHEAPBUMP(ntc).xyz * 2.0 - 1.0;\n"
+"#ifdef MULTITEXTURE\n"
+"vec2 broad, middle; //P3044, sys/surf_water.h; the material's scroll moves the place that is read\n"
+"surf_ripple_places(ntc, -e_time * vec2(SCROLL1), -e_time * vec2(SCROLL2), broad, middle);\n"
+"vec3 n1 = CHEAPBUMP(broad).xyz * 2.0 - 1.0;\n"
+"vec3 n2 = CHEAPBUMP(middle).xyz * 2.0 - 1.0;\n"
+"n = (n + n1 + n2) / 3.0;\n"
+"#endif\n"
+"normal = normalize(tangenttoworld * normalize(n));\n"
+"#endif\n"
+"vec3 viewdir = normalize(eye);\n"
+"#ifdef REFLECTCUBEMASK\n"
+"vec3 envLight = textureCube(s_reflectcube, reflect(-viewdir, normal)).rgb;\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+"envLight = materialReflection(v_eyepos - eye, reflect(-viewdir, normal), envLight);\n"
+"#endif\n"
+"#endif\n"
+"if (dot(normal, viewdir) < 0.0)\n"
+"normal = -normal;\n"
+"#ifdef CHEAPOPAQUE\n"
+//$forcecheap: opaque, from the fog colour to the cubemap by the angle, no refraction.
+"vec3 cheap = vec3(FOGTINT);\n"
+"#ifdef REFLECTCUBEMASK\n"
+"#ifdef NOFRESNEL\n"
+"float f = float(REFLECTBLEND); //$nofresnel: by $reflectblendfactor instead\n"
+"#else\n"
+"float f = surf_water_mirror(-viewdir, normal); //P3044, sys/surf_surfaces.h\n"
+"#endif\n"
+"cheap = mix(cheap, envLight * vec3(TINT_REFL), f);\n"
+"#endif\n"
+"gl_FragColor = vec4(fog3(cheap), 1.0);\n"
+"return;\n"
+"#endif\n"
+"float fresnel = 0.05 + 0.95 * pow(1.0 - clamp(dot(normal, viewdir), 0.0, 1.0), 5.0);\n"
+// Mild surface shading keeps normals visible even without a loaded cubemap.
+"float shade = 0.9 + 0.1 * max(dot(normal, normalize(vec3(0.3,-0.4,0.85))), 0.0);\n"
+"vec3 colour = vec3(FOGTINT) * shade;\n"
+"float alpha = float(ALPHA);\n"
+"#ifdef REFLECTCUBEMASK\n"
+"vec3 reflected = envLight * vec3(TINT_REFL);\n"
+//A baked cube can have dark faces unrelated to the live sky. Retain
+//water body colour at grazing angles instead of becoming a black rim.
+"colour = mix(colour, reflected, 0.65 * fresnel);\n"
+"alpha = mix(alpha, 0.90, fresnel);\n"
+"#endif\n"
+// Scene fog affects colour, not the authored/translucent coverage.
+"gl_FragColor = vec4(fog3(colour), alpha);\n"
+"}\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
+{QR_OPENGL, 110, "vmt/refractanim",
+"!!ver 130-450\n"
+"!!permu FOG\n"
+"!!permu FRAMEBLEND\n"
+"!!permu SKELETAL\n"
+"!!permu REFLECTCUBEMASK\n"
+"!!samps refraction=0 tint=2\n"
+"!!samps !ANIMBUMP bump=1\n"
+"!!samps =ANIMBUMP bumpanim:2DArray=1\n"
+"!!samps =REFLECTCUBEMASK reflectcube\n"
+
+"#include \"sys/defs.h\"\n"
+
+// FTESurf Patch 866: hl2_refract 1, glass and shields that bend the view, on the screen copy:
+//   the view moves by normal.xy * normal.a * $refractamount (the old shader offset by the whole
+//   normalized normal, so surf_garden's fountain, $refractamount .02, smeared the screen);
+//   it is multiplied by $refracttint and the tint picture, the reflection is added, alpha is normal.a.
+// Gamma-space like refractflat.glsl: a tint picture doubles linear light, which is 2^(1/2.2) here.
+// BLUR (P3044): surf_screen_soft, sys/surf_surfaces.h.  It needs GLSL 130; older drivers get the sharp view.
+"#if defined(BLUR) && __VERSION__ < 130\n"
+"#undef BLUR\n"
+"#endif\n"
+
+"#ifndef REFRTINT\n"
+"#define REFRTINT 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef REFRAMOUNT\n"
+"#define REFRAMOUNT 2.0\n"
+"#endif\n"
+"#ifndef SCROLL\n"
+"#define SCROLL 0.0,0.0\n"
+"#endif\n"
+//Patch 990: REFRSINE, the Sine proxy on $refractamount (min, max, period)
+"#ifndef ENVTINT\n"
+"#define ENVTINT 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef ENVSAT\n"
+"#define ENVSAT 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef ENVCONTRAST\n"
+"#define ENVCONTRAST 0.0\n"
+"#endif\n"
+
+"varying vec2 tex_c;\n"
+"varying vec4 tf_c;\n"
+"#ifdef LOCALREFRACT\n"
+"varying vec2 vmt_localuv;\n"
+"#endif\n"
+"#ifdef REFLECTCUBEMASK\n"
+"varying vec3 incident;\n"
+"varying mat3 invsurface;\n"
+"#endif\n"
+
+"#ifdef VERTEX_SHADER\n"
+"#include \"sys/skeletal.h\"\n"
+"void main()\n"
+"{\n"
+"vec3 w, n, s, t;\n"
+"gl_Position = tf_c = skeletaltransform_wnst(w, n, s, t);\n"
+"tex_c = v_texcoord + e_time * vec2(SCROLL);\n"
+"#ifdef LOCALREFRACT\n"
+"vmt_localuv = v_texcoord;\n"
+"#endif\n"
+"#ifdef REFLECTCUBEMASK\n"
+"incident = w - e_eyepos;\n"
+"invsurface = mat3(s, t, n);\n"
+"#endif\n"
+"}\n"
+"#endif\n"
+
+"#ifdef FRAGMENT_SHADER\n"
+"#include \"sys/fog.h\"\n"
+"#ifdef BLUR\n"
+//surf text begin: surf_screen_soft
+"#ifndef GOT_SURF_SOFT_STEP\n"
+"#define GOT_SURF_SOFT_STEP\n"
+// Frosted glass: one blur step as a part of the screen height.
+// The blur reaches two steps to each side, about 0.4 percent in all.
+"const float SURF_SOFT_STEP = 0.001;\n"
+"#endif\n"
+"#ifndef GOT_surf_screen_soft\n"
+"#define GOT_surf_screen_soft\n"
+"vec3 surf_screen_soft(sampler2D screen, vec2 st)\n"
+"{\n"
+"vec2 size = vec2(textureSize(screen, 0));\n"
+"vec2 u = SURF_SOFT_STEP * vec2(size.y / size.x, 1.0);\n"
+
+// A slightly turned square around the middle. The five places lie in five
+// different, evenly spaced columns and rows, so upright and level lines
+// are spread evenly and do not show up twice.
+"vec3 around = textureLod(screen, st + u * vec2( 1.0,  2.0), 0.0).rgb\n"
+"+ textureLod(screen, st + u * vec2(-2.0,  1.0), 0.0).rgb\n"
+"+ textureLod(screen, st + u * vec2(-1.0, -2.0), 0.0).rgb\n"
+"+ textureLod(screen, st + u * vec2( 2.0, -1.0), 0.0).rgb;\n"
+
+// The weights add up to 1.
+"return textureLod(screen, st, 0.0).rgb * 0.25 + around * 0.1875;\n"
+"}\n"
+"#endif\n"
+//surf text end
+"#endif\n"
+//surf text begin: surf_cube_colour
+"#ifndef GOT_SURF_LUMA\n"
+"#define GOT_SURF_LUMA\n"
+// Luminance shares of red, green and blue (BT.709).
+"const vec3 SURF_LUMA = vec3(0.2126, 0.7152, 0.0722);\n"
+"#endif\n"
+"#ifndef GOT_SURF_MOST\n"
+"#define GOT_SURF_MOST\n"
+// Limits that keep odd input from overflowing.
+"const float SURF_MOST = 65504.0; // brightest colour, largest half float\n"
+"#endif\n"
+"#ifndef GOT_surf_cube_colour\n"
+"#define GOT_surf_cube_colour\n"
+"vec3 surf_cube_colour(vec3 cube, vec3 tint, float contrast, float saturation)\n"
+"{\n"
+// The order matters: tint, contrast, saturation.
+"vec3 c = clamp(cube * tint, 0.0, SURF_MOST);\n"
+"c = mix(c, c * c, clamp(contrast, 0.0, 1.0));\n"
+
+// Saturation may lie outside 0 to 1; the limit only stops overflow.
+"float s = clamp(saturation, -SURF_MOST, SURF_MOST);\n"
+"return mix(vec3(dot(c, SURF_LUMA)), c, s);\n"
+"}\n"
+"#endif\n"
+//surf text end
+"void main()\n"
+"{\n"
+"#ifdef ANIMBUMP\n"
+// Patch 990: AnimatedTexture frames, whole frames at ANIMBUMP a second (vmt/refractanim, GLSL 130).
+"int bumplayers = textureSize(s_bumpanim, 0).z;\n"
+"vec4 nrm = vec4(0.5, 0.5, 1.0, 1.0); // flat while the array is absent: an incomplete texture reads 0 = full warp\n"
+"if (bumplayers > 0)\n"
+"nrm = texture2D(s_bumpanim, vec3(tex_c, floor(mod(e_time * float(ANIMBUMP), float(bumplayers)))));\n"
+"#else\n"
+"vec4 nrm = texture2D(s_bump, tex_c);\n"
+"#endif\n"
+"#ifdef ALPHATEST\n"
+"if (nrm.a < 0.5)\n"
+"discard;\n"
+"#endif\n"
+// Source's normal maps are DX: green is flipped (lightmapped.glsl).
+"vec3 tn = vec3(nrm.r, 1.0 - nrm.g, nrm.b) * 2.0 - 1.0;\n"
+"#ifdef LOCALREFRACT\n"
+// The image is mounted behind the pane. Keep both it and the warp
+// in material coordinates (T down), not the camera's frame.
+"vec2 sc = vmt_localuv;\n"
+"#else\n"
+"vec2 sc = (1.0 + tf_c.xy / tf_c.w) * 0.5;\n"
+"#endif\n"
+"#ifdef NOWARP\n"
+"vec2 rc = sc; // no $normalmap: Source's DX9 Refract has nothing to warp by\n"
+"#else\n"
+"#ifdef REFRSINE\n"
+"vec3 rs = vec3(REFRSINE);\n"
+"float amount = mix(rs.x, rs.y, sin(6.2831853 * e_time / rs.z) * 0.5 + 0.5);\n"
+"#else\n"
+"float amount = float(REFRAMOUNT);\n"
+"#endif\n"
+"#ifdef LOCALREFRACT\n"
+"vec2 rc = sc + vec2(tn.x, -tn.y) * (nrm.a * amount);\n"
+"#else\n"
+"vec2 rc = sc + tn.xy * (nrm.a * amount);\n"
+"#endif\n"
+"#endif\n"
+"#ifdef BLUR\n"
+"vec3 rgb = surf_screen_soft(s_refraction, rc);\n"
+"#else\n"
+"vec3 rgb = texture2D(s_refraction, rc).rgb;\n"
+"#endif\n"
+"vec3 tint = vec3(REFRTINT);\n"
+"#ifdef TINTTEX\n"
+"tint *= 1.3703 * texture2D(s_tint, tex_c).rgb;\n"
+"#endif\n"
+"rgb *= tint;\n"
+"#ifdef REFLECTCUBEMASK\n"
+"vec3 ray = reflect(incident, normalize(invsurface * normalize(tn)));\n"
+"ray = (m_model * vec4(ray, 0.0)).xyz;\n"
+"vec3 spec = textureCube(s_reflectcube, ray).rgb;\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+"if (nrm.a != 0.0 && any(notEqual(vec3(ENVTINT), vec3(0.0))))\n"
+"spec = materialReflection(v_eyepos + (m_model * vec4(incident, 0.0)).xyz, ray, spec);\n"
+"#endif\n"
+//$envmapsaturation may differ from channel to channel here
+"spec *= nrm.a;\n"
+"spec = mix(surf_cube_colour(spec, vec3(ENVTINT), float(ENVCONTRAST), 0.0), surf_cube_colour(spec, vec3(ENVTINT), float(ENVCONTRAST), 1.0), vec3(ENVSAT));\n"
+"rgb += spec;\n"
+"#endif\n"
+"#if defined(NOFOG)\n"
+"gl_FragColor = vec4(rgb, nrm.a);\n"
+"#elif defined(ADDITIVE)\n"
+"gl_FragColor = vec4(fog3additive(rgb), nrm.a); // additive fogs to black\n"
+"#else\n"
+"gl_FragColor = vec4(fog3(rgb), nrm.a);\n"
+"#endif\n"
+"#ifdef OPAQUE\n"
+"gl_FragColor.a = 1.0;\n"
+"#endif\n"
+"}\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
+{QR_OPENGL, 110, "vmt/uwoverlay",
+"!!ver 110 150\n"
+"!!samps screen=0 bump=1\n"
+
+// FTESurf Patch 1013: Source's $underwateroverlay, a Refract material over the whole screen while
+// the eye is in that water, drawn as the post-process in place of underwaterwarp. refract.glsl's
+// warp, blur and tint (Patch 866), sampling the scene ($sourcecolour) instead of a screen copy.
+
+"#if defined(BLUR) && __VERSION__ < 130\n"
+"#undef BLUR\n"
+"#endif\n"
+"#ifndef REFRTINT\n"
+"#define REFRTINT 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef REFRAMOUNT\n"
+"#define REFRAMOUNT 2.0\n"
+"#endif\n"
+"#ifndef SCROLL\n"
+"#define SCROLL 0.0,0.0\n"
+"#endif\n"
+
+"varying vec2 stc;\n"
+"varying vec2 btc;\n"
+
+"uniform float e_time;\n"
+
+"#ifdef VERTEX_SHADER\n"
+"attribute vec2 v_texcoord;\n"
+"void main()\n"
+"{\n"
+"stc = vec2(v_texcoord.x, 1.0 - v_texcoord.y); // $sourcecolour is an FBO: other way up (ccorrect.glsl)\n"
+"btc = v_texcoord + e_time * vec2(SCROLL);\n"
+"gl_Position = ftetransform();\n"
+"}\n"
+"#endif\n"
+
+"#ifdef FRAGMENT_SHADER\n"
+"#ifdef BLUR\n"
+//surf text begin: surf_screen_soft_in
+"#ifndef GOT_surfw_soft_step\n"
+"#define GOT_surfw_soft_step\n"
+// Soft pane: one blur step as a part of the area height.
+// The farthest read is about 0.2 percent of the height away.
+"const float surfw_soft_step = 0.0009;\n"
+"#endif\n"
+"#ifndef GOT_surfw_soft_edge\n"
+"#define GOT_surfw_soft_edge\n"
+// Soft pane: distance kept from the area edge, in pixels.
+// Half a pixel stops the filter, the rest is for rounding.
+"const float surfw_soft_edge = 0.51;\n"
+"#endif\n"
+"#ifndef GOT_surfw_screen_at\n"
+"#define GOT_surfw_screen_at\n"
+// One read that stays inside the given limits.
+"vec3 surfw_screen_at(sampler2D screen, vec2 p, vec2 lowest, vec2 highest)\n"
+"{\n"
+"return textureLod(screen, clamp(p, lowest, highest), 0.0).rgb;\n"
+"}\n"
+"#endif\n"
+"#ifndef GOT_surf_screen_soft_in\n"
+"#define GOT_surf_screen_soft_in\n"
+"vec3 surf_screen_soft_in(sampler2D screen, vec2 st, vec4 area)\n"
+"{\n"
+"vec2 size = max(vec2(textureSize(screen, 0)), vec2(1.0));\n"
+"vec2 inset = surfw_soft_edge / size;\n"
+
+// In an area thinner than a pixel both limits meet in the centre.
+"vec2 centre = 0.5 * (area.xy + area.zw);\n"
+"vec2 lowest = min(area.xy + inset, centre);\n"
+"vec2 highest = max(area.zw - inset, centre);\n"
+
+// The same number of pixels sideways and up-down.
+"vec2 s = surfw_soft_step * (area.w - area.y) * size.y / size;\n"
+"vec2 p = clamp(st, area.xy, area.zw);\n"
+
+// A tilted square and its centre. Seen from the side or from above
+// the five reads are evenly spaced, so a thin line turns into one
+// soft band and not into separate copies.
+"vec3 sum = surfw_screen_at(screen, p, lowest, highest);\n"
+"sum += surfw_screen_at(screen, p + s * vec2(1.0, 2.0), lowest, highest);\n"
+"sum += surfw_screen_at(screen, p + s * vec2(2.0, -1.0), lowest, highest);\n"
+"sum += surfw_screen_at(screen, p + s * vec2(-1.0, -2.0), lowest, highest);\n"
+"sum += surfw_screen_at(screen, p + s * vec2(-2.0, 1.0), lowest, highest);\n"
+"return sum * 0.2;\n"
+"}\n"
+"#endif\n"
+//surf text end
+"#endif\n"
+// The post-process uniform is uploaded as a vec4, as in underwaterwarp.glsl.
+"uniform vec4 e_rendertexturescale;\n"
+"void main()\n"
+"{\n"
+"vec4 nrm = texture2D(s_bump, btc);\n"
+"vec3 tn = vec3(nrm.r, 1.0 - nrm.g, nrm.b) * 2.0 - 1.0; // DX normal map: green flipped\n"
+"#ifdef REFRSINE\n"
+"vec3 rs = vec3(REFRSINE);\n"
+"float amount = mix(rs.x, rs.y, sin(6.2831853 * e_time / rs.z) * 0.5 + 0.5);\n"
+"#else\n"
+"float amount = float(REFRAMOUNT);\n"
+"#endif\n"
+"vec2 rc = (stc + tn.xy * (nrm.a * amount)) * e_rendertexturescale.st;\n"
+"#ifdef BLUR\n"
+"vec3 rgb = surf_screen_soft_in(s_screen, rc, vec4(vec2(0.0), e_rendertexturescale.st)); //P3044, sys/surf_water.h\n"
+"#else\n"
+"vec3 rgb = texture2D(s_screen, rc).rgb;\n"
+"#endif\n"
+"gl_FragColor = vec4(rgb * vec3(REFRTINT), 1.0);\n"
+"}\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
+{QR_OPENGL, 110, "vmt/detail",
+"!!ver 110\n"
+"!!permu FOG\n"
+"!!samps diffuse\n"
+"!!cvarf hl2_detail_dist\n"
+
+"#include \"sys/defs.h\"\n"
+
+//FTESurf Patch 1038: Source detail props, one rigid mesh per cell built by
+//mod_vbsp.c VBSP_DetailBuild.  v_normal carries the billboard: x along the viewer's horizontal right,
+//y up, z 1 when fully screen-aligned (orientation 1); 0,0,0 for a sprite or shape the map fixed in
+//place, whose corner is already in v_position.
+//MAXD/FADE are cl_detaildist/cl_detailfade after env_detail_controller, both times hl2_detail_dist (P2308,
+//live): alpha falls off in squared distance from (MAXD-FADE)^2 to MAXD^2. Coverage, so cells need no
+//back-to-front sort: alpha-to-coverage under MSAA, else a screen-space dither (P2308: the dither drew
+//every soft grass edge as a stipple at full resolution). An explicitly translucent atlas contributes
+//sampled opacity; authored cutouts still test at MASK.
+"#ifndef MAXD\n"
+"#define MAXD 1200.0\n"
+"#endif\n"
+"#ifndef FADE\n"
+"#define FADE 400.0\n"
+"#endif\n"
+"#if !defined(TEXOPACITY) || defined(MASK)\n"
+"#define DETAIL_MASKED\n"
+"#ifndef MASK\n"
+"#define MASK 0.5\n"
+"#endif\n"
+"#endif\n"
+
+"#include \"sys/fog.h\"\n"
+
+"varying vec2 tex_c;\n"
+"varying vec4 vex_color;\n"
+"uniform float cvar_hl2_detail_dist;\n"
+
+"#ifdef VERTEX_SHADER\n"
+"void main ()\n"
+"{\n"
+"vec3 pos = v_position.xyz;\n"
+"vec3 d = e_eyepos - pos; //the cell entity sits at the origin, so model space is world space\n"
+"if (v_normal.x != 0.0 || v_normal.y != 0.0)\n"
+"{\n"
+"float hl = length(d.xy);\n"
+"vec3 right = (hl > 0.001) ? vec3(-d.y, d.x, 0.0) / hl : vec3(0.0, 1.0, 0.0);\n"
+"vec3 up = vec3(0.0, 0.0, 1.0);\n"
+"if (v_normal.z > 0.5)\n"
+"up = normalize(cross(normalize(d), right));\n"
+"pos += right * v_normal.x + up * v_normal.y;\n"
+"}\n"
+"float k = clamp(cvar_hl2_detail_dist, 0.25, 8.0); //mod_vbsp.c VBSP_DetailDraw culls with the same clamp\n"
+"float far2 = float(MAXD) * k * float(MAXD) * k;\n"
+"float near = max(float(MAXD) - float(FADE), 0.0) * k;\n"
+"vex_color = v_colour;\n"
+"vex_color.a = clamp((far2 - dot(d, d)) / max(far2 - near * near, 1.0), 0.0, 1.0);\n"
+"tex_c = v_texcoord;\n"
+"gl_Position = m_modelviewprojection * vec4(pos, 1.0);\n"
+"}\n"
+"#endif\n"
+
+"#ifdef FRAGMENT_SHADER\n"
+"void main ()\n"
+"{\n"
+"vec4 c = texture2D(s_diffuse, tex_c);\n"
+"#ifdef DETAIL_MASKED\n"
+"#ifdef FTE_ALPHACOVERAGE // FTESurf Patch 1262, as vmt/lightmapped\n"
+"float a2c = (c.a - float(MASK)) / max(fwidth(c.a), 0.0001) + 0.5;\n"
+"if (e_alphacoverage > 0.0 ? a2c <= 0.0 : c.a < float(MASK))\n"
+"discard;\n"
+"#else\n"
+"if (c.a < float(MASK))\n"
+"discard;\n"
+"#endif\n"
+"#endif\n"
+"float coverage = vex_color.a;\n"
+"#ifdef TEXOPACITY\n"
+"coverage *= c.a;\n"
+"#endif\n"
+"#ifdef FTE_ALPHACOVERAGE\n"
+"if (e_alphacoverage > 0.0)\n"
+"{\n"
+"if (coverage <= 0.0)\n"
+"discard;\n"
+"}\n"
+"else\n"
+"#endif\n"
+//One threshold for opacity and distance so both attenuate coverage independently.
+"if (coverage < 1.0 && coverage <= fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))))\n"
+"discard;\n"
+"gl_FragColor = fog4(vec4(c.rgb * vex_color.rgb, 1.0));\n"
+"#ifdef FTE_ALPHACOVERAGE\n"
+"if (e_alphacoverage > 0.0)\n"
+"#ifdef DETAIL_MASKED\n"
+"gl_FragColor.a = min(a2c, 1.0) * coverage;\n"
+"#else\n"
+"gl_FragColor.a = coverage;\n"
+"#endif\n"
+"#endif\n"
+"}\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
+{QR_OPENGL, 110, "vmt/lmreflect",
+"!!ver 110\n"
+"!!permu FOG\n"
+"!!permu REFLECTCUBEMASK\n"
+"!!samps refraction=0 reflection=1 bump=2\n"
+"!!samps =REFLECTCUBEMASK reflectcube\n"
+
+"#include \"sys/defs.h\"\n"
+
+// FTESurf Patch 1217: the LightmappedReflective material without a $basetexture: refraction and reflection mixed by
+// Schlick's approximation F = R + (1-R)(1-N.V)^5, both lookups moved by normal.xy * normal.a * amount.  Gamma space,
+// like refract.glsl.
+//   CUBEREFL  the nearest baked cubemap stands in for the reflection capture
+//   BLENDED   no refraction capture either: blend the reflection over the framebuffer by F
+// With CUBEREFL and no cubemap bound (hl2_envcubemap 0, a map with none) there is nothing to
+// reflect: the refraction alone, or nothing at all when BLENDED, not a black mirror.
+
+"#ifndef REFRTINT\n"
+"#define REFRTINT 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef REFLTINT\n"
+"#define REFLTINT 1.0,1.0,1.0\n"
+"#endif\n"
+"#ifndef REFLECTANCE\n"
+"#define REFLECTANCE 0.25\n"
+"#endif\n"
+"#ifndef REFRAMOUNT\n"
+"#define REFRAMOUNT 0.0\n"
+"#endif\n"
+"#ifndef REFLAMOUNT\n"
+"#define REFLAMOUNT 0.8\n"
+"#endif\n"
+"#ifndef SCROLL\n"
+"#define SCROLL 0.0,0.0\n"
+"#endif\n"
+
+"varying vec2 tex_c;\n"
+"varying vec4 tf_c;\n"
+"varying vec3 incident;\n"
+"varying mat3 invsurface;\n"
+
+"#ifdef VERTEX_SHADER\n"
+"#include \"sys/skeletal.h\"\n"
+"void main()\n"
+"{\n"
+"vec3 w, n, s, t;\n"
+"gl_Position = tf_c = skeletaltransform_wnst(w, n, s, t);\n"
+"tex_c = v_texcoord + e_time * vec2(SCROLL);\n"
+"incident = w - e_eyepos;\n"
+"invsurface = mat3(s, t, n);\n"
+"}\n"
+"#endif\n"
+
+"#ifdef FRAGMENT_SHADER\n"
+"#include \"sys/fog.h\"\n"
+"void main()\n"
+"{\n"
+"vec4 nrm = texture2D(s_bump, tex_c);\n"
+// Source's normal maps are DX: green is flipped (lightmapped.glsl).
+"vec3 tn = normalize(vec3(nrm.r, 1.0 - nrm.g, nrm.b) * 2.0 - 1.0);\n"
+"vec3 wn = normalize(invsurface * tn);\n"
+"#ifdef FTE_CAPTUREFIX\n"
+"vec4 ctf = m_capturefix * tf_c; // FTESurf Patch 1245: where a reused capture saw this point\n"
+"if (ctf.w <= 0.5)\n"
+"ctf = tf_c; // behind that camera: this frame's\n"
+"vec2 sc = (1.0 + ctf.xy / ctf.w) * 0.5;\n"
+"#else\n"
+"vec2 sc = (1.0 + tf_c.xy / tf_c.w) * 0.5;\n"
+"#endif\n"
+"#ifdef FTE_CAPTUREFIX2\n"
+"vec4 ltf = m_capturefixrefl * tf_c; // FTESurf Patch 1474: the reflection may be from another frame (r_capturestagger)\n"
+"if (ltf.w <= 0.5)\n"
+"ltf = tf_c;\n"
+"vec2 lsc = (1.0 + ltf.xy / ltf.w) * 0.5;\n"
+"#else\n"
+"#define lsc sc\n"
+"#endif\n"
+"float ndv = clamp(dot(normalize(-incident), wn), 0.0, 1.0);\n"
+"float f = float(REFLECTANCE) + (1.0 - float(REFLECTANCE)) * pow(1.0 - ndv, 5.0);\n"
+"#if defined(CUBEREFL) && !defined(REFLECTCUBEMASK)\n"
+"f = 0.0;\n"
+"vec3 refl = vec3(0.0);\n"
+"#elif defined(CUBEREFL)\n"
+"vec3 ray = (m_model * vec4(reflect(incident, wn), 0.0)).xyz;\n"
+"vec3 refl = textureCube(s_reflectcube, ray).rgb;\n"
+"#ifdef FTE_MATERIAL_RAYS\n"
+"refl = materialReflection(v_eyepos + (m_model * vec4(incident, 0.0)).xyz, ray, refl);\n"
+"#endif\n"
+"#else\n"
+"vec3 refl = texture2D(s_reflection, clamp(lsc + tn.xy * (nrm.a * float(REFLAMOUNT)), 0.0, 1.0)).rgb;\n"
+"#endif\n"
+"refl *= vec3(REFLTINT);\n"
+"#ifdef BLENDED\n"
+"gl_FragColor = vec4(fog3(refl), f);\n"
+"#else\n"
+"vec3 refr = texture2D(s_refraction, clamp(sc + tn.xy * (nrm.a * float(REFRAMOUNT)), 0.0, 1.0)).rgb * vec3(REFRTINT);\n"
+"gl_FragColor = vec4(fog3(mix(refr, refl, f)), 1.0);\n"
+"#endif\n"
+"}\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
+{QR_OPENGL, 110, "vmt/spritecard",
+"!!ver 110\n"
+"!!samps img=0\n"
+//Source's SpriteCard with $addself (FTESurf Patch 2912): the texture premultiplied by its alpha and the
+//particle's, times $overbrightfactor, then added to itself, drawn ONE /
+//ONE_MINUS_SRC_ALPHA with no fog. Source sums that in linear light; this writes the sum's own encoding and
+//the destination factor that is exact on black and on a 0.6 grey, as ftesurf_flame does (cl_emit.qc).
+"#ifndef OB\n"
+"#define OB 1.0\n"
+"#endif\n"
+"#ifndef ADDSELF\n"
+"#define ADDSELF 1.0\n"
+"#endif\n"
+"varying vec2 tc;\n"
+"varying vec4 vc;\n"
+"#ifdef VERTEX_SHADER\n"
+"attribute vec2 v_texcoord;\n"
+"attribute vec4 v_colour;\n"
+"void main()\n"
+"{\n"
+"tc = v_texcoord;\n"
+"vc = v_colour;\n"
+"gl_Position = ftetransform();\n"
+"}\n"
+"#endif\n"
+"#ifdef FRAGMENT_SHADER\n"
+"void main()\n"
+"{\n"
+"vec4 t = texture2D(s_img, tc);\n"
+"float a = clamp(vc.a, 0.0, 1.0);\n"
+"float pa = t.a * a;\n"
+"vec3 c = pow(clamp(t.rgb * vc.rgb, 0.0, 1.0), vec3(2.2)) * (float(OB) * pa * (1.0 + float(OB) * float(ADDSELF) * a));\n"
+"float m = dot(c, vec3(0.3, 0.59, 0.11));\n"
+"float k = (pow(0.325 * (1.0 - pa) + m, 0.4545) - pow(m, 0.4545)) / 0.6;\n"
+"gl_FragColor = vec4(pow(c, vec3(0.4545)), 1.0 - k);\n"
 "}\n"
 "#endif\n"
 },

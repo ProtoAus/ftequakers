@@ -1,9 +1,10 @@
 !!permu FOG
-!!cvarf r_wateralpha=1
 !!cvarb r_fog_exp2=true
 !!cvarb r_fog_linear=false
-!!argf alpha=0
+!!argf alpha=-1			//negative = absent: opaque, as GL (Shader_DefaultBSPWater passes r_wateralpha as #ALPHA)
 !!argb lit=false
+!!argb flow=false		//Q2 SURF_FLOWING
+!!arg2f flowv=0,0		//Q2 N64 scroll, texture units per second
 !!samps diffuse lightmap
 
 #include "sys/defs.h"
@@ -18,10 +19,9 @@ layout(location=1) varying vec2 lmtc;
 #ifdef VERTEX_SHADER
 void main ()
 {
-	tc = v_texcoord.st;
-	#ifdef FLOW
-	tc.s += e_time * -0.5;
-	#endif
+	tc = v_texcoord.st + e_time * arg_flowv;
+	if (arg_flow)
+		tc.s += e_time * -0.5;
 	lmtc = v_lmcoord.st;
 	gl_Position = ftetransform();
 }
@@ -35,9 +35,9 @@ void main ()
 	if (arg_lit)
 		ts *= (texture2D(s_lightmap, lmtc) * e_lmscale).rgb;
 
-	if (arg_alpha != 0.0)
-		gl_FragColor = fog4(vec4(ts, arg_alpha));
+	if (arg_alpha >= 0.0)
+		gl_FragColor = fog4blend(vec4(ts, arg_alpha) * e_colourident);
 	else
-		gl_FragColor = fog4(vec4(ts, cvar_r_wateralpha));
+		gl_FragColor = fog4(vec4(ts, 1.0) * e_colourident);
 }
 #endif

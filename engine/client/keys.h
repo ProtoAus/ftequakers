@@ -344,6 +344,7 @@ void Key_Unbindall_f (void);	//aka: Key_Shutdown
 void Key_ConsoleReplace(const char *instext);
 void Key_DefaultLinkClicked(console_t *con, char *text, char *info);
 void Key_HandleConsoleLink(console_t *con, char *buffer);
+void Key_FooterReset(void);
 
 qboolean Key_Console (console_t *con, int key, unsigned int unicode);
 void Key_ConsoleRelease(console_t *con, int key, unsigned int unicode);

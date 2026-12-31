@@ -13,6 +13,11 @@ ifeq ($(FTE_TARGET),win64)
 	PLUG_NATIVE_EXT=_x64.dll
 	PLUG_LDFLAGS=-Wl,--support-old-code -static-libgcc
 	PLUG_LDFLAGS_ZLIB=-L../engine/libs/mingw64-libs -lz
+	#FTESurf Patch 292: Strata's VTF 7.6 auxiliary compression is Zstandard.  msys2's ucrt64
+	#ships zstd.h and a static libzstd.a, so the hl2 plugin links it in whole: no DLL to ship.
+	#Other targets leave both empty and img_vtf.c reports a compressed VTF instead of decoding it.
+	HL2_ZSTD_CFLAGS=-DHAVE_ZSTD
+	HL2_ZSTD_LDFLAGS=-l:libzstd.a
 	BITS=64
 	PLUG_LDFLAGS_DL=
 	CMAKERULES=$(OUT_DIR)/toolchain_$(FTE_TARGET).cmake
@@ -65,6 +70,16 @@ ifeq ($(PLUG_NATIVE_EXT),)
 		PLUG_NATIVE_EXT=_x86.so
 	endif
 
+	#FTESurf Patch 270: aarch64 was missing entirely, so a native build on an
+	#arm64 box fell through to the bare `.so` fallback below while the engine
+	#looks for ARCH_CPU_POSTFIX "arm64" (bothdefs.h:656-657).  The plugin built
+	#fine and was then never loaded -- which reads as "every Source map is
+	#missing", not as a build problem.  Tested before __arm__ to match the
+	#order bothdefs.h uses; gcc does not define __arm__ on aarch64 anyway.
+	ifneq ($(shell echo|$(CC) -E -dM -|grep __aarch64__),)
+		PLUG_NATIVE_EXT=_arm64.so
+	endif
+
 	ifneq ($(shell echo|$(CC) -E -dM -|grep __arm__),)
 		#gnueabi[hf]
 		ifneq ($(shell echo|$(CC) -E -dM -|grep __SOFTFP__),)
@@ -115,7 +130,7 @@ PLUG_CXXFLAGS:=-I$(ARCHLIBS) $(PLUG_CXXFLAGS)
 
 #$1 is the plugin name, $2 is its filename, $3 is title, $4 is description
 define EMBEDMETA
-	@echo "{\\n	package fteplug_$1\\n	ver \"${SVN_VERSION}\"\\n	category Plugins\\n	title \"$3\"\\n	gamedir \"\"\\n	desc \"$4\"\\n}" | zip -q -9 -fz- $2.metazip -
+	@printf '%b\n' "{\\n	package fteplug_$1\\n	ver \"${SVN_VERSION}\"\\n	category Plugins\\n	title \"$3\"\\n	gamedir \"\"\\n	desc \"$4\"\\n}" | zip -q -9 -fz- $2.metazip -
 	@cat $2.metazip >> $2
 	@zip -q -A $2
 	@rm $2.metazip
@@ -248,8 +263,12 @@ NATIVE_PLUGINS+=ffmpeg
 #   a shared object".  So only fully-static-link on the windows targets.
 ifeq ($(findstring win,$(FTE_TARGET)),win)
     PLUG_FULLSTATIC=-static
+    IMGUI_LINKHIDE=
 else
     PLUG_FULLSTATIC=
+    #Patch 1654: the static libstdc++ stays private to the ImGui plugin, so a libstdc++.so already in the process
+    #(GL drivers load one) cannot interpose its symbols.
+    IMGUI_LINKHIDE=-Wl,--exclude-libs,ALL
 endif
 
 ######################################
@@ -486,6 +505,25 @@ $(PLUG_PREFIX)ezhud$(PLUG_NATIVE_EXT): ezhud/ezquakeisms.c ezhud/hud.c ezhud/hud
 NATIVE_PLUGINS+=ezhud
 ######################################
 
+#Optional explicit-QC native gallery. No engine/dedicated C++ dependency.
+IMGUI_VENDOR=ui_imgui/vendor/imgui.cpp ui_imgui/vendor/imgui_draw.cpp ui_imgui/vendor/imgui_tables.cpp ui_imgui/vendor/imgui_widgets.cpp ui_imgui/vendor/implot.cpp
+IMGUI_SOURCES=ui_imgui/backend.cpp ui_imgui/ui_imgui.cpp $(IMGUI_VENDOR)
+IMGUI_OBJECTS=$(patsubst ui_imgui/%.cpp,$(OUT_DIR)/ui_imgui/%.o,$(IMGUI_SOURCES))
+IMGUI_HEADERS=Makefile ui_imgui/backend.h ui_imgui/input.inc ui_imgui/model.inc ui_imgui/scores.inc ui_imgui/plots.inc ui_imgui/fonts/roboto_ascii.h plugin.h ui_model.h $(wildcard ui_imgui/vendor/*.h)
+IMGUI_FLAGS=-std=c++17 -DFTEPLUGIN -DMULTITHREAD -DIMGUI_USE_WCHAR32 -Wall -Wextra -Werror -I. -I../engine/client -I../engine/common -I../engine/server -I../engine/gl
+$(OUT_DIR)/ui_imgui/%.o: ui_imgui/%.cpp $(IMGUI_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(BASE_CXXFLAGS) $(CFLAGS) $(PLUG_CXXFLAGS) $(IMGUI_FLAGS) -O2 -c $< -o $@
+#Pinned upstream sources: GCC 16 -O2 emits mouse-array diagnostics after asserts.
+#Build unmodified vendor at -O1 with no diagnostic suppression; adapter stays -O2.
+$(OUT_DIR)/ui_imgui/vendor/%.o: ui_imgui/vendor/%.cpp $(IMGUI_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(PLUG_CXXFLAGS) -std=c++17 -DIMGUI_USE_WCHAR32 -Wall -Wextra -Werror -O1 -c $< -o $@
+$(PLUG_PREFIX)ui_imgui$(PLUG_NATIVE_EXT): $(IMGUI_OBJECTS)
+	$(CXX) -shared $(PLUG_CXXFLAGS) $^ $(PLUG_LDFLAGS) -static-libstdc++ $(PLUG_FULLSTATIC) $(IMGUI_LINKHIDE) -o $@
+	$(call EMBEDMETA,ui_imgui,$@,Native ImGui Gallery,Explicit QC draw-site gallery; no real-panel or input migration.)
+#NATIVE_PLUGINS+=ui_imgui
+
 ######################################
 #not really relevant now that gltf was made an internal plugin
 $(PLUG_PREFIX)models$(PLUG_NATIVE_EXT): models/gltf.c models/exportiqm.c models/models.c plugin.c ../engine/common/json.c
@@ -533,8 +571,25 @@ endif
 
 ######################################
 #for compat with half-life 2's file formats
-$(PLUG_PREFIX)hl2$(PLUG_NATIVE_EXT): hl2/fs_vpk.c hl2/fs_vpk_vtmb.c hl2/fs_gma.c hl2/img_tth.c hl2/img_vtf.c hl2/mod_hl2.c hl2/mat_vmt.c hl2/mod_vbsp.c hl2/LzmaDec.c hl2/hl2.c plugin.c
-	$(CC) $(BASE_CFLAGS) $(CFLAGS) -DFTEPLUGIN -DMULTITHREAD -o $@ -shared $(PLUG_CFLAGS) $^ $(PLUG_DEFFILE) $(PLUG_LDFLAGS_ZLIB) $(PLUG_LDFLAGS)
+# FTESurf: mat_vmt_progs.h IS a prerequisite, and $^ is filtered to .c files.
+#
+# The header is generated from hl2/glsl/vmt/*.glsl by hl2/Makefile, and it was
+# not listed here at all -- so editing or adding a GLSL program left this DLL up
+# to date as far as make was concerned, the plugin linked against the stale
+# header, and the program was simply absent at runtime with no error anywhere.
+# Build 12 shipped vmt/flatdither missing exactly once that way.
+#
+# It has to be a REAL prerequisite, not an order-only one, because the failure
+# is the header CHANGING rather than being absent -- order-only would guarantee
+# it exists and still relink nothing when it is rewritten.  Which means it lands
+# in $^, and a .h on the command line makes gcc build a precompiled header
+# instead of compiling, so the recipe takes $(filter %.c,$^) instead.
+# FTESurf Patch 2871: and the engine's own headers, for the same reason. The plugin shares structs with the engine
+# (pvscache_t, model_t, plugmodfuncs_t); one built before such a header changed reads the wrong members, and the game
+# ends with "area > numareas" at the first player (27 Dec 2026, a test tree). Make said it was up to date.
+HL2_ENGINE_HEADERS=$(wildcard ../engine/common/*.h ../engine/client/*.h ../engine/gl/*.h ../engine/qclib/*.h ../engine/server/*.h ../engine/http/*.h plugin.h)
+$(PLUG_PREFIX)hl2$(PLUG_NATIVE_EXT): hl2/fs_vpk.c hl2/fs_vpk_vtmb.c hl2/fs_gma.c hl2/img_tth.c hl2/img_vtf.c hl2/img_ccraw.c hl2/mod_hl2.c hl2/mod_phy.c hl2/mat_vmt.c hl2/mod_vbsp.c hl2/LzmaDec.c hl2/mapfx.c hl2/mapfx_plug.c hl2/hl2.c plugin.c hl2/mapfx.h hl2/mat_vmt_progs.h hl2/mod_hl2_weapon.h hl2/vbsp_lightwalls.h hl2/vbsp_occluders.h hl2/mod_vbsp_grass.h $(HL2_ENGINE_HEADERS) Makefile ../engine/Makefile
+	$(CC) $(BASE_CFLAGS) $(HL2_OPT_CFLAGS) $(CFLAGS) -DFTEPLUGIN -DMULTITHREAD $(HL2_ZSTD_CFLAGS) -o $@ -shared $(PLUG_CFLAGS) $(filter %.c,$^) $(PLUG_DEFFILE) $(PLUG_LDFLAGS_ZLIB) $(HL2_ZSTD_LDFLAGS) $(PLUG_LDFLAGS)
 	$(call EMBEDMETA,hl2,$@,HL2 Formats,Provides support for various formats used by Valve's Source engine.)
 NATIVE_PLUGINS+=hl2
 ######################################

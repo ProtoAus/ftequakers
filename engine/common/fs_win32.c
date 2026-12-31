@@ -307,6 +307,30 @@ static qofs_t QDECL VFSW32_GetSize (struct vfsfile_s *file)
 	lo = GetFileSize(intfile->hand, &hi);
 	return qofs_Make(lo,hi);
 }
+//P1568: opt-in unmapped readers need full-width positions and unambiguous errors.
+static qboolean QDECL VFSW32_StreamSeek(vfsfile_t *file, qofs_t pos)
+{
+	LARGE_INTEGER offset;
+	offset.QuadPart = pos;
+	if (offset.QuadPart < 0 || (qofs_t)offset.QuadPart != pos)
+		return false;
+	return SetFilePointerEx(((vfsw32file_t*)file)->hand, offset, NULL, FILE_BEGIN) != 0;
+}
+static qofs_t QDECL VFSW32_StreamTell(vfsfile_t *file)
+{
+	LARGE_INTEGER zero, pos;
+	zero.QuadPart = 0;
+	if (SetFilePointerEx(((vfsw32file_t*)file)->hand, zero, &pos, FILE_CURRENT) && pos.QuadPart >= 0)
+		return (qofs_t)pos.QuadPart;
+	return qofs_ErrorValue();
+}
+static qofs_t QDECL VFSW32_StreamGetSize(vfsfile_t *file)
+{
+	LARGE_INTEGER size;
+	if (GetFileSizeEx(((vfsw32file_t*)file)->hand, &size) && size.QuadPart >= 0)
+		return (qofs_t)size.QuadPart;
+	return qofs_ErrorValue();
+}
 static qboolean QDECL VFSW32_Close(vfsfile_t *file)
 {
 	vfsw32file_t *intfile = (vfsw32file_t*)file;
@@ -318,6 +342,18 @@ static qboolean QDECL VFSW32_Close(vfsfile_t *file)
 	CloseHandle(intfile->hand);
 	Z_Free(file);
 	return true;
+}
+//FTESurf Patch 375: cut an open file of this type to len and put the pointer
+//there (a lobby save-load rewinds its streamed recording).  false for any other
+//vfsfile_t, or a mapped one: this type is known by its Close.
+qboolean VFSW32_TruncateOS(vfsfile_t *file, qofs_t len)
+{
+	vfsw32file_t *intfile = (vfsw32file_t*)file;
+	if (file->Close != VFSW32_Close || intfile->mmap)
+		return false;
+	if (!VFSW32_Seek(file, len))
+		return false;
+	return SetEndOfFile(intfile->hand) != 0;
 }
 static qboolean QDECL VFSW32_CloseTemp(vfsfile_t *file)
 {
@@ -403,6 +439,7 @@ static vfsfile_t *QDECL VFSW32_OpenInternal(vfsw32path_t *handle, const char *qu
 	qboolean write = !!strchr(mode, 'w');
 	qboolean append = !!strchr(mode, 'a');
 	qboolean text = !!strchr(mode, 't');
+	qboolean unmapped = !strcmp(mode, "rbn");
 	//qboolean persistent = !!strchr(mode, 'p');	//save to long-term storage
 	write |= append;
 	create = write;
@@ -414,15 +451,25 @@ static vfsfile_t *QDECL VFSW32_OpenInternal(vfsw32path_t *handle, const char *qu
 
 	if (!WinNT)
 	{
+		if (create)	//FTESurf Patch 2748: this branch never told the index of a new file
+			didexist = GetFileAttributesA(osname) != INVALID_FILE_ATTRIBUTES;
 		//FILE_SHARE_DELETE is not supported in 9x, sorry.
 		if (!create && write)
 			h = CreateFileA(osname, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ,	NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 		else if ((write && read) || append)
 			h = CreateFileA(osname, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ,	NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-		else if (write)
-			h = CreateFileA(osname, GENERIC_READ|GENERIC_WRITE, 0,					NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-		else if (read)
-			h = CreateFileA(osname, GENERIC_READ,				FILE_SHARE_READ,	NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+		else if (write)	//FTESurf Patch 375: FILE_SHARE_READ, as the NT branch; sv_sys_win.c never sets WinNT, so the dedicated server always comes here
+			h = CreateFileA(osname, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ,	NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+		else if (read)	//FTESurf Patch 375: a live recording can be read while another handle writes it
+		{
+			DWORD sharing = FILE_SHARE_READ|FILE_SHARE_WRITE;
+#ifdef _WIN64
+			// Dedicated servers leave WinNT unset. x64 is nevertheless NT, so
+			// match the wide reader when a native source owns DELETE access.
+			sharing |= FILE_SHARE_DELETE;
+#endif
+			h = CreateFileA(osname, GENERIC_READ, sharing, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+		}
 		else
 			h = INVALID_HANDLE_VALUE;
 	}
@@ -447,8 +494,8 @@ static vfsfile_t *QDECL VFSW32_OpenInternal(vfsw32path_t *handle, const char *qu
 			h = CreateFileW(wide, GENERIC_READ|GENERIC_WRITE,	FILE_SHARE_READ|FILE_SHARE_DELETE,	NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 		else if (write)
 			h = CreateFileW(wide, GENERIC_READ|GENERIC_WRITE,	FILE_SHARE_READ|FILE_SHARE_DELETE,	NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-		else if (read)
-			h = CreateFileW(wide, GENERIC_READ,					FILE_SHARE_READ|FILE_SHARE_DELETE,	NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+		else if (read)	//FTESurf Patch 375: FILE_SHARE_WRITE, so a reader can copy a file another handle is still writing
+			h = CreateFileW(wide, GENERIC_READ,					FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,	NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 		else
 			h = INVALID_HANDLE_VALUE;
 	}
@@ -460,12 +507,13 @@ static vfsfile_t *QDECL VFSW32_OpenInternal(vfsw32path_t *handle, const char *qu
 		if (handle && quakename && handle->AddFileHash)
 			handle->AddFileHash(handle->hashdepth, quakename, NULL, handle);
 		else
-			FS_FlushFSHashFull();	//FIXME: no idea where this path is. if its inside a quake path, make sure it gets flushed properly. FIXME: his shouldn't be needed if we have change notifications working properly.
+			FS_FlushFSHashSystem(osname);	//FTESurf Patch 2748. FIXME: no idea where this path is. if its inside a quake path, make sure it gets flushed properly. FIXME: his shouldn't be needed if we have change notifications working properly.
 	}
 
 
 	fsize = GetFileSize(h, NULL);
-	if (write || append || text || fsize > 1024*1024*5)
+	//P1568: rbn is an opt-in raw stream; cached 32-bit mmap lengths are not safe here.
+	if (unmapped || write || append || text || fsize > 1024*1024*5)
 	{
 		fsize = 0;
 		mh = INVALID_HANDLE_VALUE;
@@ -497,9 +545,9 @@ static vfsfile_t *QDECL VFSW32_OpenInternal(vfsw32path_t *handle, const char *qu
 #endif
 	file->funcs.ReadBytes = read?VFSW32_ReadBytes:NULL;
 	file->funcs.WriteBytes = (write||append)?VFSW32_WriteBytes:NULL;
-	file->funcs.Seek = VFSW32_Seek;
-	file->funcs.Tell = VFSW32_Tell;
-	file->funcs.GetLen = VFSW32_GetSize;
+	file->funcs.Seek = unmapped?VFSW32_StreamSeek:VFSW32_Seek;
+	file->funcs.Tell = unmapped?VFSW32_StreamTell:VFSW32_Tell;
+	file->funcs.GetLen = unmapped?VFSW32_StreamGetSize:VFSW32_GetSize;
 	file->funcs.Close = VFSW32_Close;
 	file->funcs.Flush = VFSW32_Flush;
 	file->hand = h;
@@ -542,6 +590,36 @@ static vfsfile_t *QDECL VFSW32_OpenVFS(searchpathfuncs_t *handle, flocation_t *l
 	vfsw32path_t *wp = (void*)handle;
 	return VFSW32_OpenInternal(wp, loc->rawname+strlen(wp->rootpath)+1, loc->rawname, mode);
 }
+qboolean VFSOS_IsWithinMount(vfsfile_t *file, const flocation_t *loc)
+{
+	typedef DWORD (WINAPI *finalpathfn)(HANDLE, LPWSTR, DWORD, DWORD);
+	finalpathfn finalpath;
+	const vfsw32path_t *wp;
+	wchar_t native[MAX_OSPATH], root[MAX_OSPATH], path[MAX_OSPATH];
+	HANDLE dir, opened;
+	DWORD nroot, npath;
+
+	if (loc->search->handle->OpenVFS != VFSW32_OpenVFS || file->Close != VFSW32_Close)
+		return false;
+	finalpath = (finalpathfn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetFinalPathNameByHandleW");
+	if (!finalpath)
+		return false;
+	wp = (const vfsw32path_t *)loc->search->handle;
+	widen(native, sizeof(native), wp->rootpath);
+	dir = CreateFileW(native, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+	if (dir == INVALID_HANDLE_VALUE)
+		return false;
+	opened = ((vfsw32file_t *)file)->hand;
+	nroot = finalpath(dir, root, countof(root), 0);
+	npath = finalpath(opened, path, countof(path), 0);
+	CloseHandle(dir);
+	if (!nroot || nroot >= countof(root) || !npath || npath >= countof(path) || GetFileType(opened) != FILE_TYPE_DISK)
+		return false;
+	if (root[nroot-1] == L'\\') --nroot;
+	return npath > nroot && path[nroot] == L'\\' && !wcsncmp(root, path, nroot);
+}
+
 static void QDECL VFSW32_ClosePath(searchpathfuncs_t *handle)
 {
 	vfsw32path_t *wp = (void*)handle;

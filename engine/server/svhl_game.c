@@ -2130,6 +2130,7 @@ static void SVHL_RunCmdR(hledict_t *ed, usercmd_t *ucmd)
 				continue;
 
 			pe = &pmove.physents[pmove.numphysent];
+			pe->slideflags = 0;	/*FTESurf Patch 280: pe is not memset here; the byte must not be stale*/
 			switch(other->v.skin)
 			{
 			case Q1CONTENTS_EMPTY:
@@ -2195,6 +2196,7 @@ static void SVHL_RunCmdR(hledict_t *ed, usercmd_t *ucmd)
 	}
 	else
 		VectorClear(pmove.basevelocity);
+	pmove.momlimit = pmove.momslide = 0;	pmove.momcool = 0;	//FTESurf Patch 882: no trigger state here
 
 	PM_PlayerMove(sv.gamespeed);
 

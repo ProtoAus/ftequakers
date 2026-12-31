@@ -315,6 +315,7 @@ static searchpathfuncs_t *QDECL FSGMA_LoadArchive(vfsfile_t *file, searchpathfun
 			break;
 
 		pak->files = plugfuncs->Realloc(pak->files, sizeof(*pak->files) * (pak->num_files + 1));
+		memset(&pak->files[pak->num_files].bucket, 0, sizeof(pak->files[pak->num_files].bucket));	//FTESurf Patch 2748: fs.c takes a hash there for its own
 
 		// read path, len, crc
 		VFS_READZ(file, pak->files[pak->num_files].name, sizeof(pak->files[pak->num_files].name));

@@ -30,12 +30,29 @@ typedef struct vpk_s
 
 	qbyte *treedata;	//raw file list
 	size_t treesize;
+	/*
+	FTESurf Patch 181: where this _dir.vpk's OWN file data starts.
+
+	An entry whose archiveindex is 0x7fff is not in a numbered sibling at all --
+	its payload sits in the _dir.vpk, after the tree (or, when archivesize is 0,
+	entirely in its preload bytes inside the tree).  FSVPK_OpenVFS used to treat
+	0x7fff as an out-of-range fragment index and return NULL, so every such file
+	was findable and unreadable: FindFile reports FF_FOUND and the right length,
+	the open then fails, and the caller can only conclude the file is missing.
+
+	That is 18,657 of CS:GO's 133,676 pak01 entries -- 14% -- including small
+	materials like concrete/tunnel_concretewall_01b.vmt, which is how this was
+	found: surf_tensor2 reported it unresolved even with CS:GO mounted, while
+	`flocate` cheerfully printed "File is 433 bytes ... inside pak01_dir.vpk".
+	*/
+	size_t databaseofs;
 
 	struct vpk_s	**fragments;
 	size_t numfragments;
 
 	void		*mutex;
 	vfsfile_t	*handle;
+	qofs_t rawsize;
 	unsigned int filepos;	//the pos the subfiles left it at (to optimize calls to vfs_seek)
 	int references;	//seeing as all vfiles from a pak file use the parent's vfsfile, we need to keep the parent open until all subfiles are closed.
 
@@ -70,6 +87,13 @@ typedef struct
 	unsigned int signaturesize;
 } dvpkheader_t;
 
+//FTESurf Patch 1625: a file whose numbered archive did not open is not installed: FLocate and BuildHash skip it,
+//so the lookup falls through to another copy or to the missing-material colours instead of "found, unreadable".
+static qboolean FSVPK_InLostArchive(const vpk_t *pak, const mvpkfile_t *pf)
+{
+	unsigned int frag = (pf->file->archiveindex[0]<<0)|(pf->file->archiveindex[1]<<8);
+	return frag != 0x7fff && (frag >= pak->numfragments || !pak->fragments || !pak->fragments[frag]);
+}
 static void QDECL FSVPK_GetPathDetails(searchpathfuncs_t *handle, char *out, size_t outlen)
 {
 	vpk_t *pak = (void*)handle;
@@ -92,7 +116,8 @@ static void QDECL FSVPK_ClosePath(searchpathfuncs_t *handle)
 		return;	//not free yet
 
 
-	VFS_CLOSE (pak->handle);
+	if (pak->handle)
+		VFS_CLOSE(pak->handle);
 
 	Sys_DestroyMutex(pak->mutex);
 	for (i = 0; i < pak->numfragments; i++)
@@ -112,6 +137,8 @@ static void QDECL FSVPK_BuildHash(searchpathfuncs_t *handle, int depth, void (QD
 
 	for (i = 0; i < pak->numfiles; i++)
 	{
+		if (FSVPK_InLostArchive(pak, &pak->files[i]))
+			continue;	//FTESurf Patch 1625
 		AddFileHash(depth, pak->files[i].name, &pak->files[i].bucket, &pak->files[i]);
 	}
 }
@@ -149,6 +176,8 @@ static unsigned int QDECL FSVPK_FLocate(searchpathfuncs_t *handle, flocation_t *
 		}
 	}
 
+	if (pf && FSVPK_InLostArchive(pak, pf))
+		return FF_NOTFOUND;	//FTESurf Patch 1625
 	if (pf)
 	{
 		if (loc)
@@ -156,8 +185,9 @@ static unsigned int QDECL FSVPK_FLocate(searchpathfuncs_t *handle, flocation_t *
 			loc->fhandle = pf;
 			*loc->rawname = 0;
 			loc->offset = (qofs_t)-1;
+			//FTESurf Patch 1417: unsigned -- byte 3 at 0x80 or more made an int negative, sign-extended into qofs_t
 			loc->len =	 ((pf->file->preloadsize[0]<<0)|(pf->file->preloadsize[1]<<8))
-						+((pf->file->archivesize[0]<<0)|(pf->file->archivesize[1]<<8)|(pf->file->archivesize[2]<<16)|(pf->file->archivesize[3]<<24));
+						+(qofs_t)(((unsigned int)pf->file->archivesize[0]<<0)|((unsigned int)pf->file->archivesize[1]<<8)|((unsigned int)pf->file->archivesize[2]<<16)|((unsigned int)pf->file->archivesize[3]<<24));
 		}
 		return FF_FOUND;
 	}
@@ -172,12 +202,13 @@ static int QDECL FSVPK_EnumerateFiles (searchpathfuncs_t *handle, const char *ma
 
 	for (num = 0; num<(int)pak->numfiles; num++)
 	{
-		if (filefuncs->WildCmp(match, pak->files[num].name))
+		// NULL is the operator's complete raw inventory request.
+		if (!match || filefuncs->WildCmp(match, pak->files[num].name))
 		{
 			file = &pak->files[num];
 			//FIXME: time 0? maybe use the pak's mtime?
 			size = ((file->file->preloadsize[0]<<0)|(file->file->preloadsize[1]<<8))
-				  +((file->file->archivesize[0]<<0)|(file->file->archivesize[1]<<8)|(file->file->archivesize[2]<<16)|(file->file->archivesize[3]<<24));
+				  +(qofs_t)(((unsigned int)file->file->archivesize[0]<<0)|((unsigned int)file->file->archivesize[1]<<8)|((unsigned int)file->file->archivesize[2]<<16)|((unsigned int)file->file->archivesize[3]<<24));
 			if (!func(file->name, size, 0, parm, handle))
 				return false;
 		}
@@ -233,7 +264,7 @@ static int QDECL VFSVPK_ReadBytes (struct vfsfile_s *vfs, void *buffer, int byte
 	{
 		if (preread)
 			return preread;
-		return -1;
+		return 0; // normal bounded EOF, not a failed stream read
 	}
 
 	if (Sys_LockMutex(vfsp->parentpak->mutex))
@@ -298,9 +329,22 @@ static vfsfile_t *QDECL FSVPK_OpenVFS(searchpathfuncs_t *handle, flocation_t *lo
 		return NULL; //urm, unable to write/append
 
 	frag = (f->file->archiveindex[0]<<0)|(f->file->archiveindex[1]<<8);
-	if (frag >= pack->numfragments || !pack->fragments[frag])
+	/*
+	FTESurf Patch 181: 0x7fff means "in this _dir.vpk", not "fragment 32767".
+
+	Valve uses that sentinel for entries whose payload was kept in the directory
+	file -- typically small ones stored wholly in their preload bytes, where
+	archivesize is 0 and there is nothing to seek to at all.  Treating it as a
+	fragment index made every one of them unreadable (14% of CS:GO's pak01), and
+	unreadable in the most confusing possible way, since FSVPK_FLocate above
+	still answers FF_FOUND with the correct length.  See vpk_t::databaseofs.
+	*/
+	if (frag == 0x7fff)
+		;	//pack stays as the dir file; startpos is offset from its data section below
+	else if (frag >= pack->numfragments || !pack->fragments[frag])
 		return NULL;
-	pack = pack->fragments[frag];
+	else
+		pack = pack->fragments[frag];
 
 	vfs = plugfuncs->Malloc(sizeof(vfsvpk_t));
 
@@ -316,7 +360,9 @@ static vfsfile_t *QDECL FSVPK_OpenVFS(searchpathfuncs_t *handle, flocation_t *lo
 	vfs->preloaddata = (const qbyte*)f->file + sizeof(*f->file);
 	vfs->preloadsize = (f->file->preloadsize[0]<<0) | (f->file->preloadsize[1]<<8);
 
-	vfs->startpos = (f->file->archiveoffset[0]<<0)|(f->file->archiveoffset[1]<<8)|(f->file->archiveoffset[2]<<16)|(f->file->archiveoffset[3]<<24);
+	vfs->startpos = (qofs_t)(((unsigned int)f->file->archiveoffset[0]<<0)|((unsigned int)f->file->archiveoffset[1]<<8)|((unsigned int)f->file->archiveoffset[2]<<16)|((unsigned int)f->file->archiveoffset[3]<<24));
+	if (frag == 0x7fff)
+		vfs->startpos += pack->databaseofs;	//FTESurf Patch 181: relative to the dir's data section, which begins after the tree
 	vfs->length = loc->len;
 	vfs->currentpos = 0;
 
@@ -346,7 +392,29 @@ static void QDECL FSVPK_ReadFile(searchpathfuncs_t *handle, flocation_t *loc, ch
 	VFS_CLOSE(f);
 }
 
-static unsigned int FSVPK_WalkTree(vpk_t *vpk, const char *start, const char *end)
+/*FTESurf Patch 2923: besides materials, the three models of Half-Life 2's rocket launcher (first person, held, its
+  missile), exact names: the stand-in for a player without Quake.  Collision, scripts and every other model stay out.*/
+static qboolean FSVPK_SharedVisual(const char *path, const char *name, const char *ext)
+{
+	static const char *const launcher[] = {"v_rpg", "w_rocket_launcher", "w_missile_launch"};
+	size_t i, l;
+	if (strstr(path, "..") || strchr(path, '\\') || strpbrk(name, "/\\"))
+		return false;
+	if (!Q_strcasecmp(path, "materials") || !Q_strncasecmp(path, "materials/", 10))
+		return !Q_strcasecmp(ext, "vmt") || !Q_strcasecmp(ext, "vtf");
+	if (Q_strcasecmp(path, "models/weapons"))
+		return false;
+	for (i = 0; i < countof(launcher); i++)
+	{
+		l = strlen(launcher[i]);
+		if (!Q_strncasecmp(name, launcher[i], l))
+			return (!name[l] && (!Q_strcasecmp(ext, "mdl") || !Q_strcasecmp(ext, "vvd"))) ||
+				(!Q_strcasecmp(name + l, ".dx90") && !Q_strcasecmp(ext, "vtx"));
+	}
+	return false;
+}
+
+static unsigned int FSVPK_WalkTree(vpk_t *vpk, const char *start, const char *end, qboolean visualonly)
 {	//the weird arrangement of these files is presumably an indicator of how source handles its file types.
 	const char *ext, *path, *name;
 	const dvpkfile_t *file;
@@ -357,12 +425,14 @@ static unsigned int FSVPK_WalkTree(vpk_t *vpk, const char *start, const char *en
 		ext = start;
 		if (!*ext)
 		{
-			start++;
-			break;
+			return !visualonly || start + 1 == end ? files : 0;
 		}
-		if (ext[0] == ' ' && !ext[1])
+		start = memchr(start, 0, end - start);
+		if (!start)
+			return 0;
+		if (start - ext == 1 && *ext == ' ')
 			ext = "";
-		start += strlen(start)+1;
+		start++;
 		while(start < end)
 		{	//paths
 			path = start;
@@ -371,9 +441,12 @@ static unsigned int FSVPK_WalkTree(vpk_t *vpk, const char *start, const char *en
 				start++;
 				break;
 			}
-			if (path[0] == ' ' && !path[1])
+			start = memchr(start, 0, end - start);
+			if (!start)
+				return 0;
+			if (start - path == 1 && *path == ' ')
 				path = "";
-			start += strlen(start)+1;
+			start++;
 			while(start < end)
 			{	//names
 				name = start;
@@ -382,18 +455,25 @@ static unsigned int FSVPK_WalkTree(vpk_t *vpk, const char *start, const char *en
 					start++;
 					break;
 				}
-				if (name[0] == ' ' && !name[1])
+				start = memchr(start, 0, end - start);
+				if (!start)
+					return 0;
+				if (start - name == 1 && *name == ' ')
 					name = "";
-				start += strlen(start)+1;
+				if ((size_t)(end - ++start) < sizeof(*file))
+					return 0;
 
 				file = (const dvpkfile_t*)start;
 				preloadsize = (file->preloadsize[0]<<0) | (file->preloadsize[1]<<8);
-				start += sizeof(*file)+preloadsize;
-				if (start > end)
-					return 0;	//truncated...
+				if ((size_t)(end - start) < sizeof(*file) + preloadsize)
+					return 0;
+				start += sizeof(*file) + preloadsize;
 				if (file->sentinel[0] != 0xff || file->sentinel[1] != 0xff)
 					return 0;	//sentinel failure
-//				Con_Printf("Found file %s%s%s%s%s\n", path, *path?"/":"", name, *ext?".":"", ext);
+				// Sibling-game packs are visual fallbacks, not a source of maps, models,
+				// scripts or collision. Only expose VMT/VTF files below materials/ (and the launcher's models).
+				if (visualonly && !FSVPK_SharedVisual(path, name, ext))
+					continue;
 				if (!vpk)
 					files++;
 				else if (files < vpk->numfiles)
@@ -403,14 +483,34 @@ static unsigned int FSVPK_WalkTree(vpk_t *vpk, const char *start, const char *en
 					filefuncs->CleanUpPath(vpk->files[files].name);	//just in case...
 					vpk->files[files].file = file;
 
-					if (vpk->numfragments < frag+1)
+					//FTESurf Patch 1625: 0x7fff is "inside the _dir.vpk" (P181), not an archive -- counting it made
+					//every pack with inline entries probe 32768 sibling names at mount.
+					if (frag != 0x7fff && vpk->numfragments < frag+1)
 						vpk->numfragments = frag+1;
 					files++;
 				}
 			}
 		}
 	}
-	return files;
+	return visualonly ? 0 : files;
+}
+
+static qboolean FSVPK_HasVisualPayload(const vpk_t *pak, const dvpkfile_t *file)
+{
+	unsigned int frag = file->archiveindex[0] | (file->archiveindex[1] << 8);
+	qofs_t offset = (unsigned int)file->archiveoffset[0] | ((unsigned int)file->archiveoffset[1] << 8) |
+		((unsigned int)file->archiveoffset[2] << 16) | ((unsigned int)file->archiveoffset[3] << 24);
+	qofs_t bytes = (unsigned int)file->archivesize[0] | ((unsigned int)file->archivesize[1] << 8) |
+		((unsigned int)file->archivesize[2] << 16) | ((unsigned int)file->archivesize[3] << 24);
+	qofs_t size;
+
+	if (frag == 0x7fff)
+		size = pak->rawsize;
+	else if (frag < pak->numfragments && pak->fragments[frag])
+		size = pak->fragments[frag]->rawsize;
+	else
+		return false;
+	return bytes ? offset <= size && bytes <= size - offset : file->preloadsize[0] || file->preloadsize[1];
 }
 
 searchpathfuncs_t *QDECL FSVVPK_LoadArchive(vfsfile_t *file, searchpathfuncs_t *parent, const char *filename, const char *desc, const char *prefix);
@@ -436,18 +536,23 @@ static searchpathfuncs_t *QDECL FSVPK_LoadArchive (vfsfile_t *file, searchpathfu
 	qbyte			*tree;
 	unsigned int	frag;
 	unsigned int tablesize;
+	size_t			treestart = 0;	//FTESurf Patch 181: where the tree begins, so the data section after it can be located
+	// Private mode used by the native HL2 sibling fallback; an older plugin refuses it.
+	qboolean visualonly = prefix && !strcmp(prefix, ":ftesurf-hl2-visual:");
 
 	packhandle = file;
 	if (packhandle == NULL)
 		return NULL;
 
-	if (prefix && *prefix)
-		return NULL;	//not supported at this time
+	if ((prefix && *prefix && !visualonly) || (visualonly && !parent))
+		return NULL;
 
+	memset(&header, 0, sizeof(header));
 	read = VFS_READ(packhandle, &header, sizeof(header));
 	header.magic = LittleLong(header.magic);
 	header.version = LittleLong(header.version);
 	header.tablesize = LittleLong(header.tablesize);
+	header.filedatasize = LittleLong(header.filedatasize);
 
 	header.filedatasize = LittleLong(header.filedatasize);
 	header.archivemd5size = LittleLong(header.archivemd5size);
@@ -458,20 +563,24 @@ static searchpathfuncs_t *QDECL FSVPK_LoadArchive (vfsfile_t *file, searchpathfu
 	{	//this will include the non-dir files too.
 //		Con_Printf("%s is not a vpk\n", desc);
 
+		if (visualonly)
+			return NULL;
+
 		/* HACK: pre 2009 Left4Dead */
 		if (header.magic == 7630198) {
 			VFS_SEEK(packhandle, 0);
 			tablesize = 1313113;
+			treestart = 0;
 		} else {
 			// try to load as vtmb vpk
 			return FSVVPK_LoadArchive(file, parent, filename, desc, prefix);
 		}
 	} else {
-		i = LittleLong(header.version);
+		i = header.version;
 		if (i == 2)
-			;//VFS_SEEK(packhandle, 7*sizeof(int));
+			treestart = 7*sizeof(int);	//already there -- the header read above consumed exactly this much
 		else if (i == 1)
-			VFS_SEEK(packhandle, 3*sizeof(int));
+			VFS_SEEK(packhandle, 3*sizeof(int)), treestart = 3*sizeof(int);
 		else
 		{
 			Con_Printf("vpk %s is version %x (unspported)\n", desc, i);
@@ -480,17 +589,28 @@ static searchpathfuncs_t *QDECL FSVPK_LoadArchive (vfsfile_t *file, searchpathfu
 		tablesize = header.tablesize;
 	}
 	
+	if (visualonly && (tablesize > 64*1024*1024 || (qofs_t)treestart + tablesize > VFS_GETLEN(file) ||
+		(header.version == 2 && read != sizeof(header))))
+		return NULL;
 	tree = plugfuncs->Malloc(tablesize);
 	read = VFS_READ(packhandle, tree, tablesize);
-
-	numpackfiles = FSVPK_WalkTree(NULL, tree, tree+read);
+	if (read <= 0 || (visualonly && (unsigned int)read != tablesize) ||
+		!(numpackfiles = FSVPK_WalkTree(NULL, tree, tree + read, visualonly)))
+	{
+		plugfuncs->Free(tree);
+		return NULL;
+	}
 
 	vpk = (vpk_t*)plugfuncs->Malloc (sizeof (*vpk) + sizeof(*vpk->files)*(numpackfiles-1));
 	vpk->treedata = tree;
 	vpk->treesize = read;
+	vpk->databaseofs = treestart + tablesize;	//FTESurf Patch 181
 	vpk->numfiles = numpackfiles;
 	vpk->numfragments = 0;
-	vpk->numfiles = FSVPK_WalkTree(vpk, tree, tree+read);
+	vpk->numfiles = FSVPK_WalkTree(vpk, tree, tree + read, visualonly);
+	vpk->rawsize = VFS_GETLEN(file) - vpk->databaseofs;
+	if (visualonly && header.version == 2 && header.filedatasize < vpk->rawsize)
+		vpk->rawsize = header.filedatasize;
 
 	strcpy (vpk->descname, desc);
 	vpk->handle = packhandle;
@@ -500,8 +620,6 @@ static searchpathfuncs_t *QDECL FSVPK_LoadArchive (vfsfile_t *file, searchpathfu
 	vpk->references++;
 
 	vpk->mutex = Sys_CreateMutex();
-
-	Con_Printf ("Added vpkfile %s (%i files)\n", desc, numpackfiles);
 
 	vpk->pub.fsver			= FSVER;
 	vpk->pub.GetPathDetails = FSVPK_GetPathDetails;
@@ -534,10 +652,48 @@ static searchpathfuncs_t *QDECL FSVPK_LoadArchive (vfsfile_t *file, searchpathfu
 		vpk->fragments[frag] = f = (vpk_t*)plugfuncs->Malloc(sizeof(*f));
 //		Q_strncpyz(f->descname, splitname, sizeof(f->descname));
 		f->handle = packhandle;
-//		f->rawsize = VFS_GETLEN(f->raw);
+		f->rawsize = VFS_GETLEN(packhandle);
 		f->references = 1;
 		f->mutex = Sys_CreateMutex();
 		f->pub.ClosePath			= FSVPK_ClosePath;
+	}
+	if (visualonly)
+	{
+		for (i = 0; i < vpk->numfiles; i++)
+			if (!FSVPK_HasVisualPayload(vpk, vpk->files[i].file))
+			{
+				// The caller owns the directory file on failure; free everything else.
+				vpk->handle = NULL;
+				FSVPK_ClosePath(&vpk->pub);
+				return NULL;
+			}
+		return &vpk->pub;
+	}
+	Con_Printf("Added vpkfile %s (%i files)\n", desc, numpackfiles);
+	//FTESurf Patch 1625: say so when archives are gone -- a half-moved or half-deleted Steam install on another drive
+	//(Lex, 20 Nov: CS:S read from a dirty Windows volume) used to mount "found" and then fail every open.
+	{
+		unsigned int lostfiles = 0, lostparts = 0, firstlost = ~0u;
+		for (i = 0; i < vpk->numfiles; i++)
+			if (FSVPK_InLostArchive(vpk, &vpk->files[i]))
+				lostfiles++;
+		for (frag = 0; frag < vpk->numfragments; frag++)
+			if (!vpk->fragments[frag])
+			{
+				for (i = 0; i < vpk->numfiles; i++)
+					if (((vpk->files[i].file->archiveindex[0]<<0)|(vpk->files[i].file->archiveindex[1]<<8)) == frag)
+						break;
+				if (i < vpk->numfiles)
+				{
+					lostparts++;
+					if (firstlost == ~0u)
+						firstlost = frag;
+				}
+			}
+		if (lostfiles)
+			Con_Printf(CON_WARNING "%s: %u archive part(s) missing or unreadable (first: _%03u.vpk), so %u of its %i files\n"
+				"  are treated as not installed.  Verify the game's files in Steam (Properties > Installed Files).\n",
+				desc, lostparts, firstlost, lostfiles, (int)vpk->numfiles);
 	}
 	return &vpk->pub;
 }

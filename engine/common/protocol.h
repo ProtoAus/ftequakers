@@ -88,8 +88,73 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define PEXT2_STUNAWARE				0x00000100	//changes the netchan to biased-bigendian (so lead two bits are 1 and not stun's 0, so we don't get confused)
 #define PEXT2_VRINPUTS				0x00000200	//clc_move changes, more buttons etc. vr stuff!
 #define PEXT2_LERPTIME				0x00000400	//fitz-bloat parity. redefines UF_16BIT as UF_LERPEND in favour of length coding.
+//nettest Patch 125: network Half-Life bone controllers (SSQC .bonecontrol1..5).
+//They already existed on both sides - framestate_t.bonecontrols is read by
+//HLMDL_GetBoneData_Internal, and the SSQC fields are in progdefs - but nothing
+//ever carried them across the wire, so a server-side HL model could not aim,
+//swivel or open its mouth.  Sent as 5 bytes inside the existing UF_BONEDATA
+//payload under a spare flag bit, and ONLY when this extension is negotiated:
+//an old client reads that flag byte and Host_EndGames on unknown bits, so the
+//gate is what keeps old clients and existing demos working.
+#define PEXT2_BONECONTROLS			0x00000800	//qbyte bonecontrol[5] in UF_BONEDATA
+//nettest Patch 131: network the Half-Life model BODYGROUP (SSQC .body).
+//gl_hlmdl.c has read `0/*rent->body*/` since forever, so every studiomodel in
+//the game has been drawn wearing bodygroup 0 - which is why Barney's pistol is
+//in his holster (barney.mdl spawns at BARNEY_BODY_GUNHOLSTERED and only reaches
+//GUNDRAWN via a bodygroup change), why a corpse that has dropped its weapon
+//still has one welded to its hand, and why the hgrunt's shotgun and commander
+//variants all look identical.  .body was already parsed and stored by the
+//monster spawner and read by nothing at all.
+//
+//Its OWN extension bit rather than riding on PEXT2_BONECONTROLS: that flag byte
+//is parsed strictly and an engine build with 0x20 but not 0x10 would drop the
+//connection on the new bit, which includes every demo recorded before today.
+#define PEXT2_BODYGROUP				0x00001000	//qbyte body in UF_BONEDATA
+//nettest Patch 155: network the animation PLAYBACK RATE (HL's pev->framerate).
+//
+//The client has always derived an HL model's playback clock entirely by itself:
+//CL_LerpNetFrameState (cl_ents.c) sets frametime[0] = servertime - the moment
+//.frame last CHANGED, and CL_UpdateNetFrameLerpState stamps that moment locally.
+//The rate is therefore hardcoded to exactly 1 and the phase to "from zero", and
+//no amount of QC could say otherwise.  Three separate places in the mod had
+//already written that limit down as unfixable-without-an-engine-change:
+//sv_ai_core.qc (Barney's pev->framerate=1.5 firing speed-up), sv_xen_flora.qc
+//and mon_flock.qc.
+//
+//Nothing in the RENDERER ever needed fixing.  HL_SetupBones (gl_hlmdl.c) is a
+//pure function of frametime - frame1 = (int)(frametime * sequence->timing),
+//lerp to frame1+1, wrap or clamp - with no accumulator and no assumption that
+//time moves forwards.  A decreasing frametime plays the sequence backwards,
+//correctly interpolated, and always could.  So this extension carries the one
+//number that was missing rather than adding any playback machinery.
+//
+//Sent as a signed short inside the existing UF_BONEDATA payload under the next
+//spare flag bit, gated exactly like the two above: an old client parses that
+//flag byte strictly and Host_EndGames on unknown bits, which is what keeps old
+//clients and existing demos working.
+#define PEXT2_FRAMERATE				0x00002000	//short animrate in UF_BONEDATA
+
+//FTESurf: entity_state_t.u.q1.velocity is a signed short at 1/8 unit, so it wraps
+//hard at +-4096 units/sec per axis -- and the encoder (sv_ents.c) assigned a float
+//straight into it with no bound, so 4200 became -3992 and the client re-seeded its
+//prediction backwards every packet.  The QW path has no prediction-error smoothing,
+//so that reads on screen as per-frame positional flicker rather than a rubber-band.
+//
+//Surf maps that raise sv_maxvelocity past 3500 (surf_sandtraps2) reach that ceiling
+//in normal play, so the range has to actually go up rather than merely stop wrapping.
+//This extension widens the wire field to 32 bits at the SAME 1/8-unit scale, so
+//precision is unchanged and only the range grows (to +-268 million).  Keeping the
+//fixed-point scale rather than switching to floats means every consumer's existing
+//*8 / *(1/8.0) arithmetic and the delta-compression comparisons all still hold.
+//The encoder ALSO saturates now, so a client or demo without this bit degrades to
+//a clamp at 4095.875 instead of inverting.
+#define PEXT2_BIGVELOCITY			0x00004000	//32-bit 1/8-unit velocity instead of 16-bit
+//FTESurf Patch 2970: the same 32 bits carry the velocity as an IEEE float. At 1/8 unit a prediction restarted from a
+//snapshot was up to 0.03 units off for as long as it lasted, and a fall that ended on a trigger's face fired it a command
+//early or late.
+#define PEXT2_EXACTVELOCITY			0x00008000
 #define PEXT2_SERVERADVERTISE		~0u
-#define PEXT2_CLIENTSUPPORT			(PEXT2_PRYDONCURSOR|PEXT2_VOICECHAT|PEXT2_SETANGLEDELTA|PEXT2_REPLACEMENTDELTAS|PEXT2_MAXPLAYERS|PEXT2_PREDINFO|PEXT2_NEWSIZEENCODING|PEXT2_INFOBLOBS|PEXT2_STUNAWARE|PEXT2_VRINPUTS|PEXT2_LERPTIME) //warn if we see bits not listed here.
+#define PEXT2_CLIENTSUPPORT			(PEXT2_PRYDONCURSOR|PEXT2_VOICECHAT|PEXT2_SETANGLEDELTA|PEXT2_REPLACEMENTDELTAS|PEXT2_MAXPLAYERS|PEXT2_PREDINFO|PEXT2_NEWSIZEENCODING|PEXT2_INFOBLOBS|PEXT2_STUNAWARE|PEXT2_VRINPUTS|PEXT2_LERPTIME|PEXT2_BONECONTROLS|PEXT2_BODYGROUP|PEXT2_FRAMERATE|PEXT2_BIGVELOCITY|PEXT2_EXACTVELOCITY) //warn if we see bits not listed here.
 #define PEXT2_DEPRECATEDORNEW		(PEXT2_INFOBLOBS|PEXT2_VRINPUTS|PEXT2_LERPTIME) //extensions that are outdated
 #define PEXT2_MVDSUPPORT			(PEXT2_CLIENTSUPPORT&~PEXT2_DEPRECATED&~PEXT2_STUNAWARE)	//pext2 extensions to use when recording mvds.
 
@@ -367,6 +432,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define svcfte_csqcentities_sized	92	//entity lump for csqc (with size info)
 #define svcfte_setanglebase			93	//updates the base angle (and optionally locks the view, otherwise nudging it without race conditions.)
 #define svcfte_spawnstaticsound2	94	//*sigh*
+//FTESurf Patch 1942: stat 179 (Source prediction phase) in binary, only to a client whose userinfo has *phasebin:
+//[byte] flags (1: stamina follows) [byte] owner [long] command tag (hi<<16|lo) [float] carry [float] stamina
+#define svcfte_sourcephase			95
 
 //fitz svcs
 #define svcfitz_skybox				37
@@ -651,6 +719,61 @@ enum {
 #define PF_INWATER		(1u<<31) //for network smartjump.
 
 
+
+/*
+FTESurf: the Source movement's state (pm_player.c) that has to survive from one
+usercmd to the next AND be replayed bit-identically by the client's
+prediction, or client and server diverge.
+
+The duck fields are why this is not optional: ducking changes the collision
+hull, so a client replaying a move without knowing it was ducked traces a
+72-unit box where the server traced a 54-unit one -- and unlike most
+prediction misses that one is permanent rather than self-correcting.
+
+Server: one per client_t.  Client: one per player_state_t, plus one in the
+acked-propagation struct (playerpredprop_s).  Declared here rather than in
+pmove.h because client.h needs it and is included first
+(client/quakedef.h:186 vs :196).
+*/
+typedef struct
+{
+	float		surfacefriction;
+	float		ducktime;		//milliseconds, counts down from 1000
+	qboolean	ducking;
+	qboolean	ducked;
+	float		msec_carry;		//fixed-tick remainder, seconds
+	int			oldbuttons;
+	float		stamina;		//milliseconds until the player is rested after a jump
+	float		rampoff;		//seconds since we last clipped a ramp plane.
+								//Carried because the arrival gate ("were you
+								//actually in the air first?") spans commands --
+								//without it, sustained surfing re-boards every
+								//tick, which is the failure mode the surf
+								//community's own 25u/s plugin rule has.
+	float		boardcount;		//monotonic count of ramp entries, so QC can
+								//edge-detect without a timestamp
+	float		rampcontact;	//1 while riding a ramp.  Carried, not merely
+								//per-tick, because at high framerates most
+								//usercmds run ZERO ticks -- and an uncarried
+								//flag would then still hold whichever client
+								//moved last.
+	qboolean	srcladder;		//FTESurf Patch 260: on a ladder.  Carried because the
+								//probe distance and the probe DIRECTION both depend on
+								//it -- Momentum traces 10 units along the remembered
+								//ladder normal while attached and only 2 units along
+								//your input while not, so a lost flag does not merely
+								//drop you, it changes where the next trace even looks.
+	vec3_t		srcladdernormal;//the attached ladder's plane normal; the whole climb is
+								//expressed relative to it, so it must survive a replay
+								//or the client and server climb along different axes.
+	vec3_t		portaloffset; // transient view correction; carried through prediction replay
+	int			landticks;	//FTESurf Patch 882: ticks since landing, for PMLIM_BHOP's cooldown
+	float		waterjumpremaining;	//P916: Source water-lip assist, seconds
+	vec2_t		waterjumpdir;		//wall-normal XY push, not recomputed from view
+	qboolean	agwaterjump;	//optional AG movement only; carried in prediction rings
+	int			movekeys;		//Patch 3045: PMKEYS_*, the new ahop only
+	float		movelegs;		//and its legs drawn up after a jump, milliseconds left
+} pmsourcestate_t;
 
 // player move types
 #define PMC_NORMAL			0		// normal ground movement
@@ -1244,7 +1367,13 @@ typedef struct entity_state_s
 			short vangle[3];
 
 			short movement[3];
-			short velocity[3]; // 1/8th
+			//FTESurf: was `short`, which wrapped at +-4096 units/sec and inverted the
+			//sign, so a surf map with sv_maxvelocity raised past 3500 re-seeded client
+			//prediction backwards every packet.  Still 1/8-unit fixed point -- only the
+			//range changed -- so every consumer's *8 and *(1/8.0) is untouched.  The
+			//WIRE width is still 16 bits unless PEXT2_BIGVELOCITY was negotiated.
+			int velocity[3]; // 1/8th
+			vec3_t exactvelocity;	//FTESurf Patch 2970: velocity/8 when PEXT2_EXACTVELOCITY was not negotiated
 
 			unsigned short weaponframe;
 			unsigned char gravitydir[2];	//pitch/yaw, no roll
@@ -1261,6 +1390,44 @@ typedef struct entity_state_s
 
 	unsigned short		baseframe;
 	qbyte				basebone;
+	//nettest Patch 125: HL bone controllers, as DEGREES in 1/64 fixed point.
+	//
+	//NOT the 0-255 byte Half-Life networks.  FTE's own convention differs: the
+	//SSQC/CSQC .bonecontrolN fields and framestate_t.bonecontrols are consumed by
+	//HL_CalcBoneAdj (gl_hlmdl.c:988) as `M_PI * value / 180` after clamping to the
+	//controller's [start,end] DEGREE range - so the value is an angle, and it is
+	//signed.  A byte would clip every controller whose range crosses zero, which
+	//is most of them (a turret's yaw is typically -90..90).
+	//
+	//1/64 gives +-512 degrees at 0.016 degree steps: wider than any real
+	//controller range and finer than anyone can see, for 2 bytes.
+	short				bonecontrol[5];
+#define ES_BONECONTROL_SCALE 64.0
+	//nettest Patch 131: the Half-Life bodygroup selector.  One byte is the whole
+	//range GoldSrc has - studiomdl packs every bodypart into a single integer as
+	//index = sum(choice_i * base_i), and the largest model in the corpus
+	//(hgrunt_opfor.mdl: 1 x 8 x 4 x 4) needs 128 values.
+	qbyte				bodygroup;
+	//nettest Patch 155: the animation playback rate, as a multiplier in 1/64
+	//fixed point, BIASED so that the wire zero means normal speed.
+	//
+	//The bias is what keeps this free.  entity_state_t baselines are memset to
+	//zero and the overwhelming majority of entities never touch the rate, so an
+	//unbiased encoding would make "1.0" a permanent delta miss on every single
+	//animating entity.  Biased, the common case is 0 == 0 and the field costs
+	//nothing until something actually asks for a non-standard rate.
+	//
+	//Signed, because negative IS the point: the way from one pose to
+	//another can be the way back of a sequence, and HL's tentacle then
+	//plays it at rate -1.
+	//
+	//1/64 over a short gives -511..+513 at 0.016 steps.  Half-Life's own uses
+	//sit between -1.5 and 1.5 and a model file sets no limit
+	//of its own, so the range is far wider than anything real and the step is well
+	//below what a 10Hz animation can express.
+	short				animrate;
+#define ES_ANIMRATE_SCALE 64.0
+#define ES_ANIMRATE_BIAS  1.0
 	qbyte				solidtype;
 #define EST_FTE		0	//q2pro/r1q2, also used for fte's replacement deltas etc.
 #define EST_Q2EX	1	//q2ex packs it differently.
@@ -1544,13 +1711,16 @@ typedef struct q1usercmd_s
 #define Q2RF_USE_DISGUISE		(1u<<18)	//ni	entity is displayed with skin 'players/$MODEL/disguise.pcx' instead
 //ROGUE end
 //#define Q2EXRF_SHELL_LITE_GREEN	(1u<<19)
+#define RF_VIEWFOV				(1u<<19)	//FTESurf Patch 2471: with RF_DEPTHHACK, the viewmodel's depth range at the view's own FOV (R_ViewFovDepthProjection): DRAWFLAG_VIEWMODEL polygons. Internal render flag (never networked), the retired Q2EXRF_SHELL_LITE_GREEN slot.
 #define Q2EXRF_CUSTOM_LIGHT		(1u<<20)
 #define Q2EXRF_FLARE			(1u<<21)	//changes the interpretation of a lot of fields, basically replacing the entire ent.
 //#define Q2EXRF_OLD_FRAME_LERP	(1u<<22)	//This flag signals that `s.old_frame` should be used for the next frame and respected by the client. This can be used for custom frame interpolation; its use in this engine is specific to fixing interpolation bugs on certain monster animations.
+#define RF_LIGHTNOSUN			(1u<<22)	//FTESurf Patch 1917: this frame's model light was folded without the sun (the live cascade sun replaces it). Internal render flag (never networked), the retired Q2EXRF_OLD_FRAME_LERP slot.
 //#define Q2EXRF_BLOB_SHADOW		(1u<<23)	//
 #define RF_FPFADE				(1u<<24)	//nettest: first-person body — dither this model away above a height band (cl_fpbody_fade_start/_end) so the owner's own head cannot clip the camera. Internal render flag (never networked), set from CSQCRF_FPFADE; read in gl_backend.c to drive the e_fpfade uniform. 1<<24 = the retired Q2EXRF_LOW_PRIORITY slot (unused), same as RF_NOSHADOWRECV took 1<<23.
 //#define Q2EXRF_NO_LOD				(1u<<25)	//
-//#define Q2EXRF_STAIRSTEP			(1u<<26)	//
+#define RF_SHADOWONLY			(1u<<25)	//FTESurf Patch 1766: a caster drawn by the shadow passes (BEM_DEPTHONLY/BEM_STENCIL) and nothing else -- the hl2 plugin's off-view and fading static props. Internal render flag (never networked), the retired Q2EXRF_NO_LOD slot.
+#define RF_PORTALSLICE			(1u<<26)	// Internal alias draw only: entity_t.portalplane is valid.
 
 #define RF_ADDITIVE				(1u<<27)	//forces shader sort order and BEF_FORCEADDITIVE
 #define RF_NODEPTHTEST			(1u<<28)	//forces shader sort order and BEF_FORCENODEPTH
@@ -1577,8 +1747,16 @@ typedef struct q1usercmd_s
 #define RDF_DISABLEPARTICLES	(1u<<23)	//mostly for skyrooms
 #define RDF_SKIPSKY				(1u<<24)	//we drew a skyroom, skip drawing sky chains for this scene.
 #define RDF_SKYROOMENABLED		(1u<<25)	//skyroom position is known, be prepared to draw the skyroom if its visible.
+#define RDF_NOENTS				(1u<<27)	//FTESurf Patch 868: a water reflection that draws only the world (the hl2 plugin skips its props walk).
+#define RDF_WORLDONLY			(1u<<28)	//FTESurf P1345: noclip overview, world + structural brush models, no props/effects.
+#define RDF_EXPLICITMINDIST		(1u<<29)	//local CSQC VF_MINDIST override, not a server rdflag
+#define RDF_SURF_EYEPVS			(1u<<30)	//local third-person scene: keep visibility at the live eye
+//FTESurf Patch 288: a colour-correction LUT, r_colourcorrection.  Its own stage
+//rather than a use of RDF_CUSTOMPOSTPROC, because a Source map's grade is set BY
+//THE MAP and r_postprocshader is set by the user -- one must not evict the other.
+#define RDF_COLOURCORRECT		(1u<<26)
 
-#define RDF_ALLPOSTPROC			(RDF_BLOOM|RDF_FISHEYE|RDF_WATERWARP|RDF_CUSTOMPOSTPROC|RDF_ANTIALIAS|RDF_SCENEGAMMA)	//these flags require rendering to an fbo for the various different post-processing shaders.
+#define RDF_ALLPOSTPROC			(RDF_BLOOM|RDF_FISHEYE|RDF_WATERWARP|RDF_CUSTOMPOSTPROC|RDF_COLOURCORRECT|RDF_ANTIALIAS|RDF_SCENEGAMMA)	//these flags require rendering to an fbo for the various different post-processing shaders.
 
 
 

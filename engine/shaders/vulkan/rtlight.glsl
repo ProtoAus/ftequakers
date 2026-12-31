@@ -2,20 +2,40 @@
 !!cvarf r_glsl_offsetmapping=0
 !!cvarf gl_specular=0
 !!cvarf r_glsl_offsetmapping_scale=0.04
-!!cvari r_glsl_pcf=5
+!!cvari r_glsl_pcf=0
 !!permu BUMP
 !!permu UPPERLOWER
 !!permu REFLECTCUBEMASK
 !!argb pcf=0
 !!argb spot=0
 !!argb cube=0
+!!argb nobump=0
+!!argb vertexcolours=0
+!!argb upper=0
+!!argb lower=0
+!!argb sourcert=0
+!!argf flat=-1
+!!argf specexp=1.0
+!!argf specmul=1.0
 !!permu FOG
 !!cvarb r_fog_exp2=true
 !!cvarb r_fog_linear=false
 //!!permu FRAMEBLEND
-//!!permu SKELETAL
+!!permu SKELETAL
 
 #include "sys/defs.h"
+// GL's #NOBUMP drops bump mapping, specular and offset mapping.
+#define RT_SPECULAR (SPECULAR && !arg_nobump)
+#define RT_OFFSETMAPPING (OFFSETMAPPING && !arg_nobump)
+// GL's #SOURCERT; rtlight_source forces it.
+#ifdef SOURCE_RT_WORLD_BASIS
+#define WORLD_BASIS true
+#else
+#define WORLD_BASIS arg_sourcert
+#endif
+// FTESurf Patch 2184: GL's P2171 STRATASPEC (SOURCERT and not NOBUMP): a Strata specular-only light gets Strata's rough
+// dielectric response, which needs the eye vector whatever the material's textures.
+#define RT_STRATASPEC (WORLD_BASIS && !arg_nobump)
 //const bool UPPERLOWER = false;
 //const bool REFLECTCUBEMASK = false;
 //const bool BUMP = true;
@@ -50,14 +70,6 @@
 #extension GL_ARB_texture_gather : enable
 #endif
 
-//if there's no vertex normals known, disable some stuff.
-//FIXME: this results in dupe permutations.
-#ifdef NOBUMP
-#undef SPECULAR
-#undef BUMP
-#undef OFFSETMAPPING
-#endif
-
 
 layout(location = 0) varying vec2 tc;
 layout(location = 1) varying vec3 lightvector;
@@ -67,6 +79,7 @@ layout(location = 4) varying mat3 invsurface;
 #ifdef RAY_QUERY
 layout(location = 7) varying vec3 wcoord;
 #endif
+layout(location = 8) varying vec4 vc;
 
 
 #ifdef VERTEX_SHADER
@@ -77,22 +90,32 @@ void main ()
 	gl_Position = skeletaltransform_wnst(w,n,s,t);
 	tc = v_texcoord;	//pass the texture coords straight through
 	vec3 lightminusvertex = (m_modelinv*vec4(l_lightposition,1.0)).xyz - w.xyz;
-	if (true)//BUMP || SPECULAR)
+	vec3 ev = e_eyepos - w.xyz;
+	if (WORLD_BASIS)
 	{
-		//the light direction relative to the surface normal, for bumpmapping.
-		lightvector.x = dot(lightminusvertex, s.xyz);
-		lightvector.y = dot(lightminusvertex, t.xyz);
-		lightvector.z = dot(lightminusvertex, n.xyz);
+		// Match OpenGL's Source realtime path: radius and attenuation are
+		// in world units, including on non-uniformly scaled Source props.
+		mat3 basis = mat3(m_model[0].xyz, m_model[1].xyz, m_model[2].xyz);
+		vec3 lensq = vec3(dot(basis[0], basis[0]), dot(basis[1], basis[1]), dot(basis[2], basis[2]));
+		n = normalize(basis * (n / max(lensq, vec3(1e-8))));
+		s = normalize(basis * s);
+		t = normalize(basis * t);
+		lightminusvertex = basis * lightminusvertex;
+		ev = basis * ev;
 	}
 	else
-		lightvector = lightminusvertex;
-	if (SPECULAR || OFFSETMAPPING || REFLECTCUBEMASK)
-	{
-		vec3 eyeminusvertex = e_eyepos - w.xyz;
-		eyevector.x = dot(eyeminusvertex, s.xyz);
-		eyevector.y = dot(eyeminusvertex, t.xyz);
-		eyevector.z = dot(eyeminusvertex, n.xyz);
+	{	// as GL
+		n = normalize(n);
+		s = normalize(s);
+		t = normalize(t);
 	}
+	if (arg_nobump)
+		lightvector = lightminusvertex;	// only the distance matters
+	else
+		lightvector = vec3(dot(lightminusvertex, s), dot(lightminusvertex, t), dot(lightminusvertex, n));
+	if (RT_SPECULAR || RT_OFFSETMAPPING || REFLECTCUBEMASK || RT_STRATASPEC)
+		eyevector = vec3(dot(ev, s), dot(ev, t), dot(ev, n));
+	vc = v_colour;
 	if (REFLECTCUBEMASK)
 	{
 		invsurface[0] = v_svector;
@@ -100,7 +123,11 @@ void main ()
 		invsurface[2] = v_normal;
 	}
 
-	if (arg_pcf || arg_spot || arg_cube)
+	if (arg_spot || arg_cube
+#ifndef NO_SHADOWMAP
+		|| arg_pcf
+#endif
+	)
 	{
 		//for texture projections/shadowmapping on dlights
 		vtexprojcoord = l_cubematrix*m_model*vec4(w.xyz, 1.0);
@@ -128,7 +155,7 @@ float RayQueryFilter(void)
 //TODO: filter it through blended stuff, and alpha-tested stuff.
 	return float(rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT);
 }
-#else
+#elif !defined(NO_SHADOWMAP)
 //uniform vec4 l_shadowmapproj; //light projection matrix info
 //uniform vec2 l_shadowmapscale;	//xy are the texture scale, z is 1, w is the scale.
 vec3 ShadowmapCoord(void)
@@ -207,12 +234,13 @@ float ShadowmapFilter(void)
 		#define dosamp(x,y) float(texture2D(s_shadowmap, shadowcoord.xy + (vec2(x,y)*l_shadowmapscale.xy)).r >= shadowcoord.z)
 #endif
 		float s = 0.0;
-		if (cvar_r_glsl_pcf < 5)
+		int taps = cvar_r_glsl_pcf < 1 ? 9 : cvar_r_glsl_pcf;	// as GL's sys/pcf.h: unset is 9
+		if (taps < 5)
 		{
 			s += dosamp(0.0, 0.0);
 			return s;
 		}
-		else if (cvar_r_glsl_pcf < 9)
+		else if (taps < 9)
 		{
 			s += dosamp(-1.0, 0.0);
 			s += dosamp(0.0, -1.0);
@@ -240,56 +268,69 @@ float ShadowmapFilter(void)
 
 
 #include "sys/offsetmapping.h"
+#include "sys/strataspec.h"
 
 void main ()
 {
 //read raw texture samples (offsetmapping munges the tex coords first)
 	vec2 tcbase;
-	if (OFFSETMAPPING)
+	if (RT_OFFSETMAPPING)
 		tcbase = offsetmap(s_normalmap, tc, eyevector);
 	else
 		tcbase = tc;
-#if defined(FLAT)
-	vec3 bases = vec3(1.0);
-#else
-	vec3 bases = vec3(texture2D(s_diffuse, tcbase));
-#endif
-	if (UPPERLOWER)
+	vec3 bases;
+	if (arg_flat >= 0.0)
+		bases = vec3(arg_flat);	// GL's #FLAT (r_lightmap, r_drawflat)
+	else
+	{
+		vec4 b = texture2D(s_diffuse, tcbase);
+		bases = arg_vertexcolours ? b.rgb * b.a : b.rgb;
+	}
+	if (UPPERLOWER || arg_upper)
 	{
 		vec4 uc = texture2D(s_upper, tcbase);
 		bases.rgb += uc.rgb*e_uppercolour*uc.a;
-
+	}
+	if (UPPERLOWER || arg_lower)
+	{
 		vec4 lc = texture2D(s_lower, tcbase);
 		bases.rgb += lc.rgb*e_lowercolour*lc.a;
 	}
 	vec3 bumps;
-	if (BUMP)
+	if (BUMP && (!arg_nobump || REFLECTCUBEMASK))
 		bumps = normalize(vec3(texture2D(s_normalmap, tcbase)) - 0.5);
 	else
 		bumps = vec3(0.0,0.0,1.0);
 
 	float colorscale = max(1.0 - (dot(lightvector, lightvector)/(l_lightradius*l_lightradius)), 0.0);
+	if (l_sourceattn.x > 0.0 && colorscale > 0.0)
+	{	// P2201, GL's P2189: Source's 1/(c + l*d + q*d^2), faded out over the last quarter of the radius (.w = 4/r)
+		float ld = sqrt(dot(lightvector, lightvector));
+		colorscale = clamp(4.0 - ld * l_sourceattn.w, 0.0, 1.0) / max(l_sourceattn.x + ld * (l_sourceattn.y + ld * l_sourceattn.z), 1e-6);
+	}
 	vec3 diff;
-#ifdef NOBUMP
-	//surface can only support ambient lighting, even for lights that try to avoid it.
-	diff = bases * (l_lightcolourscale.x+l_lightcolourscale.y);
-#else
 	vec3 nl = normalize(lightvector);
-	if (BUMP)
+	if (arg_nobump)
+	{
+		//surface can only support ambient lighting, even for lights that try to avoid it.
+		diff = bases * (l_lightcolourscale.x+l_lightcolourscale.y);
+	}
+	else if (BUMP)
 		diff = bases * (l_lightcolourscale.x + l_lightcolourscale.y * max(dot(bumps, nl), 0.0));
 	else
 	{
 		//we still do bumpmapping even without bumps to ensure colours are always sane. light.exe does it too.
 		diff = bases * (l_lightcolourscale.x + l_lightcolourscale.y * max(dot(vec3(0.0, 0.0, 1.0), nl), 0.0));
 	}
-#endif
 
 
-	if (SPECULAR)
+	if (RT_STRATASPEC && l_lightcolourscale.y == 0.0)	// P2184: as GL's P2171; bumps is (0,0,1) without BUMP
+		diff += vec3(l_lightcolourscale.z * StrataSpec(bumps, nl, normalize(eyevector)));
+	else if (RT_SPECULAR)
 	{
 		vec4 specs = texture2D(s_specular, tcbase);
 		vec3 halfdir = normalize(normalize(eyevector) + nl);
-		float spec = pow(max(dot(halfdir, bumps), 0.0), 32.0 * specs.a);
+		float spec = pow(max(dot(halfdir, bumps), 0.0), 32.0 * arg_specexp * specs.a) * arg_specmul;
 		diff += l_lightcolourscale.z * spec * specs.rgb;
 	}
 
@@ -317,7 +358,7 @@ void main ()
 
 #ifdef RAY_QUERY
 	colorscale *= RayQueryFilter();
-#else
+#elif !defined(NO_SHADOWMAP)
 	if (arg_pcf)
 	{
 		/*filter the light by the shadowmap. logically a boolean, but we allow fractions for softer shadows*/
@@ -331,6 +372,9 @@ void main ()
 	/*2d projection, not used*/
 //	diff *= texture2d(s_projectionmap, shadowcoord);
 #endif
+
+	if (arg_vertexcolours)
+		diff *= vc.rgb * vc.a;
 
 	gl_FragColor.rgb = fog3additive(diff*colorscale*l_lightcolour);
 

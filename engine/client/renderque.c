@@ -85,12 +85,14 @@ void RQ_RenderDistAndClear(void)
 	rqmingrad = NUMGRADUATIONS-1;
 }
 */
-void RQ_RenderBatchClear(void)
+// P2667. Buckets arrive far to near. Particle callbacks walk objects from
+// index zero, so append in that same order even across a full batch.
+static void RQ_DrawBatches(qboolean clear)
 {
-#define SLOTS 512
+	enum { SLOTS = 512 };
 	void *slot[SLOTS];
 	void *typeptr = NULL;
-	int maxslot = SLOTS;
+	int count = 0;
 	void (*lr) (int count, void **objects, void *objtype) = NULL;
 	int i;
 	renderque_t *rq;
@@ -100,18 +102,16 @@ void RQ_RenderBatchClear(void)
 	{
 		for (rq = distrque[i]; rq; rq=rq->next)	
 		{
-			if (!maxslot || rq->render != lr || typeptr != rq->data2)
+			if (count && (count == SLOTS || rq->render != lr || typeptr != rq->data2))
 			{
-				if (maxslot != SLOTS)
-					lr(SLOTS - maxslot, &slot[maxslot], typeptr);
-				maxslot = SLOTS;
+				lr(count, slot, typeptr);
+				count = 0;
 			}
-			
-			slot[--maxslot] = rq->data1;
+			slot[count++] = rq->data1;
 			typeptr = rq->data2;
-			lr  = rq->render;
+			lr = rq->render;
 		}
-		if (distlastarque[i])
+		if (clear && distlastarque[i])
 		{
 			distlastarque[i]->next = freerque;
 			freerque = distrque[i];
@@ -119,42 +119,20 @@ void RQ_RenderBatchClear(void)
 			distlastarque[i] = NULL;
 		}
 	}
-	if (maxslot != SLOTS)
-		lr(SLOTS - maxslot, &slot[maxslot], typeptr);
-	rqmaxgrad=0;
+	if (count)
+		lr(count, slot, typeptr);
+}
+
+void RQ_RenderBatchClear(void)
+{
+	RQ_DrawBatches(true);
+	rqmaxgrad = 0;
 	rqmingrad = NUMGRADUATIONS-1;
 }
 
-//render without clearing
 void RQ_RenderBatch(void)
 {
-#define SLOTS 512
-	void *slot[SLOTS];
-	void *typeptr = NULL;
-	int maxslot = SLOTS;
-	void (*lr) (int count, void **objects, void *objtype) = NULL;
-	int i;
-	renderque_t *rq;
-
-	for (i = rqmaxgrad; i>=rqmingrad; i--)
-//	for (i = rqmingrad; i<=rqmaxgrad; i++)
-	{
-		for (rq = distrque[i]; rq; rq=rq->next)	
-		{
-			if (!maxslot || rq->render != lr || typeptr != rq->data2)
-			{
-				if (maxslot != SLOTS)
-					lr(SLOTS - maxslot, &slot[maxslot], typeptr);
-				maxslot = SLOTS;
-			}
-			
-			slot[--maxslot] = rq->data1;
-			typeptr = rq->data2;
-			lr  = rq->render;
-		}
-	}
-	if (maxslot != SLOTS)
-		lr(SLOTS - maxslot, &slot[maxslot], typeptr);
+	RQ_DrawBatches(false);
 }
 
 

@@ -20,6 +20,7 @@ typedef struct
 {
 	bucket_t buck;
 	int depth;	/*shallower files will remove deeper files*/
+	unsigned int hash;	/*FTESurf Patch 2748: fs.c's, 0 until the first BuildHash (in what was padding on 64-bit). A driver leaves it 0 and never changes the name.*/
 } fsbucket_t;
 extern hashtable_t filesystemhash;	//this table is the one to build your hash references into
 extern int fs_hash_dups;	//for tracking efficiency. no functional use.
@@ -61,10 +62,16 @@ struct searchpathfuncs_s
 //warning: the handle is known to be a string pointer to the dir name
 extern searchpathfuncs_t *(QDECL VFSOS_OpenPath)	(vfsfile_t *file, searchpathfuncs_t *parent, const char *filename, const char *desc, const char *prefix);
 extern searchpathfuncs_t *(QDECL FSZIP_LoadArchive) (vfsfile_t *file, searchpathfuncs_t *parent, const char *filename, const char *desc, const char *prefix);
+void FSZIP_AheadStart(searchpathfuncs_t *handle);	//FTESurf Patch 2739
+void FSZIP_AheadEnd(searchpathfuncs_t *handle);
 extern searchpathfuncs_t *(QDECL FSPAK_LoadArchive) (vfsfile_t *file, searchpathfuncs_t *parent, const char *filename, const char *desc, const char *prefix);
+searchpathfuncs_t *FSPAK_LoadAssets(vfsfile_t *file, const char *desc, const char *(*assetname)(const char *));
 extern searchpathfuncs_t *(QDECL FSDWD_LoadArchive) (vfsfile_t *file, searchpathfuncs_t *parent, const char *filename, const char *desc, const char *prefix);
 extern searchpathfuncs_t *(QDECL FSDZ_LoadArchive)	(vfsfile_t *file, searchpathfuncs_t *parent, const char *filename, const char *desc, const char *prefix);
+//The internal "rbn" mode requests binary read-only OS access without memory mapping.
 vfsfile_t *QDECL VFSOS_Open(const char *osname, const char *mode);
+// Confirm that this opened loose file resolves below the selected native mount.
+qboolean VFSOS_IsWithinMount(vfsfile_t *file, const flocation_t *loc);
 vfsfile_t *FS_DecompressGZip(vfsfile_t *infile, vfsfile_t *outfile);
 
 int FS_RegisterFileSystemType(void *module, const char *extension, searchpathfuncs_t *(QDECL *OpenNew)(vfsfile_t *file, searchpathfuncs_t *parent, const char *filename, const char *desc, const char *prefix), qboolean loadscan);
@@ -132,6 +139,7 @@ struct modlist_s *Mods_GetMod(size_t diridx);
 #define SPF_ISDIR			1024	//is an actual directory (not itself a package).
 #define SPF_VIRTUAL			2048	//path is virtual in some form, and the logicalpath is NOT a path..
 #define SPF_ADDON			4096	//nettest: fs_load addon dir — appended at the LOWEST priority (assets only, never overrides the mod); loads its sub-packages; no pure/server semantics.
+#define SPF_HARVEST			8192	//ftesurf (P186): a pack fs_automount put here for THIS map, whose files the asset cache may copy. Set/cleared once per map load by FS_Cache_BeginMap; read on the FS_FLocateFile hot path, which is why it is a flag and not a path comparison.
 qboolean FS_LoadPackageFromFile(vfsfile_t *vfs, char *pname, char *localname, int *crc, unsigned int flags);
 
 #ifdef AVAIL_XZDEC
@@ -140,4 +148,10 @@ vfsfile_t *FS_XZ_DecompressReadFilter(vfsfile_t *srcfile);
 #endif
 #ifdef AVAIL_GZDEC
 vfsfile_t *FS_GZ_WriteFilter(vfsfile_t *outfile, qboolean autoclosefile, qboolean compress);
+qboolean FS_GZ_CompressFile(vfsfile_t *in, vfsfile_t *out, qofs_t expect, volatile qofs_t *progress, qofs_t *outlen);	//FTESurf Patch 1746
+qboolean FS_SwapPaths(const char *name, enum fs_relative relativeto, char *ospath, char *ostemp, size_t size);	//FTESurf Patch 2727
+qboolean FS_SwapWrite(const char *ostemp, const void *data, size_t len);	//any thread
+qboolean FS_Swap(const char *name, enum fs_relative relativeto, const char *ospath, const char *ostemp);
+qbyte *FS_GZ_Pack(const qbyte *data, size_t len, size_t *outlen, const volatile qboolean *stop);	//FTESurf Patch 2727
+qboolean FS_GZ_Unpack(const qbyte *data, size_t len, qbyte *out, size_t outlen);	//FTESurf Patch 2787
 #endif

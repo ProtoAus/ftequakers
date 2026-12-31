@@ -553,7 +553,9 @@ void SND_ResampleStream (const void *in, int inrate, qaudiofmt_t informat, int i
 ResampleSfx
 ================
 */
-static qboolean ResampleSfx (sfx_t *sfx, int inrate, int inchannels, qaudiofmt_t informat, int insamps, int inloopstart, qbyte *data)
+//no longer static: snd_minimp3.c decodes a whole mp3 up front and needs the same
+//"here is a PCM block, resample it into the sfxcache" handoff S_LoadWavSound uses.
+qboolean ResampleSfx (sfx_t *sfx, int inrate, int inchannels, qaudiofmt_t informat, int insamps, int inloopstart, qbyte *data)
 {
 	extern cvar_t snd_linearresample;
 	extern cvar_t snd_loadasstereo;
@@ -1028,7 +1030,7 @@ static void S_LoadSoundWorker (void *ctx, void *ctxdata, size_t forcedecode, siz
 		}
 		else
 		{
-			Con_SafePrintf ("Couldn't load %s\n", namebuffer);
+			Con_SafePrintf ("Couldn't load %s\n", name);
 			COM_AddWork(WG_MAIN, S_LoadedOrFailed, s, NULL, SLS_FAILED, 0);
 			return;
 		}
@@ -1056,7 +1058,7 @@ static void S_LoadSoundWorker (void *ctx, void *ctxdata, size_t forcedecode, siz
 		if (*name == '*')	//q2 sexed sounds
 		{
 			//clq2_parsestartsound detects this also, and should not try playing these sounds.
-			s->loadstate = SLS_FAILED;
+			COM_AddWork(WG_MAIN, S_LoadedOrFailed, s, NULL, SLS_FAILED, 0);	//the main thread may be waiting for it
 			return;
 		}
 

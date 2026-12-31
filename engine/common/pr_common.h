@@ -41,6 +41,18 @@ struct wedict_s
 #endif
 	/*the above is shared with ssqc*/
 };
+//FTESurf Patch 2830: for engine code that changes a field the network state is made of (SV_Snapshot_BuildStateQ1) and neither
+//links the entity nor runs its QC afterwards. A write that nobody marks is only seen up to a second later (SV_SnapshotCandidates).
+#define ED_WRITTEN(progs, ent) do { if ((progs)->entwritten) (progs)->entwritten[(ent)->entnum] = true; } while(0)
+
+// P2409: an opt-in second filter, not an alternative to dimension masks.
+// A private brush can only affect its player (or another of that player's
+// puzzle entities). The world, players and ordinary scenery keep slot zero.
+static inline int World_PuzzleAllows(const struct wedict_s *part, const struct wedict_s *actor)
+{
+	return !part->xv->puzzle_slot || (actor && part->xv->puzzle_slot ==
+		(actor->xv->puzzle_slot ? actor->xv->puzzle_slot : actor->entnum));
+}
 
 #define G_PROG G_FLOAT
 
@@ -86,6 +98,7 @@ extern cvar_t pr_tempstringcount;
 extern cvar_t pr_enable_profiling;
 extern cvar_t pr_fixbrokenqccarrays;
 extern cvar_t pr_gc_threaded;
+extern cvar_t pr_gc_writewatch;
 
 extern int qcinput_scan;
 extern int qcinput_unicode;
@@ -234,6 +247,9 @@ void QCBUILTIN PF_cvar_type (pubprogfuncs_t *prinst, struct globalvars_s *pr_glo
 void QCBUILTIN PF_uri_escape  (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_uri_unescape  (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_uri_get  (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_uri_postfile(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);	//FTESurf Patch 1746
+void QCBUILTIN PF_uri_progress(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_uri_review(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);	//FTESurf Patch 2398: menu only
 void QCBUILTIN PF_itos (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_stoi (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_stoh (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
@@ -262,6 +278,7 @@ void QCBUILTIN PF_getsurfacepoint(pubprogfuncs_t *prinst, struct globalvars_s *p
 void QCBUILTIN PF_getsurfacenormal(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_getsurfacetexture(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_getsurfacenearpoint(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_getsurfacecontact(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_getsurfaceclippedpoint(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_getsurfacenumtriangles(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_getsurfacetriangle(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
@@ -307,6 +324,9 @@ void QCBUILTIN PF_setattachment(pubprogfuncs_t *prinst, struct globalvars_s *pr_
 	void QCBUILTIN PF_skel_set_bone_world (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 	void QCBUILTIN PF_skel_mmap(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 	void QCBUILTIN PF_skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+#ifdef RAGDOLL
+	void QCBUILTIN PF_skel_ragedit_scaled(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+#endif
 	void QCBUILTIN PF_skel_create (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 	void QCBUILTIN PF_skel_build (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 	void QCBUILTIN PF_skel_build_ptr (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
@@ -382,13 +402,20 @@ void QCBUILTIN PF_strreplace (pubprogfuncs_t *prinst, struct globalvars_s *pr_gl
 void QCBUILTIN PF_strireplace (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_randomvector (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 int PR_QCFile_From_VFS (pubprogfuncs_t *prinst, const char *name, vfsfile_t *f, qboolean write);
+int PR_QCFile_From_WriteStream(pubprogfuncs_t *prinst, const char *name, vfsfile_t *f);
+vfsfile_t *PR_QCFile_StreamVFS(pubprogfuncs_t *prinst, int handle, const char *name);
 int PR_QCFile_From_Buffer (pubprogfuncs_t *prinst, const char *name, void *buffer, size_t offset, size_t len);
 void QCBUILTIN PF_fopen (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_file_sha256_step (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_file_pack (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);	//FTESurf Patch 2727
 
 void QCBUILTIN PF_fcopy (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_fcopyrange (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);	//FTESurf Patch 375
+void QCBUILTIN PF_fappendrange (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_frename (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_fremove (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_fexists (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_fwritepathstatus (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_rmtree (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 
 void QCBUILTIN PF_FindString (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
@@ -437,6 +464,7 @@ void QCBUILTIN PF_edict_for_num (pubprogfuncs_t *prinst, struct globalvars_s *pr
 void QCBUILTIN PF_num_for_edict (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_cvar_defstring (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_cvar_description (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_cvar_setdescription (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);	//FTESurf Patch 2302
 
 //these functions are from pr_menu.c
 #define DRAWFLAG_NORMAL		0
@@ -446,6 +474,26 @@ void QCBUILTIN PF_cvar_description (pubprogfuncs_t *prinst, struct globalvars_s 
 #define DRAWFLAG_2D			(1u<<2)
 #define DRAWFLAG_TWOSIDED	0x400
 #define DRAWFLAG_LINES		0x800
+/*
+FTESurf Patch 274: draw this polygon with NO DEPTH TEST, i.e. over the world.
+
+BEF_FORCENODEPTH already exists and every backend already honours it (gl, d3d8,
+d3d9, d3d11, vk); there was simply no way for CSQC to ask for it on a polygon.
+The only route was to name a gamedir .shader carrying `nodepthtest` -- which
+works, and ftesurf's zones.shader does exactly that -- but a shader is a fixed
+texture, so it cannot express "this sprite's own material, drawn over the world".
+
+That is precisely what a light glare needs: Source draws its glows with
+sprites/light_glow02_add_noz, and the _noz suffix is the whole trick.  With this
+flag the QC can do it per polygon and keep the map's own material.
+*/
+#define DRAWFLAG_NODEPTHTEST 0x1000
+//FTESurf Patch 847: draw this polygon before the map's blended surfaces (the underwater sort),
+//so a glow behind a translucent window is covered by it; an older engine ignores the bit.
+#define DRAWFLAG_UNDERBLEND 0x2000
+//FTESurf Patch 2471: a first-person polygon (the held stick): drawn after everything else in the view, in the viewmodel's
+//depth range but at the view's own field of view; an older engine ignores the bit (a world polygon, as before).
+#define DRAWFLAG_VIEWMODEL 0x4000
 void QCBUILTIN PF_SubConGetSet (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_SubConPrintf (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_SubConDraw (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
@@ -461,11 +509,54 @@ void QCBUILTIN PF_CL_drawcolouredstring (pubprogfuncs_t *prinst, struct globalva
 void QCBUILTIN PF_CL_drawpic (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_CL_drawline (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_CL_drawfill (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+#if defined(PLUGINS) && !defined(SERVERONLY)
+void QCBUILTIN PF_ui_native_status(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_ui_native_open(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_ui_native_draw(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_ui_native_close(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_ui_native_input_status(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_ui_native_input(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_ui_native_poll(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_ui_native_model_status(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_ui_native_model_limit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_ui_native_model_begin(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_ui_native_model_widget(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_ui_native_model_commit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_ui_native_model_poll(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_ui_native_plot_status(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_ui_native_plot_begin(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_ui_native_plot_series(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_ui_native_plot_rows(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_ui_native_plot_commit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_ui_native_plot_view(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+#else
+#define PF_ui_native_status PF_Fixme
+#define PF_ui_native_open PF_Fixme
+#define PF_ui_native_draw PF_Fixme
+#define PF_ui_native_close PF_Fixme
+#define PF_ui_native_input_status PF_Fixme
+#define PF_ui_native_input PF_Fixme
+#define PF_ui_native_poll PF_Fixme
+#define PF_ui_native_model_status PF_Fixme
+#define PF_ui_native_model_limit PF_Fixme
+#define PF_ui_native_model_begin PF_Fixme
+#define PF_ui_native_model_widget PF_Fixme
+#define PF_ui_native_model_commit PF_Fixme
+#define PF_ui_native_model_poll PF_Fixme
+#define PF_ui_native_plot_status PF_Fixme
+#define PF_ui_native_plot_begin PF_Fixme
+#define PF_ui_native_plot_series PF_Fixme
+#define PF_ui_native_plot_rows PF_Fixme
+#define PF_ui_native_plot_commit PF_Fixme
+#define PF_ui_native_plot_view PF_Fixme
+#endif
 void QCBUILTIN PF_CL_drawsetcliparea (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_CL_drawresetcliparea (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_CL_drawgetimagesize (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_CL_drawgetimagesize_async (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_CL_stringwidth (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_CL_drawsubpic (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_CL_drawroundbox (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);	//FTESurf Patch 2734
 void QCBUILTIN PF_CL_drawrotpic (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_CL_drawrotsubpic (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 #ifdef HAVE_LEGACY
@@ -582,6 +673,11 @@ void QCBUILTIN PF_bufstr_find  (pubprogfuncs_t *prinst, struct globalvars_s *pr_
 void QCBUILTIN PF_buf_cvarlist  (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_buf_loadfile  (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_buf_writefile  (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_buf_readlines (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);	//FTESurf Patch 2749
+void QCBUILTIN PF_buf_matchfile (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_buf_digestchain (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_buf_tally (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_buf_diffcols (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 
 void QCBUILTIN PF_hash_createtab	(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_hash_destroytab	(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
@@ -611,6 +707,9 @@ void QCBUILTIN PF_base64decode(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 void QCBUILTIN PF_memalloc	(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_memrealloc(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_memfree	(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_memnostrings(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);	//FTESurf Patch 763
+pbool PR_AddressableNoStrings(pubprogfuncs_t *ppf, void *memptr);			//qclib/initlib.c
+size_t PR_AddressableNoStringsInfo(pubprogfuncs_t *ppf, unsigned int *blocks);
 void QCBUILTIN PF_memcmp	(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_memcpy	(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_memfill8	(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
@@ -850,6 +949,10 @@ typedef enum
 	VF_PIXELPSCALE		= 223,	//[dpi_x, dpi_y, dpi_y/dpi_x]
 	VF_PROJECTIONOFFSET	= 224,	//allows for off-axis projections.
 	VF_VRBASEORIENTATION= 225,	//specifies the worldspace coords+angles of the VR room space.
+	VF_RT_COVERAGE		= 226,	//FTESurf Patch 871: 2D drawn into a render target keeps its coverage in alpha
+	VF_VIEWMODEL_AFOV	= 227,	//FTESurf P970: scene-only weapon FOV; 0=default, -1=world
+	VF_WORLDONLY		= 228,	//FTESurf P1345: read-only final-camera noclip overview predicate.
+	VF_MOTIONVEL		= 229,	//FTESurf P2276: vector, the camera's velocity for r_speedblur (units/s)
 	//WARNING: update fteqcc when new entries are added.
 
 
@@ -889,6 +992,8 @@ typedef enum
 //#define CSQCRFDP_MODELLIGHT			4096 // CSQC-set model light
 //#define CSQCRFDP_DYNAMICMODELLIGHT	8192 // origin-dependent model light
 #define CSQCRF_FPFADE					16384 //nettest: first-person body — dither the model away above a height band so the owner's own head can't clip the camera. Maps to internal RF_FPFADE, drives e_fpfade in defaultskin.glsl. (4096/8192 deliberately skipped: they are DP-compat slots.)
+#define CSQCRF_SWAPCOLORS				32768 // exchange a player colormap's two ramps without changing userinfo
+#define CSQCRF_PVSBOX				65536 // mins/maxs enclose shader-deformed geometry, world axes relative to origin
 
 /*only read+append+write are standard frik_file*/
 #define FRIK_FILE_READ		0 /*read-only*/
@@ -901,6 +1006,44 @@ typedef enum
 
 #define FRIK_FILE_READ_DELAY (7) /*internal special mode where the file is not read until the first read. this avoids extra slowness with xonotic (where it uses fopen to see if (large) binary file exists, resulting in large binary files getting decompressed repeatedly then discarded without reading)*/
 #define FRIK_FILE_STREAM	(8) /*access goes via the vfs, we don't need to track the read/write info here*/
+
+/*
+  FTESurf Patch 316 -- write-only, STRAIGHT TO DISK.  Requestable from QC.
+
+  FRIK_FILE_WRITE does not stream and never has: PF_fopen gives it an 8 KB
+  BZ_Malloc that PF_fresizebuffer_internal grows on every fputs, and the file is
+  not touched until PF_fclose_i calls COM_WriteFile with the whole thing.  So a
+  QC writer that runs for minutes holds its entire output in engine memory until
+  the moment it finishes, and there is no way to ask it not to.  FRIK_FILE_APPEND
+  is worse rather than better -- it FS_LoadMallocFile's the existing file in at
+  open, so a chunked writer re-reads and re-writes everything it has produced so
+  far on every chunk.
+
+  That is a real ceiling and not a tidiness complaint.  FTESurf records a run as
+  a line of text per physics sample, ~98 bytes at ~65 Hz -- about 6.5 KB per
+  second of play, measured over 83 real recordings.  One player is nothing.
+  Thirty-two players on a public lobby, on an SBC with no swap, is not: the
+  recorder's own line cap allows a 50-minute run, which is ~26 MB each, and the
+  reason server-side recording is switched off on every lobby today is that
+  nobody wanted to find out what 32 of those does to the box.
+
+  Everything needed to do it properly was already here and only reachable for
+  sockets: PF_fwrite_internal already write-throughs with VFS_WRITE for
+  FRIK_FILE_STREAM, PF_fclose_i already VFS_CLOSEs it, and PF_fseek64 already
+  works on any handle with a .file -- so a writer can even seek back and correct
+  a header field it reserved, which is the one thing a stream is usually assumed
+  to give up.  What was missing was an fopen mode that opens a FILE this way.
+
+  It is a DISTINCT accessmode rather than reusing FRIK_FILE_STREAM, for two
+  reasons that are both about not quietly changing the socket path: a network
+  stream is bidirectional and this is not (fgets on it should fail, and it does,
+  because only the write side names this mode), and a file written into the
+  gamedir has to tell the filesystem hash it now exists -- FS_FlushFSHashWritten,
+  which COM_WriteFile does and which a tcp:// stream must never do.
+*/
+#define FRIK_FILE_WRITESTREAM (9) /*write-only, no buffering: every fputs is a VFS_WRITE. For a writer that runs for a long time and does not know its final size.*/
+//P1568: loose writable-gamedir read only; no whole-file buffer, writes or resizing.
+#define FRIK_FILE_READSTREAM (10)
 
 #define MASK_DELTA 1
 #define MASK_STDVIEWMODEL 2
@@ -1093,6 +1236,9 @@ enum
 	globalfunction(CSQC_Parse_Event,		"void()")	\
 	globalfunction(CSQC_Parse_Damage,		"float(float save, float take, vector inflictororg)")	\
 	globalfunction(CSQC_Parse_SetAngles,	"float(vector angles, float isdelta)")	\
+	globalfunction(CSQC_PredictPlayerPreMove, "void(float seat, float cmdsequence, float seconds, float offsetseconds)")/*optional pre-input boundary, called again on replay*/ \
+	globalfunction(CSQC_PredictPlayerMove,	"void(float seat, float cmdsequence, float msec)")/*FTESurf Patch 335: per-predicted-usercmd trigger hook*/	\
+	globalfunction(CSQC_PredictGroundVelocity, "vector(float seat, float cmdsequence, float groundent)")/*P924: pre-move ground carrier*/ \
 	globalfunction(CSQC_PlayerInfoChanged,	"void(float playernum)")	\
 	globalfunction(CSQC_ServerInfoChanged,	"void()")	\
 	globalfunction(CSQC_InputEvent,			"float(float evtype, float scanx, float chary, float devid)")	\
@@ -1100,6 +1246,8 @@ enum
 	globalfunction(CSQC_RendererRestarted,	"void(string rendererdescription)")	\
 	globalfunction(CSQC_GenerateMaterial,	"string(string shadername)")	\
 	globalfunction(CSQC_ConsoleCommand,		"float(string cmd)")	\
+	globalfunction(CSQC_WeaponMouse,		"float()")						/*opt into gameplay-only mouse attacks*/	\
+	globalfunction(CSQC_ChatSay,			"float(string args, float team)")	/*FTESurf Patch 341: csprogs' own chat draft takes `say`*/	\
 	globalfunction(CSQC_ConsoleLink,		"float(string text, string info)")	\
 	globalfunction(GameCommand,				"void(string cmdtext)")	/*DP extension*/\
 	\
@@ -1175,6 +1323,41 @@ enum
 	globalfloat (pmove_jump_held)			/*deprecated. read/written by runplayerphysics*/ \
 	globalfloat (pmove_waterjumptime)		/*deprecated. read/written by runplayerphysics*/ \
 	globalfloat (pmove_onground)			/*deprecated. read/written by runplayerphysics*/ \
+	\
+	globalfloat (predinput_apply)            /*PMPI_* mask; reset to zero before each callback*/ \
+	globalvector(predinput_origin)           /*BODY: origin before this piece of input*/ \
+	globalvector(predinput_velocity)         /*BODY: velocity before input*/ \
+	globalfloat (predinput_onground)          /*BODY: exactly 0 or 1*/ \
+	globalfloat (predinput_pmtype)            /*MODE: PM_NORMAL..PM_6DOF*/ \
+	globalfloat (predinput_forceduck)         /*DUCK: completed posture, 1 stand or 2 duck*/ \
+	globalfloat (predinput_sequence_lo)       /*P675: read-only exact sequence low 16 bits*/ \
+	globalfloat (predinput_sequence_hi)       /*P675: read-only exact sequence high 16 bits*/ \
+	globalfloat (predinput_held)              /*P754: nonzero lets the replay run through PM_NONE*/ \
+	globalfloat (predinput_entgravity)        /*P1211 GRAVITY: this piece's entity gravity, preloaded with the server's*/ \
+	globalfloat (predinput_carry)             /*P2973 CARRY: the unfinished tick before this piece, seconds, preloaded with the replay's*/ \
+	globalfloat (predinput_noclipspeed)       /*P2241: optional target multiplier on a smooth noclip command*/ \
+	globalfloat (predinput_version)           /*P1211: read-only; 1211+ when PMPI_GRAVITY is honoured*/ \
+	\
+	globalfloat (predmove_offset)			/*P924: seconds into this logical input; split continuation, not a new replay (ro)*/ \
+	globalvector(predmove_org0)				/*FTESurf P335: origin at the START of the predicted command (ro)*/ \
+	globalvector(predmove_org)				/*FTESurf P335: origin after PM_PlayerMove; QC may rewrite (rw)*/ \
+	globalvector(predmove_vel)				/*FTESurf P335: velocity after PM_PlayerMove; QC may rewrite (rw)*/ \
+	globalvector(predmove_basevel)			/*FTESurf P335: this command's net trigger_push write; the engine holds it across commands as the mirror of the server's .run_basevel and pays the Patch 249 cash-out (w)*/ \
+	globalfloat (predmove_bvfired)			/*FTESurf P337: set nonzero when a continuous push fired this command, even if the net vector cancelled to zero -- the server's armed flag is set unconditionally by the touch (w)*/ \
+	globalvector(predmove_bvset)			/*FTESurf P1025: an AddOutput basevelocity write this command, the velocity it pays (w)*/ \
+	globalfloat (predmove_bvsetflag)		/*FTESurf P1025: nonzero when predmove_bvset is written; engine clears (w)*/ \
+	globalfloat (predmove_wasground)		/*FTESurf P1025: on the ground as this move began, for OnJump (ro)*/ \
+	globalfloat (predmove_onground)			/*FTESurf P335: rw*/ \
+	globalfloat (predground_active)			/*P924: opt in to ground-carrier probes on this map*/ \
+	globalvector(predmove_mins)				/*FTESurf P335: player hull (ro)*/ \
+	globalvector(predmove_maxs)				/*FTESurf P335: player hull (ro)*/ \
+	globalfloat (predmove_viewheight)		/*FTESurf P2920: the eye above the origin this command left, a crouch's curve included: the server's view_ofs_z (ro)*/ \
+	globalfloat (predmove_pmtype)			/*FTESurf P335: pmove.pm_type of the command just run (ro)*/ \
+	globalfloat (predmove_ticks)			/*FTESurf P2305: mover ticks the piece just run completed (pmove.ticksrun); 0 = touches only (ro)*/ \
+	globalfloat (predmove_buttons)			/*FTESurf P335: cmd.buttons of the command just run (ro)*/ \
+	globalvector(predmove_cmdangles)		/*FTESurf P335: pmove.angles of the command just run, i.e. the usercmd's own view angles (ro)*/ \
+	globalvector(predmove_anglesnap)		/*FTESurf P335: absolute view angles, applied when predmove_fixangle is set (w)*/ \
+	globalfloat (predmove_fixangle)			/*FTESurf P335: set to 1 to apply predmove_anglesnap; engine clears (w)*/ \
 	\
 	globalfloat (input_sequence)			/*float		filled by getinputstate, read by runplayerphysics*/ \
 	globalfloat (input_timelength)			/*float		filled by getinputstate, read by runplayerphysics*/ \

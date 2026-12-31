@@ -399,7 +399,8 @@ typedef struct
 typedef struct	//for huds and menus alike
 {
 	F(qboolean,	GetVideoSize,	(float *vsize, unsigned int *psize));	//returns false if there's no video yet...
-	//note: these use handles instead of shaders, to make them persistent over renderer restarts.
+	//Shader-table references: release each successful load once, reacquire after UpdateVideo.
+	//Renderer restarts invalidate them; freed slots may be reused (not generation-safe).
 	F(qhandle_t,LoadImageData,	(const char *name, const char *mime, void *data, size_t datasize));	//load/replace a named texture
 	F(qhandle_t,LoadImageShader,(const char *name, const char *defaultshader));	//loads a shader.
 	F(qhandle_t,LoadImage,		(const char *name));	//wad image is ONLY for loading out of q1 gfx.wad. loads a shader. use gfx/foo.lmp for hud stuff.
@@ -440,6 +441,223 @@ typedef struct	//for huds and menus alike
 	} media;
 #define plug2dfuncs_name "2D"
 } plug2dfuncs_t;
+
+//Separate exact-size ABI. All calls are main-thread, inside a host plugin callback.
+//Physical top-left pixels, half-open clip bounds, normalized UVs, straight RGBA8.
+//Tokens belong to the calling plugin; release/restart/unload permanently invalidate them.
+#define plugmeshfuncs_name "2DMesh/1"
+
+//ExportInterface: one trusted synchronous service; no QC pointers cross the ABI.
+//Open/Close allocate/release only. Draw must not reenter the engine or retain frame
+//pointers. Only main-framebuffer indexed 2D is supported; no input/widget ABI.
+#define PLUGUI_VERSION 1u
+#define PLUGUI_CAP_INDEXED2D 1u
+#define PLUGUI_VM_MENU 1u
+#define PLUGUI_VM_CLIENT 2u
+#define PLUGUI_CLOSE_EXPLICIT 1u
+#define PLUGUI_CLOSE_VM 2u
+#define PLUGUI_CLOSE_PLUGIN 3u
+#define PLUGUI_CLOSE_RENDERER 4u
+#define PLUGUI_CLOSE_FAILED 5u
+typedef struct
+{
+	unsigned int vm, owner, generation;
+} pluguiowner_t;
+typedef struct
+{
+	unsigned int structsize;
+	pluguiowner_t owner;
+	unsigned int frame;
+	float virtualwidth, virtualheight, pixelwidth, pixelheight;
+	float clip[4]; //physical top-left half-open left/top/right/bottom
+} pluguiframe_t;
+typedef struct
+{
+	unsigned int structsize, version, capabilities;
+	//Open may allocate partially on failure: Close is called even when false.
+	F(qboolean, Open, (const pluguiowner_t *owner));
+	//Only called from explicit QC dispatch inside the frontend draw callback.
+	//False releases this owner and lets QC render its legacy fallback immediately.
+	F(qboolean, Draw, (const pluguiframe_t *frame));
+	F(void, Close, (const pluguiowner_t *owner, unsigned int reason));
+} pluguiservice_t;
+#define pluguiservice_name "NativeUI/1"
+
+//Optional additive transport. No engine input interception; QC owns routing.
+#define PLUGUI_INPUT_VERSION 1u
+#define PLUGUI_INPUT_CAP_EVENTS 1u
+#define PLUGUI_INPUT_MAX_EVENTS 128u
+#define PLUGUI_INPUT_MAX_ACTIONS 16u
+#define PLUGUI_INPUT_MOUSEPOS 1u
+#define PLUGUI_INPUT_BUTTON 2u
+#define PLUGUI_INPUT_WHEEL 3u
+#define PLUGUI_INPUT_KEY 4u
+#define PLUGUI_INPUT_TEXT 5u
+#define PLUGUI_INPUT_RESET 6u
+//Compact navigation key ids, not engine/platform scancodes.
+#define PLUGUI_KEY_TAB 1u
+#define PLUGUI_KEY_LEFT 2u
+#define PLUGUI_KEY_RIGHT 3u
+#define PLUGUI_KEY_UP 4u
+#define PLUGUI_KEY_DOWN 5u
+#define PLUGUI_KEY_HOME 6u
+#define PLUGUI_KEY_END 7u
+#define PLUGUI_KEY_PAGEUP 8u
+#define PLUGUI_KEY_PAGEDOWN 9u
+#define PLUGUI_KEY_BACKSPACE 10u
+#define PLUGUI_KEY_DELETE 11u
+#define PLUGUI_KEY_ENTER 12u
+#define PLUGUI_KEY_ESCAPE 13u
+#define PLUGUI_KEY_SPACE 14u
+#define PLUGUI_KEY_CTRL 15u
+#define PLUGUI_KEY_SHIFT 16u
+#define PLUGUI_KEY_ALT 17u
+#define PLUGUI_KEY_SUPER 18u
+#define PLUGUI_KEY_MAX PLUGUI_KEY_SUPER
+
+typedef struct
+{
+	unsigned int structsize, type;
+	float a, b;
+} pluguiinputevent_t;
+typedef struct
+{
+	unsigned int id, generation;
+	float value;
+} pluguiaction_t;
+typedef struct
+{
+	unsigned int structsize, version, capabilities;
+	F(qboolean, Input, (const pluguiowner_t *owner, const pluguiinputevent_t *event));
+	//False means empty. Invalid nonempty results cause host owner release.
+	F(qboolean, Poll, (const pluguiowner_t *owner, pluguiaction_t *action));
+} pluguiinputservice_t;
+#define pluguiinputservice_name "NativeUIInput/1"
+
+//Additive counted snapshots; copied synchronously, never borrowed QC strings.
+#define PLUGUI_MODEL_VERSION 1u
+#define PLUGUI_MODEL_MAX_ID 16777215u
+#define PLUGUI_MODEL_CAP_WIDGETS 1u
+#define PLUGUI_MODEL_MAX_WIDGETS 64u
+#define PLUGUI_MODEL_LABEL_BYTES 96u
+#define PLUGUI_WIDGET_TEXT 1u
+#define PLUGUI_WIDGET_BUTTON 2u
+#define PLUGUI_WIDGET_CHECKBOX 3u
+typedef struct {
+	unsigned int id, row, type;
+	float value; //text/button=0; checkbox=0 or 1
+	char label[PLUGUI_MODEL_LABEL_BYTES]; //plain valid UTF-8, NUL terminated
+} pluguiwidget_t;
+typedef struct {
+	unsigned int structsize, revision, count;
+	pluguiwidget_t widgets[PLUGUI_MODEL_MAX_WIDGETS];
+} pluguimodel_t;
+typedef struct {
+	unsigned int id, row, generation, revision;
+	float value; //button=1; checkbox=0 or 1
+} pluguimodelaction_t;
+typedef struct {
+	unsigned int structsize, version, capabilities;
+	//Atomic copy; replacement discards queued/held input and unpolled actions.
+	F(qboolean, SetModel, (const pluguiowner_t *owner, const pluguimodel_t *model));
+	F(qboolean, PollModel, (const pluguiowner_t *owner, pluguimodelaction_t *action));
+} pluguimodelservice_t;
+#define pluguimodelservice_name "NativeUIModel/1"
+
+//Separate exact-size ABI: /1 stays 64 widgets on old hosts/providers.
+#define PLUGUI_MODEL2_VERSION 2u
+#define PLUGUI_MODEL2_MAX_WIDGETS 256u
+typedef struct {
+	unsigned int structsize, revision, count;
+	pluguiwidget_t widgets[PLUGUI_MODEL2_MAX_WIDGETS];
+} pluguimodel2_t;
+typedef struct {
+	unsigned int structsize, version, capabilities;
+	F(qboolean, SetModel, (const pluguiowner_t *owner, const pluguimodel2_t *model));
+	F(qboolean, PollModel, (const pluguiowner_t *owner, pluguimodelaction_t *action));
+} pluguimodelservice2_t;
+#define pluguimodelservice2_name "NativeUIModel/2"
+
+//Additive counted sample series for a plot owner (Patch 614). Numbers only: a caller
+//draws its own names and readings. The host bounds-checks QC's arrays, copies and
+//validates them: x/a/b/brk are HOST memory, valid only during SetPlot, and a provider
+//copies what it keeps. Series i owns rows first..first+count-1; x never decreases.
+//Finite is not enough for a number that will be plotted: at 1e30 a flat view cannot be
+//padded and a pixel cannot be placed, so every one is within PLUGUI_PLOT_MAX_VALUE.
+#define PLUGUI_PLOT_VERSION 1u
+#define PLUGUI_PLOT_CAP_SERIES 1u
+#define PLUGUI_PLOT_MAX_SERIES 16u
+#define PLUGUI_PLOT_MAX_POINTS 65536u	//one series
+#define PLUGUI_PLOT_MAX_TOTAL 589824u	//a snapshot: nine full series
+#define PLUGUI_PLOT_MAX_VALUE 1e9f	//every x, value, gap, marker and range end, either sign
+#define PLUGUI_PLOT_HAS_B 1u		//the series carries a second value
+#define PLUGUI_PLOT_MARKED 2u		//the view's marker rides this series
+#define PLUGUI_PLOT_FLAGS 3u
+typedef struct {
+	unsigned int flags, first, count;
+	float gap;				//rows further apart in x than this are not joined
+	float rgb[3];
+} pluguiplotseries_t;
+typedef struct {
+	unsigned int structsize, revision, count, points;
+	pluguiplotseries_t series[PLUGUI_PLOT_MAX_SERIES];
+	const float *x, *a, *b;			//`points` each
+	const unsigned char *brk;		//1: the row is not joined to the one before
+} pluguiplot_t;
+//What moves without a new revision. Bit i of a mask is series i of the live plot.
+typedef struct {
+	unsigned int structsize;
+	unsigned int hidden, emphasis;
+	unsigned int marked;			//1: a marker stands at `mark`
+	float mark;
+	float textpx;				//the caller's caption size, physical pixels
+	unsigned int rangeserial;		//a change asks for x0..x1 in view; x1 <= x0 is all of it
+	float x0, x1;
+} pluguiplotview_t;
+typedef struct {
+	unsigned int structsize, version, capabilities;
+	//Atomic copy, as SetModel. False from either releases the owner.
+	F(qboolean, SetPlot, (const pluguiowner_t *owner, const pluguiplot_t *plot));
+	F(qboolean, SetView, (const pluguiowner_t *owner, const pluguiplotview_t *view));
+} pluguiplotservice_t;
+#define pluguiplotservice_name "NativeUIPlot/1"
+#define PLUGMESH_MAX_VERTICES 16384
+#define PLUGMESH_MAX_INDICES 65535
+#define PLUGMESH_MAX_COMMANDS 128
+#define PLUGMESH_MAX_TEXTURES 32
+#define PLUGMESH_MAX_TEXTURE_BYTES (32u*1024u*1024u)
+typedef quint64_t plugmeshtex_t;
+typedef struct
+{
+	float xy[2], uv[2];
+	qbyte rgba[4];
+} plugmeshvertex_t;
+typedef struct
+{
+	plugmeshtex_t texture;
+	float clip[4]; //left, top, right, bottom (empty is allowed)
+	unsigned int firstindex, indexcount, vertexoffset;
+} plugmeshcommand_t;
+typedef struct
+{
+	size_t structsize;
+	const plugmeshvertex_t *vertices;
+	const unsigned int *indices; //32-bit indices, relative to each command's vertexoffset
+	const plugmeshcommand_t *commands;
+	unsigned int numvertices, numindices, numcommands;
+} plugmeshbatch_t;
+typedef struct
+{
+	F(qboolean, GetVideoSize, (float *vsize, unsigned int *psize));
+	//Immutable raw RGBA8; exact width*height*4 bytes, <=4096 per axis, budget above.
+	//Host global cap is 256 textures / 128 MiB. Filtering is linear, clamped, no mips.
+	F(plugmeshtex_t, CreateTextureRGBA, (unsigned int width, unsigned int height, const qbyte *rgba, size_t bytes));
+	F(qboolean, DestroyTexture, (plugmeshtex_t texture));
+	//Call only in a 2D drawing callback (not Tick). Native callers are trusted code.
+	//Synchronous: no retained caller pointers. Validate the WHOLE batch before drawing.
+	//Flushes existing 2D work; caller colour/blend/clip remain owned by the caller.
+	F(qboolean, Submit, (const plugmeshbatch_t *batch));
+} plugmeshfuncs_t;
 
 #if defined(FTEENGINE) || defined(FTEPLUGIN)
 struct entity_s;
@@ -596,6 +814,34 @@ typedef struct
 	F(void,			Destroy,		(struct vm_s *vm));
 #define plugq3vmfuncs_name "Quake3 QVM"
 } plugq3vmfuncs_t;
+
+//FTESurf Patch 1259: a long main-thread load step lets a gamecode loading screen redraw.  Absent
+//before 1259 and on servers; cheap (throttled to 60 Hz, a no-op off the main thread or with no
+//loading screen up), so it can sit in a per-item loop.
+typedef struct
+{
+	F(void,			Pump,			(void));
+#define plugloadingfuncs_name "FTESurfLoading/1"
+} plugloadingfuncs_t;
+
+//FTESurf Patch 2341: optional client hook before registering the Source world's first shader.
+struct model_s;
+typedef struct
+{
+	F(void, Mount, (const struct model_s *world));
+#define plugmapmaterials_name "FTESurfMapMaterials/1"
+} plugmapmaterials_t;
+
+//FTESurf Patch 2232: a static prop as the renderer will draw it (its entity, once lit), so its shader permutations
+//compile in its first frame instead of on first sight mid-run. Absent before 2232 and on servers.
+#define PLUGMAPREADY_VC			1	//baked per-vertex light
+#define PLUGMAPREADY_INSTANCED	2	//one of several copies of its model, drawn as an instanced run
+#define PLUGMAPREADY_MORE		4	//others follow, and at the end a NULL one
+typedef struct
+{
+	F(void,			PredictEntity,	(struct entity_s *ent, unsigned int flags));
+#define plugmapreadyfuncs_name "FTESurfMapReady/1"
+} plugmapreadyfuncs_t;
 
 #undef F
 

@@ -156,6 +156,10 @@ struct dtlspeercred_s;
 qboolean	NET_EnsureRoute(struct ftenet_connections_s *collection, char *routename, const struct dtlspeercred_s *peerinfo, const char *adrstring, netadr_t *adr, qboolean outgoing);
 void		NET_TerminateRoute(struct ftenet_connections_s *collection, netadr_t *adr);
 void		NET_PrintConnectionsStatus(struct ftenet_connections_s *collection);
+//FTESurf Patch 2089: the client uses the Quake II rerelease LAN transport (q2e://, connectq2e, NP_KEXLAN) only when the player
+//sets cl_q2e_enable 1. Always false in a build without client q2e support. A server's own net_enable_q2e is separate.
+qboolean	CL_Q2EAllowed(void);
+#define CL_Q2E_OFF_TEXT "q2e connections are off; set cl_q2e_enable 1 to allow"
 
 enum addressscope_e
 {
@@ -316,6 +320,14 @@ typedef struct
 	int			reliable_start;
 	qbyte		reliable_buf[MAX_OVERALLMSGLEN];	// unacked reliable message
 
+	/*FTESurf Patch 2788: where a reliable message of several packets may be cut (a new svc begins there): the ones being
+	  written and those of reliable_buf. One that got lost goes again with half as many parts, see Netchan_ReliablePart*/
+#define NETCHAN_MAXCUTS 48
+	unsigned short	message_cut[NETCHAN_MAXCUTS], reliable_cut[NETCHAN_MAXCUTS];
+	int			message_cuts, reliable_cuts;
+	int			reliable_sent;		//what the reliable under way holds of reliable_buf. 0: the rest goes with the next packet
+	int			reliable_window;	//parts that may go at once, 0: all
+
 // time and size data to calculate bandwidth
 //	int			outgoing_size[MAX_LATENT];
 //	double		outgoing_time[MAX_LATENT];
@@ -333,6 +345,7 @@ void Net_Master_Init(void);
 
 void Netchan_Init (void);
 size_t Netchan_GetMaxUnreliable(netchan_t *chan);
+void Netchan_MessageCut (netchan_t *chan, int next);
 int Netchan_Transmit (netchan_t *chan, int length, qbyte *data, int rate);
 void Netchan_OutOfBand (unsigned int ncflags, netadr_t *adr, int length, const qbyte *data);
 void VARGS Netchan_OutOfBandPrint (unsigned int ncflags, netadr_t *adr, char *format, ...) LIKEPRINTF(3);

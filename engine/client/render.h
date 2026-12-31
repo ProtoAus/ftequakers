@@ -94,7 +94,12 @@ typedef enum {
 
 typedef unsigned int skinid_t;	//skin 0 is 'unused'
 
+//Only CSQC lighting-point submissions use this pending state; 0/1/2 retain their meanings.
+#define MODEL_LIGHT_PENDING_POINT 4
+
 struct dlight_s;
+#define SRCLIGHT_MAX	4						//FTESurf Patch 1919: the lamps a model's shader works out itself (plugins/hl2/vbsp_model_lamps.h)
+#define SRCLIGHT_VEC4S	(6 + 4*SRCLIGHT_MAX)	//entity_t.srclight
 typedef struct entity_s
 {
 	//FIXME: instancing somehow. separate visentity+visinstance. only viable with full glsl though.
@@ -109,7 +114,7 @@ typedef struct entity_s
 	float					shaderTime;  /*timestamp, for syncing shader times to spawns*/
 	vec3_t					glowmod;     /*meant to be a multiplier for the fullbrights*/
 
-	int						light_known; /*bsp lighting has been calced*/
+	int						light_known; /*0 unknown, 1 lit, 2 fullbright, MODEL_LIGHT_PENDING_POINT deferred*/
 	vec3_t					light_avg;   /*midpoint level*/
 	vec3_t					light_range; /*avg + this = max, avg - this = min*/
 	vec3_t					light_dir;
@@ -118,6 +123,12 @@ typedef struct entity_s
 
 	struct model_s			*model;			// NULL = no model
 	int						skinnum;		// for Alias models
+	//nettest Patch 131: Half-Life bodygroup selector.  GoldSrc packs every
+	//bodypart's choice into one integer (index = sum(choice_i * base_i)) and
+	//gl_hlmdl.c divides it back out per bodypart.  It read a hardcoded 0 until
+	//now, so every studiomodel wore its default parts - Barney's holstered
+	//pistol, the hgrunt's plain head, a corpse still gripping the gun it dropped.
+	int						body;
 	skinid_t				customskin;		// quake3 style skins
 
 	int						playerindex;	//for qw skins
@@ -166,6 +177,33 @@ typedef struct entity_s
 	//resolved per frame in R_CalcModelLighting; NULL = none. vertlightverts is their length (global vtx order).
 	vec4_t					*vertlightcolors;
 	int						vertlightverts;
+	//FTESurf Patch 259: the same thing in RGBA BYTES, 4 bytes per vertex instead of 16.
+	//Two forms rather than one because the two producers store different things: the Quake-side
+	//RGBPROPLIGHT loader keeps a multiplier that deliberately exceeds 1 (r_propvertexlight_max
+	//defaults to 3), which a normalised ubyte attribute cannot represent, while the HL2 .vhv path
+	//normalises its multiplier to peak exactly 1 and folds the gain into the entity's base light --
+	//so bytes are lossless there, and 4x smaller both in RAM and in what the driver reads per draw.
+	//Whichever is set is bound to VATTR_COLOUR by R_GAlias_DrawBatch; vertlightverts is the length
+	//of either, in the model's GLOBAL vertex order. Never both.
+	qbyte					*vertlightbytes;
+	//FTESurf Patch 268 C: Source's six-face ambient cube for this entity -- LINEAR light, WORLD axes,
+	//+x -x +y -y +z -z.  Filled by the hl2 plugin for its static props (HL2_CalcModelLighting) and read
+	//only by vertexlit.glsl's #BUMPCUBE, as a ratio, so its scale is irrelevant and all zeros means
+	//"no cube", which the shader turns into exactly 1.0.  R_CalcModelLighting clears it, like
+	//vertlightbytes above and for the same recycled-slot reason.  APPEND-ONLY as above; being a header
+	//change, every plugin has to be rebuilt against it.
+	vec3_t					light_cube[6];
+	//Read only while light_known == MODEL_LIGHT_PENDING_POINT; all plugins must rebuild.
+	vec3_t					light_samplepoint;
+	//FTESurf Patch 1919: Source's lighting state (model_t.LightPointSource), uploaded as vertexlit.glsl's e_srclight:
+	//[0..5] the ambient cube's faces (+x -x +y -y +z -z), [0][3] = 1 + the light count (0 = none: the light fold draws),
+	//[1][3] = 1 when the sun is left to the live cascades;
+	//lamp i at 6+4i, four vec4: colour and kind (0 point, 1 cone, 2 sun), place and power of the cone, the way it shines and
+	//the cosine of the cone's outer edge, the three distance numbers and 1 / the width of the cone's edge.  Linear light, world
+	//axes; written by ModelLamp_Pack, read by sys/model_lamps.h (FTESurf Patch 3040).  R_CalcModelLighting clears [0][3].
+	//APPEND-ONLY as above.
+	vec4_t					srclight[SRCLIGHT_VEC4S];
+	vec4_t					portalplane; // P2439: posed model-space plane, RF_PORTALSLICE only. Rebuild plugins.
 } entity_t;
 
 #define MAX_GEOMSETS 32u
@@ -256,6 +294,15 @@ typedef struct {
 #ifndef R_MAX_RECURSE
 #define R_MAX_RECURSE	6
 #endif
+extern int r_visdynamic;	/*FTESurf Patch 850, renderer.c*/
+#define R_VS_KINDS 5	/*FTESurf Patch 868, renderer.c: r_viewstats' per-view times -- main, reflection, refraction, portal, 3D sky*/
+int R_ViewStatsKind(void);
+void R_ViewStatsEnter(int depth, double *t0, int *d0);
+void R_ViewStatsLeave(int depth, double t0, int d0, int kind);
+extern unsigned int r_vs_frames, r_vs_views[R_MAX_RECURSE], r_vs_skydrawn, r_vs_skyskipped, r_vs_entskipped;
+extern unsigned int r_vs_capviews, r_vs_caphist[4];	//FTESurf Patch 1474: water/glass captures in this top-level view; views with 0..3+
+enum {BE_CAPWHY_PLANE, BE_CAPWHY_RECORD, BE_CAPWHY_KINDS, BE_CAPWHY_CAMERA, BE_CAPWHY_DUE, BE_CAPWHY_ONECAMERA, BE_CAPWHY_N};
+extern unsigned int r_vs_capwhy[BE_CAPWHY_N];	//FTESurf Patch 1477: a plane's keep that rendered both groups, by cause
 #define RDFD_FOV 1
 typedef struct refdef_s
 {
@@ -277,6 +324,9 @@ typedef struct refdef_s
 
 	float		fov_x, fov_y, afov;
 	float		fovv_x, fovv_y;	//viewmodel fovs
+	float		viewmodel_afov;	//P970: scene-only override: 0=default, -1=world, >0=weapon AFOV
+	vec3_t		motionvel;		//FTESurf Patch 2276: VF_MOTIONVEL, the camera's velocity for r_speedblur (world units/s)
+	qboolean	motionvel_known;	//set this frame by CSQC; otherwise the renderer estimates it from the camera
 	float		mindist, maxdist;	//maxdist may be 0, for 'infinite', in which case mindist probably isn't valid either.
 
 	qboolean	drawsbar;
@@ -311,6 +361,33 @@ typedef struct refdef_s
 	pxrect_t	pxrect;				/*vrect, but in pixels rather than virtual coords*/
 	qboolean	externalview;		/*draw external models and not viewmodels*/
 	int			recurse;			/*in a mirror/portal/half way through drawing something else*/
+
+	/* FTESurf Patch 208: the aperture this view is confined to, if any.
+
+	   FTE renders a portal's far scene over the WHOLE SCREEN and relies on the
+	   ordinary world being drawn afterwards to paint back over everything except
+	   the hole (SHADER_SORT_PORTAL is 3, SHADER_SORT_OPAQUE is 5).  On surf_kitsune
+	   that repaint does not happen, and the far room covers the entire wall the
+	   doorway is set into -- measured: r_portaldebug 1, which skips only the
+	   recursed R_RenderScene, brings the wall straight back.
+
+	   So the recursed frame is confined to the aperture's projected rectangle and
+	   the leak stops being possible rather than stopping by luck.  This lives in
+	   refdef_t because refdef_t is copied by value across the recursion
+	   (gl_rmain.c GLR_DrawPortal), which makes save/restore and nested-aperture
+	   intersection free.
+
+	   portalclippx is the render TARGET identity -- pxrect.{x,y,width,maxheight}
+	   as they were when the rectangle was measured.  An FBO path that retargets
+	   pxrect no longer matches, and the clip drops itself for the duration; see
+	   GLBE_ApplyScissor.  Read only by the GL backend: srect_t fractions mean
+	   "of pxrect" there but "of the whole framebuffer" in D3D9/Vulkan.
+
+	   Four floats rather than an srect_t so this header need not include merged.h. */
+	qboolean	portalclip;			/*this view is clipped to a portal aperture*/
+	float		portalcliprect[4];	/*x, y, width, height -- srect_t fractions, y from the BOTTOM*/
+	int			portalclippx[4];	/*pxrect x, y, width, maxheight when measured*/
+
 	qboolean	forcevis;			/*if true, vis comes from the forcedvis field instead of recalculated*/
 	unsigned int	flipcull;		/*reflected/flipped view, requires inverted culling (should be set to SHADER_CULL_FLIPPED or 0 - its implemented as a xor)*/
 	unsigned int	colourmask;		/*shaderbits mask. anything not here will be forced to 0. this is for red/green type stereo*/
@@ -334,6 +411,18 @@ typedef struct refdef_s
 	qboolean	fixedview;			/*if true, use a fixed camera setup for out-of-body screenshots (usually to build cubemaps)*/
 	vec3_t		fixedvieworg;
 	vec3_t		fixedviewangles;
+
+	vec3_t		skyroom_eye;		/*FTESurf Patch 758: vieworg when skyroom_pos was set*/
+	float		skyroom_scale;		/*...and its parallax divisor, 0 for none (a fixed camera)*/
+	float		m_projection_noclip[16];	/*FTESurf Patch 771: the root view's m_projection_std, which no portal's oblique near plane touches; the skyroom draws with it*/
+
+	//FTESurf Patch 850. Added at the end: the hl2 plugin reads this struct by offset.
+	int			visskipfrom, visskipto;	/*in a nested view, the outer views' own entities*/
+	int			capturekind;		/*GLR_DrawPortal's type, 0 for a portal or the main view*/
+	qboolean	insideportal;		/*a portal's view or one nested inside it*/
+	qboolean	skyroom_noleafsky;	/*FTESurf Patch 880: the hl2 plugin found this view's eye leaf without 3D sky in its PVS*/
+	qbyte		*sceneentvis;		/*FTESurf Patch 1698: this view's unclipped cluster PVS (PrepareFrame's entvis) for r_entpvs_source; NULL: none*/
+	qboolean	sourcewaterfog;		/*GL chose authored Source water fog for this view, not a CSQC override*/
 } refdef_t;
 
 extern	refdef_t	r_refdef;
@@ -347,8 +436,16 @@ void BE_GenModelBatches(struct batch_s **batches, const struct dlight_s *dl, uns
 
 //gl_alias.c
 void R_GAliasFlushSkinCache(qboolean final);
+float R_SourceLODMetric(float z);
 void R_GAlias_DrawBatch(struct batch_s *batch);
+qboolean R_AliasScreenRect(const struct batch_s *batch, const float *mvp, int *rect);	//FTESurf Patch 2765
+void R_AliasBoxesForget(void);
+void R_FindEntLeafs(struct model_s *w, pvscache_t *pc, const vec3_t mins, const vec3_t maxs);	//FTESurf Patch 1823 (renderer.c)
+qboolean R_EntLeafsBox(const pvscache_t *pc, vec3_t mins, vec3_t maxs);
+qboolean R_EntPVSSplit(struct model_s *wm, const vec3_t mins, const vec3_t maxs, const qbyte *pvs, int depth);	//gl_alias.c
 void R_GAlias_GenerateBatches(entity_t *e, struct batch_s **batches);
+struct galiasinfo_s;
+struct shader_s *R_GAlias_SurfaceShader(entity_t *e, struct galiasinfo_s *inf, int surfnum, struct texnums_s **skin);	//FTESurf Patch 2463
 void R_LightArraysByte_BGR(const entity_t *entity, vecV_t *coords, byte_vec4_t *colours, int vertcount, vec3_t *normals, qboolean colormod);
 void R_LightArrays(const entity_t *entity, vecV_t *coords, avec4_t *colours, int vertcount, vec3_t *normals, float scale, qboolean colormod);
 
@@ -358,7 +455,53 @@ void R_InitSky (shader_t *shader, const char *skyname, uploadfmt_t fmt, qbyte *s
 void R_Clutter_Emit(struct batch_s **batches);
 void R_Clutter_Purge(void);
 
+/*FTESurf Patch 2278: the OpenGL window depth the viewmodel never reaches, from m_projection_view as R_SetupGL left it: its
+  point at infinity. R_SetupGL squeezes the viewmodel's depth with a constant shift in clip space, not in NDC, so the
+  viewmodel lands in [0, this) -- about 0.667 -- and not in the [0, 1/3] its comment gives (a weapon part 20 units away is at
+  ~0.63). The world reaches this depth about 3 x gl_mindist away; nearer, it reads as viewmodel too (closer than the player's
+  hull lets the eye come to a wall). Orthographic (p[11] 0): the shift is exact, 1/3. Vulkan (no shift; its ftetransform
+  maps z as (z+w)/2) puts the viewmodel in [0.33, this) and this limit holds there too.*/
+static inline float R_ViewmodelDepthLimit(const float *projview)
+{
+	if (!projview[11])
+		return 0.3333f;
+	return bound(0, 0.5f + 0.5f * projview[10] / projview[11], 1);
+}
+/*FTESurf Patch 2471: a first-person scene polygon's projection (DRAWFLAG_VIEWMODEL, entity flag RF_VIEWFOV): the view's own
+  x and y rows (its field of view, offsets and r_taa jitter: the polygon stays where the CSQC put it in the world) over the
+  viewmodel's z and w rows (m_projection_view's squeezed depth: in front of the world, and viewmodel to R_ViewmodelDepthLimit).
+  Column-major: row 2 is elements 2, 6, 10, 14; row 3 is 3, 7, 11, 15.*/
+static inline void R_ViewFovDepthProjection(float *out)
+{
+	int i;
+	memcpy(out, r_refdef.m_projection_std, sizeof(r_refdef.m_projection_std));
+	for (i = 0; i < 16; i += 4)
+	{
+		out[i+2] = r_refdef.m_projection_view[i+2];
+		out[i+3] = r_refdef.m_projection_view[i+3];
+	}
+}
+
+/*FTESurf Patch 2701: the projection the GPU's vertices go through. Matrix4x4_CM_Projection_Offset's infinite far plane keeps
+  its z row 2^-22 off the w row, so the GPU rounds z and w separately: at x 44000 a vertex's depth jittered by hundreds of
+  D24 steps as the view turned and beat every lift and polygon offset (ramp wear, portals). With the rows equal the errors
+  cancel in z/w. Every pass of a surface must use it (EQUAL depth tests). Not for anything that inverts the matrix or reads
+  a depth back: the 2^-22 keeps a cleared depth finite there.*/
+static inline void R_ExactDepthRow(float *proj)
+{
+	if (proj[11] == -1 && !proj[15] && !proj[2] && !proj[6] && proj[10] == (float)(1.0/(1<<22) - 1))
+		proj[10] = -1;
+}
+/*the same matrix for a reader that inverts it*/
+static inline void R_InvertibleDepthRow(float *out, const float *proj)
+{
+	memcpy(out, proj, sizeof(float)*16);
+	if (out[11] == -1 && !out[15] && !out[2] && !out[6] && out[10] == -1)
+		out[10] = (float)(1.0/(1<<22) - 1);
+}
+
 //r_surf.c
+extern quint64_t r_map_serial;
 void Surf_NewMap (struct model_s *worldmodel);
 void Surf_PreNewMap(void);
 void Surf_SetupFrame(void);	//determine pvs+viewcontents
@@ -373,6 +516,7 @@ void Surf_Clear(struct model_s *mod);
 void Surf_BuildLightmaps(void);				//enables Surf_BuildModelLightmaps, calls it for each bsp.
 void Surf_ClearSceneCache(void);			//stops Surf_BuildModelLightmaps from working.
 void Surf_BuildModelLightmaps (struct model_s *m);	//rebuild lightmaps for a single bsp. beware of submodels.
+qboolean Surf_NewMapPaints(void);			//true while a map loads: Surf_NewMap will build them all.
 void Surf_RenderDynamicLightmaps (struct msurface_s *fa);
 void Surf_RenderAmbientLightmaps (struct msurface_s *fa, int ambient);
 int Surf_LightmapShift (struct model_s *model);
@@ -427,7 +571,11 @@ void GLR_InitTextures (void);
 void GLR_InitEfrags (void);
 void GLR_RenderView (void);		// must set r_refdef first
 								// called whenever r_refdef or vid change
-void GLR_DrawPortal(struct batch_s *batch, struct batch_s **blist, struct batch_s *depthmasklist[2], int portaltype);
+qboolean GLR_DrawPortal(struct batch_s *batch, struct batch_s **blist, struct batch_s *depthmasklist[2], int portaltype);	//FTESurf Patch 206: false when it refused to draw, so the caller does not mask an aperture with nothing behind it
+void R_PortalApertureFrustum(struct batch_s *batch, const refdef_t *outer, float *vmat);
+qboolean GLR_PortalWouldDraw(struct batch_s *batch);	//FTESurf Patch 206: the same verdict, without rendering -- for the two depth-mask loops
+qboolean GLR_PortalWouldDrawAt(struct batch_s *batch, int level);	//...and at an explicit recursion level, for the loop that runs after the increment
+void GLR_PortalBudgetBegin(struct batch_s **worldlist, struct batch_s *dynamiclist);	//FTESurf Patch 206: pick this view's r_portalmaxviews portals, largest first
 
 void GLR_PushDlights (void);
 void GLR_DrawWaterSurfaces (void);
@@ -461,7 +609,7 @@ enum imageflags
 	IF_NEAREST			= 1<<2,		//force nearest
 	IF_LINEAR			= 1<<3,		//force linear
 	IF_UIPIC			= 1<<4,		//subject to texturemode2d
-	//IF_DEPTHCMD		= 1<<5,		//Reserved for d3d11
+	IF_LDRCUBEFALLBACK	= 1<<5,		//Source: float replacement for a black baked cube under LDR lighting (distinct image cache entry)
 	IF_SRGB				= 1<<6,		//texture data is srgb (read-as-linear)
 	/*WARNING: If the above are changed, be sure to change shader pass flags*/
 
@@ -479,8 +627,8 @@ enum imageflags
 	IF_MIPCAP			= 1<<13,	//allow the use of d_mipcap
 	IF_PREMULTIPLYALPHA	= 1<<14,	//rgb *= alpha
 
-	IF_HDRDECOMPRESS	= 1<<15,	//nettest: Source compressed-HDR (RGBS) face stored in a BGRA8 VTF — decode rgb*alpha*8 (sRGB read) to linear float. Set via the $hdr: shader name prefix.
-	IF_UNUSED16			= 1<<16,	//
+	IF_HDRDECOMPRESS	= 1<<15,	//nettest: Source compressed-HDR (RGBS) face stored in a BGRA8 VTF — decode rgb*alpha*8 (linear read, Patch 1758) to float, sRGB-encoded under vid_srgb 0. Set via the $hdr: shader name prefix.
+	IF_POINTMIP			= 1<<16,	//authored point sampling with filtered minification
 	IF_INEXACT			= 1<<17,	//subdir info isn't to be used for matching
 
 	IF_WORLDTEX			= 1<<18,	//gl_picmip_world
@@ -505,6 +653,11 @@ enum imageflags
 #define R_LoadTextureFB(id,w,h,d,f)			Image_GetTexture(id, NULL, f, d, NULL, w, h, TF_TRANS8_FULLBRIGHT)
 #define R_LoadTexture(id,w,h,fmt,d,fl)		Image_GetTexture(id, NULL, fl, d, NULL, w, h, fmt)
 
+//nettest: dilate opaque RGB into fully-transparent texels of an RGBA8 image, so that
+//mipmapping (ours or the driver's, neither of which weights colour by alpha) cannot bleed
+//the keyed-out black back into the texels that survive an alpha test.
+void Image_BleedTransparentRGB(qbyte *rgba, int width, int height);
+
 image_t *Image_TextureIsValid(qintptr_t address);
 image_t *Image_FindTexture	(const char *identifier, const char *subpath, unsigned int flags);
 image_t *Image_CreateTexture(const char *identifier, const char *subpath, unsigned int flags);
@@ -515,6 +668,9 @@ qboolean Image_LoadTextureFromMemory(texid_t tex, int flags, const char *iname, 
 qboolean Image_LocateHighResTexture(image_t *tex, flocation_t *bestloc, char *bestname, size_t bestnamesize, unsigned int *bestflags);
 void Image_Upload			(texid_t tex, uploadfmt_t fmt, void *data, void *palette, int width, int height, int depth, unsigned int flags);
 void Image_Purge(void);	//purge any textures which are not needed any more (releases memory, but doesn't give null pointers).
+void Image_Readiness(int *total, int *pending, int *failed, int *unrequested);
+double R_MapReadyImageStart(void);
+void R_MapReadyImageDone(const char *name, double start, qboolean failed);
 void Image_Init(void);
 void Image_InitCore(void);	//nettest Patch 120d: renderer-independent half; safe (and required) with no renderer
 void Image_Shutdown(void);
@@ -539,6 +695,22 @@ typedef struct
 #define plugimageloaderfuncs_name "ImageLoader"
 } plugimageloaderfuncs_t;
 qboolean Image_RegisterLoader(void *module, plugimageloaderfuncs_t *loader);
+
+//FTESurf Patch 3055: the particle effects a map brings in its own pak, made by the plugin that reads such maps.
+typedef struct
+{
+	const char *looks;			//"r_part <name>" blocks and nothing else, or NULL
+	size_t lookslen;
+	const char *const *row;		//for the game code, see plugins/hl2/mapfx.c
+	unsigned int numrows;
+} mapeffects_t;
+typedef struct
+{
+	const mapeffects_t *(QDECL *Load)(struct model_s *world);	//NULL: it has none. Good until the next Load.
+#define plugmapeffectsfuncs_name "FTESurfMapEffects/1"
+} plugmapeffectsfuncs_t;
+qboolean CSQC_RegisterMapEffects(void *module, plugmapeffectsfuncs_t *funcs);	//NULL: forget what that module gave
+qboolean CSQC_HasMapEffects(void);
 
 #ifdef D3D8QUAKE
 void		D3D8_Set2D (void);
@@ -624,6 +796,21 @@ struct builddata_s
 	void *facedata;
 };
 void Mod_Batches_Build(struct model_s *mod, struct builddata_s *bd);
+//FTESurf Patch 2303: the parts r_wireframe_* turn on (renderer.c)
+#define R_WF_BRUSH	0
+#define R_WF_DISP	1
+#define R_WF_MODEL	2
+#define R_WF_VMODEL	3
+#define R_WF_OTHER	4
+#define R_WF_SPRITE	5	//FTESurf Patch 2325
+#define R_WF_PARTICLE	6
+#define R_WF_CLIP	7	//cl_ents.c CLQ1_AddWireframeTools: player clip brushes
+#define R_WF_TRIGGER	8	//... and trigger_* brush entities
+int R_WireframeMode(int kind);
+qboolean R_WireframeAny(void);
+void R_WireframeColour(int kind, vec4_t out);
+float R_WireframeToolsDist(void);	//FTESurf Patch 2325
+float R_WireframeWidth(void);
 shader_t *Mod_RegisterBasicShader(struct model_s *mod, const char *texname, unsigned int usageflags, const char *shadertext, uploadfmt_t pixelfmt, unsigned int width, unsigned int height, void *pixeldata, void *palettedata);
 
 extern struct model_s		*currentmodel;
@@ -632,6 +819,7 @@ void Media_CaptureDemoEnd(void);
 void Media_RecordFrame (void);
 qboolean Media_PausedDemo (qboolean fortiming);
 int Media_Capturing (void);
+qboolean Media_CaptureHideHud(void);
 double Media_TweekCaptureFrameTime(double oldtime, double time);
 void Media_WriteCurrentTrack(sizebuf_t *buf);
 void Media_VideoRestarting(void);
@@ -642,12 +830,26 @@ void MYgluPerspective(double fovx, double fovy, double zNear, double zFar);
 void	R_PushDlights				(void);
 void R_SetFrustum (float projmat[16], float viewmat[16]);
 void R_SetRenderer(rendererinfo_t *ri);
+int R_MenuRenderer(float action, qboolean local);
+int VK_FSR4_Install(qboolean start);	//FTESurf Patch 2703: vk_fsr.inc, only with VKQUAKE
 qboolean R_RegisterRenderer(void *module, rendererinfo_t *ri);
 struct plugvrfuncs_s;
 qboolean R_RegisterVRDriver(void *module, struct plugvrfuncs_s *vrfuncs);
 qboolean R_UnRegisterModule(void *module);
 void R_AnimateLight (void);
 void R_UpdateHDR(vec3_t org);
+#define SOURCE_AE_ROWS 32
+#define SOURCE_AE_COLS 64
+extern cvar_t r_exposure, r_autoexposure, r_autoexposure_rate, r_autoexposure_current, r_autoexposure_sky, r_autoexposure_prebloom;
+extern float r_autoexposure_value;
+float R_MapBrightness(void);	//FTESurf Patch 2880: r_mapbrightness, in range
+float R_FixedExposure(void);	//r_exposure times that, linear
+double R_SourceExposureClock(void);	//FTESurf Patch 2318: the clock automatic exposure eases and samples on
+qboolean R_SourceExposureSampleDue(double now, double lastread, const vec3_t sampledorg);
+void R_SourceExposureApply(float *target, float measured, double captured, double integrated);
+void R_SourceExposureTrace(const char *renderer, const char *phase, double sampleclock, float sampledexposure, float target);
+void R_ExposedFogColour(vec3_t out);
+float R_SourceExposureMeasure(const qbyte *rows, int width, qboolean bgra, float readexposure);
 void R_UpdateLightStyle(unsigned int style, const char *stylestring, float r, float g, float b);
 void R_BumpLightstyles(unsigned int maxstyle);	//bumps the cl_max_lightstyles array size, if needed.
 qboolean R_CalcModelLighting(entity_t *e, struct model_s *clmodel);
@@ -694,6 +896,8 @@ void SaturateR8G8B8(qbyte *data, int size, float sat);
 void AddOcranaLEDsIndexed (qbyte *image, int h, int w);
 
 void Renderer_Init(void);
+qboolean R_HL2WaterBudgetSupported(void);
+qboolean R_HL2WaterScreenSupported(void);	//FTESurf Patch 1020
 void Renderer_Start(void);
 qboolean Renderer_Started(void);
 void R_ShutdownRenderer(qboolean videotoo);
@@ -715,6 +919,11 @@ extern	cvar_t	r_glsl_offsetmapping;
 extern	cvar_t	r_skyfog;	//additional fog alpha on sky
 extern	cvar_t	r_shadow_playershadows;
 extern	cvar_t	r_shadow_realtime_dlight, r_shadow_realtime_dlight_shadows;
+extern	cvar_t	r_shadows_bmodels;	//nettest: 0 = only models + the world cast shadows, not func_ brush entities. Read in Surf_GenBrushBatches.
+extern	cvar_t	r_hidetextures;		//nettest: comma-separated BSP texture names to draw as nothing. Read in Mod_FinishTexture (gl_model.c).
+extern	cvar_t	r_goldsrc_worldmask;//nettest: GoldSrc '{' textures draw opaque on world faces. Read in Mod_MaskedTextureIsWorldOnly (gl_model.c).
+extern	cvar_t	r_texdiag;		//nettest: per-texture load diagnostic (gl_model.c).
+extern	cvar_t	r_hldetail;		//FTESurf Patch 2231: GoldSrc detail textures (gl_model.c).
 extern	cvar_t	r_shadow_realtime_dlight_ambient;
 extern	cvar_t	r_shadow_realtime_dlight_diffuse;
 extern	cvar_t	r_shadow_realtime_dlight_specular;
@@ -729,6 +938,7 @@ extern	cvar_t	r_lavaalpha;
 extern	cvar_t	r_slimealpha;
 extern	cvar_t	r_telealpha;
 extern	cvar_t	r_wateralpha_extendpvs;
+extern	cvar_t	r_hlwater_entalpha;
 extern	cvar_t	r_waterripple;
 extern	cvar_t	r_waterripple_tess;
 extern	cvar_t	r_waterripple_speed;
@@ -741,7 +951,70 @@ extern	cvar_t	r_dynamic;
 extern qboolean r_dlightlightmaps;
 extern	cvar_t	r_temporalscenecache;
 extern	cvar_t	r_novis;
+/*
+FTESurf build 17.  r_voidvis is the cvar; r_voidview is "this primary view is in
+the void with a noclipping player, and r_voidvis agrees" -- written once per view
+in Surf_SetupFrame and read by the entity gates in CL_LinkStaticEntities and
+BE_GenModelBatches.  Declared here because those three live in three files.
+*/
+extern	cvar_t	r_voidvis;
+extern	cvar_t	r_voidscene;
+qboolean Surf_WorldOnlyView(playerview_t *pv);
+extern	cvar_t	r_blendsort;	//FTESurf Patch 218 -- see the essay in renderer.c
+extern	cvar_t	r_blendcache;	//FTESurf Patch 1409
+extern	cvar_t	r_blendsort_boxes;	//FTESurf Patch 1457
+extern	cvar_t	r_blendsort_lazy;	//FTESurf Patch 1463
+extern	cvar_t	r_blendsort_clipcull;	//FTESurf Patch 1465
+extern	cvar_t	r_blendsort_cert;	//FTESurf Patch 1465
+extern	cvar_t	r_blendsort_retry;	//FTESurf Patch 1490
+void GLBE_BlendCentresFlush(void);	//FTESurf Patch 1409
+extern	qboolean r_voidview;
+/*
+FTESurf build 19.  The entity census behind that decision, written by
+BE_GenModelBatches and printed by Surf_VoidVisReport -- see the block above them
+in r_surf.c for why the count is taken where the entities are CONSUMED.
+*/
+extern	int	r_voidvis_edicts;
+extern	int	r_voidvis_brush;
+extern	int	r_voidvis_dropped;
 extern	cvar_t	r_netgraph;
+extern	cvar_t	net_graph, net_graphpos, net_graphheight;	//FTESurf Patch 1901
+extern	cvar_t	r_pipelinehud;	//FTESurf Patch 2197
+
+typedef enum
+{
+	PIPELINE_VRR_UNKNOWN,
+	PIPELINE_VRR_ACTIVE,
+	PIPELINE_VRR_FIXED,
+	PIPELINE_VRR_ENABLED,
+	PIPELINE_VRR_DISABLED
+} pipelinevrr_t;
+
+/*FTESurf Patch 2197: r_pipelinehud's readings. The window system fills the present path, the renderer the frame
+  timings; cl_screen.c averages and draws them. Times are Sys_DoubleTime seconds; -1 = not known on this path.*/
+typedef struct
+{
+	const char *winsys;		//"Wayland", "X11", "Windows", ...
+	int syncobj;			//Wayland: the compositor offers explicit sync (wp_linux_drm_syncobj_manager_v1); -1 n/a
+	int tearing;			//Wayland: -1 n/a, 0 no tearing-control protocol, 1 asked for vsync, 2 asked to tear
+	int presentation;		//1: the compositor reports when frames are shown (wp_presentation)
+	int fullscreen;
+	float outputhz;			//the output's current mode, 0 unknown
+	const char *vkpresent;	//Vulkan: the swapchain's present mode
+	const char *vkdevice;	//FTESurf Patch 2204: Vulkan: the GPU
+	const char *vkdriver;	//and its driver and version
+	pipelinevrr_t vrr;
+	char vrroutput[32];		//connector name, when the driver supplied the state
+} pipelineinfo_t;
+extern pipelineinfo_t pipelineinfo;
+extern cvar_t vid_gpu_kind;	//FTESurf Patch 2726: set by whichever renderer starts
+qboolean R_PipelineHud_Active(void);
+void R_PipelineHud_FrameInput(void);	//the frame reads its input (cl_main.c)
+void R_PipelineHud_Swap(double swapstart, double swapend, float gpubehind);	//the frame's swap (gl_screen.c)
+void R_PipelineHud_GPUDone(unsigned int frame, double cpudone, double gpuspan);	//its GPU work finished (cpudone: CPU clock)
+void R_PipelineHud_Presented(unsigned int frame, double shown, double refresh, unsigned int flags);	//Wayland feedback
+void R_PipelineHud_Discarded(unsigned int frame);
+unsigned int R_PipelineHud_Frame(void);	//the frame being built, for tagging GPU queries and feedback
 extern	cvar_t	r_deluxemapping_cvar;
 extern	qboolean r_deluxemapping;
 #ifdef RTLIGHTS
@@ -838,10 +1111,45 @@ enum {
 	RSPEED_SUBMIT,
 	RSPEED_PRESENT,
 	RSPEED_ACQUIRE,
+	//FTESurf Patch 782 (r_budget): the host frame's own work from its top to its end, the pieces of
+	//it that were in no bucket, the server frames run on the between-frames path, and the world
+	//model's PrepareFrame (for a Source map: the hl2 plugin's vis and static props).
+	RSPEED_HOSTWORK,
+	RSPEED_MAINTHREAD,
+	RSPEED_INPUT,
+	RSPEED_SERVERIDLE,
+	RSPEED_WORLDPREPARE,
 
 	RSPEED_MAX
 };
 extern int rspeeds[RSPEED_MAX];
+
+//FTESurf Patch 782: what r_budget's GPU half is split into, by GL timestamp queries.
+enum {
+	GPUB_OTHER,			//clears, view setup, uploads: anything not in a pass below
+	GPUB_WAIT,			//stretches where the CPU is busy elsewhere (QC, the world walk) and the GPU may sit idle
+	GPUB_WORLD,
+	GPUB_MODELS,
+	GPUB_SKY,
+	GPUB_SKYROOM,		//the 3D sky's own view
+	GPUB_PORTALS,		//nested views: portals, mirrors, reflections
+	GPUB_SHADOWS,
+	GPUB_LIGHTS,
+	GPUB_TRANSPARENT,
+	GPUB_POSTPROC,
+	GPUB_2D,			//the HUD, menus and console, after the 3D view's post-processing
+	GPUB_MAX
+};
+//sums of finished frames since the last call, in milliseconds; returns how many frames (0: none, or no timer queries)
+int R_BudgetGPUCollect(double ms[GPUB_MAX], double *total);
+extern int r2d_coverage;	//FTESurf Patch 871: CSQC's VF_RT_COVERAGE, set only while its 2D target is bound
+#ifdef GLQUAKE
+qboolean GLBE_CoverageSupported(void);	//FTESurf Patch 871: FTESURF_2D_COVERAGE
+#endif
+#ifdef VKQUAKE
+qboolean VK_RenderTargets3DSupported(void);	//FTESURF_RENDERTARGETS_3D on Vulkan
+#endif
+extern int r_speeds_timing;	//Patch 782: r_speeds >= 2 or r_budget, latched once per host frame
 
 enum {
 	RQUANT_MSECS,	//old r_speeds
@@ -875,14 +1183,16 @@ extern int rquant[RQUANT_MAX];
 #define RSpeedRemark()
 #define RSpeedEnd(spt)
 #else
-#define RSpeedLocals() double rsp
-#define RSpeedMark() double rsp = (r_speeds.ival>1)?Sys_DoubleTime()*1000000:0
-#define RSpeedRemark() rsp = (r_speeds.ival>1)?Sys_DoubleTime()*1000000:0
-
-#if defined(_WIN32) && defined(GLQUAKE)
-extern void (_stdcall *qglFinish) (void);
-#define RSpeedEnd(spt) do {if(r_speeds.ival > 1){if(r_speeds.ival > 2 && qglFinish)qglFinish(); rspeeds[spt] += (double)(Sys_DoubleTime()*1000000) - rsp;}}while (0)
-#else
-#define RSpeedEnd(spt) rspeeds[spt] += (r_speeds.ival>1)?Sys_DoubleTime()*1000000 - rsp:0
-#endif
+/*FTESurf Patch 782: a bracket opens at a nesting depth and, closing, hands its time to the bracket
+  it sits in, so rspeeds_self[] is each bucket's own time however the brackets happen to nest (a
+  portal view's world walk inside "opaque", lightmaps inside the hl2 plugin's PrepareFrame).
+  Gated on r_speeds_timing, latched per host frame, not the cvar.  Main thread only.*/
+double RSpeed_Begin(int *depth);
+void RSpeed_Finish(int spt, double start, int depth);
+extern double rspeeds_self[RSPEED_MAX];
+extern int rspeed_depth;
+#define RSpeedLocals() double rsp; int rspd
+#define RSpeedMark() int rspd; double rsp = RSpeed_Begin(&rspd)
+#define RSpeedRemark() rsp = RSpeed_Begin(&rspd)
+#define RSpeedEnd(spt) RSpeed_Finish(spt, rsp, rspd)
 #endif

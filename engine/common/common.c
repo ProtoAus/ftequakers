@@ -85,12 +85,50 @@ cvar_t	com_protocolversion		= CVARAD("com_protocolversion", "3", NULL, "The prot
 cvar_t	com_parseutf8			= CVARD("com_parseutf8", "1", "Interpret console messages/playernames/etc as UTF-8. Requires special fonts. -1=iso 8859-1. 0=quakeascii(chat uses high chars). 1=utf8, revert to ascii on decode errors. 2=utf8 ignoring errors");	//1 parse. 2 parse, but stop parsing that string if a char was malformed.
 cvar_t	com_highlightcolor		= CVARD("com_highlightcolor", STRINGIFY(COLOR_RED), "ANSI colour to be used for highlighted text, used when com_parseutf8 is active.");
 cvar_t	com_gamedirnativecode	= CVARFD("com_gamedirnativecode", "0", CVAR_NOTFROMSERVER, FULLENGINENAME" blocks all downloads of files with a .dll or .so extension, however other engines (eg: ezquake and fodquake) do not - this omission can be used to trigger delayed eremote exploits in any engine (including "DISTRIBUTION") which is later run from the same gamedir.\nQuake2, Quake3(when debugging), and KTX typically run native gamecode from within gamedirs, so if you wish to run any of these games you will need to ensure this cvar is changed to 1, as well as ensure that you don't run unsafe clients.");
-cvar_t	sys_platform			= CVAR("sys_platform", PLATFORM);
+cvar_t	sys_platform			= CVARF("sys_platform", PLATFORM, CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER);	/*FTESurf Patch 1646: csprogs reports the platform from it*/
 cvar_t	host_mapname			= CVARAFD("mapname", "", "host_mapname", 0, "Cvar that holds the short name of the current map, for scripting type stuff");
 #ifdef HAVE_LEGACY
 cvar_t	ezcompat_markup			= CVARD("ezcompat_markup", "1", "Attempt compatibility with ezquake's text markup.0: disabled.\n1: Handle markup ampersand markup.\n2: Handle chevron markup (only in echo commands, for config compat, because its just too unreliable otherwise).");
 cvar_t	pm_noround				= CVARD("pm_noround", "0", "Disables player prediction snapping, in a way that cannot be reliably predicted but may be needed to avoid map bugs.");
+//FTESurf Patch 256, TEMPORARY.  Lives here beside pm_noround rather than with the
+//other pm_ cvars in sv_phys.c because the movement reads it directly and is
+//linked into the client too -- a server-side definition would not link.
+cvar_t	pm_dispprobe			= CVARFD("pm_dispprobe", "0", CVAR_NOSAVE, "Debug: print details when player movement is blocked. 0 off, 1 on the ground only, 2 any time on change, 3 every tick (very noisy).");
+//FTESurf Patch 258.  Same reason as pm_dispprobe above: com_bih.c reads this and
+//is linked into the client as well as the server, so it cannot live with the
+//other pm_ cvars in sv_phys.c.  CVAR_SERVERINFO so a dedicated server publishes
+//the value -- note that publishing is all it does; a remote client does not adopt
+//it, so client and server must agree or prediction will disagree about geometry.
+cvar_t	pm_trisoup_bevels		= CVARFD("pm_trisoup_bevels", "1", CVAR_SERVERINFO, "Fixes getting stuck on seams of sloped map surfaces. 1 on, 0 off. Leave it on.");
+//FTESurf Patch 260, TEMPORARY.  Here for the same linkage reason as the two above.
+//This one exists to settle a question that cannot be settled by reading: the QC's
+//ladder essay (sv_entities.qc) asserts that Source ladder brushes "already report
+//FTECONTENTS_LADDER to every trace", but MASK_PLAYERSOLID is SOLID|PLAYERCLIP|
+//WINDOW|BODY and does NOT contain LADDER (0x4000) -- so a brush whose only contents
+//is LADDER is not merely unreported, it is not hit at all.  Whether the bit reaches
+//a Source-mode trace therefore depends on what else the mapper put on the brush,
+//which is map data, not code.  Measure it before porting a mover against it.
+//FTESurf Patch 320.  Here for the same linkage reason as the two above: com_bih.c
+//is linked into client and server alike.  CVAR_SERVERINFO so a dedicated server
+//publishes it -- client and server MUST agree or prediction disagrees about where
+//every rotated prop's surface is.
+cvar_t	pm_physentcull			= CVARFD("pm_physentcull", "1", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Speeds up movement checks by skipping objects too far away. 0 off, 1 on, 2 testing check.");
+cvar_t	bih_tracecache			= CVARFD("bih_tracecache", "1", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Speeds up collision checks by reusing repeated answers. 0 off, 1 on, 2 also double-checks. Leave it on.");
+cvar_t	pm_rotatedboxhulls		= CVARFD("pm_rotatedboxhulls", "1", CVAR_SERVERINFO, "Collide correctly with rotated moving map parts. 1 on, 0 off. Leave it on.");
+cvar_t	pm_ladderprobe			= CVARFD("pm_ladderprobe", "0", CVAR_NOSAVE, "Debug: print ladder detection information. 0 off, 1 on.");
 cvar_t	scr_usekfont			= CVARD("scr_usekfont"/*kex*/, "0", "Exists for compat with the quake rerelease, changing the behaviour of QC's sprint/bprint/centerprint builtins.");
+
+/*
+  FTESurf Patch 283 -- the two halves of the portal-doorway rubber-band.
+
+  Both default 0, i.e. today's behaviour byte for byte, and BOTH ARE PROVABLY
+  NO-OPS ON THE SERVER -- see the essays at their use sites in pmovetst.c. Only
+  the client's prediction can change, which is exactly where the bug lives:
+  at ~0 ping the client replays zero commands and any pmove disagreement is
+  arithmetically invisible, so this only ever showed up on a real server.
+*/
+cvar_t	pm_portalcsg_scanall	= CVARFD("pm_portalcsg_scanall", "0", CVAR_SERVERINFO, "Fixes client and server disagreeing in portal doorways. 1 on, 0 off.");
+cvar_t	pm_skipent_portals		= CVARFD("pm_skipent_portals", "0", CVAR_SERVERINFO, "Fixes portals sometimes vanishing from movement prediction. 1 on, 0 off.");
 #endif
 
 qboolean	com_modified;	// set true if using non-id files
@@ -722,11 +760,11 @@ float Q_atof (const char *str)
 attempts to remove leet strange chars from a name
 the resulting string is not intended to be visible to humans, but this functions results can be matched against each other.
 */
-void deleetstring(char *result, const char *leet)
+void deleetstring(char *result, size_t resultsize, const char *leet)
 {
-	char *s = result;
+	char *s = result, *end = result + resultsize-1;
 	const unsigned char *s2 = (const unsigned char*)leet;
-	while(*s2)
+	while(*s2 && s < end)
 	{
 		if (*s2 == 0xff)
 		{
@@ -2438,6 +2476,7 @@ char *MSG_ReadStringBuffer (char *out, size_t outsize)
 char *MSG_ReadString (void)
 {
 	static char	string[65536];
+	static int	used;	//how much of it the last one used.
 	int		l,c;
 
 	l = 0;
@@ -2453,6 +2492,9 @@ char *MSG_ReadString (void)
 	}
 
 	string[l] = 0;
+	if (used > l)
+		memset(string+l, 0, used-l);	//don't leave someone else's text after this one.
+	used = l;
 
 	return string;
 }
@@ -2460,6 +2502,7 @@ char *MSG_ReadString (void)
 char *MSG_ReadStringLine (void)
 {
 	static char	string[2048];
+	static int	used;	//how much of it the last one used.
 	int		l,c;
 
 	l = 0;
@@ -2473,6 +2516,9 @@ char *MSG_ReadStringLine (void)
 	} while (l < sizeof(string)-1);
 
 	string[l] = 0;
+	if (used > l)
+		memset(string+l, 0, used-l);	//don't leave someone else's text after this one.
+	used = l;
 
 	return string;
 }
@@ -2770,9 +2816,32 @@ void SZ_Clear (sizebuf_t *buf)
 	buf->overflowed = false;
 }
 
+//something bigger than the whole buffer can't fit even after clearing it. it's an overflow like any other, but nothing may be written.
+static qboolean SZ_CanEverFit (sizebuf_t *buf, int length)
+{
+	if (length >= 0 && length <= buf->maxsize)
+		return true;
+
+	if (!buf->allowoverflow)
+		Sys_Error ("SZ_GetSpace: overflow without allowoverflow set (%d)", buf->maxsize);
+
+	Sys_Printf ("SZ_GetSpace: overflow (%i+%i bytes of %i)\n", buf->cursize, length, buf->maxsize);	// because Con_Printf may be redirected
+	SZ_Clear (buf);
+	buf->overflowed = true;
+	return false;
+}
+
 void *SZ_GetSpace (sizebuf_t *buf, int length)
 {
+	static qbyte discard[16];	//the MSG_Write functions ask for up to 9 bytes, then always write them.
 	void	*data;
+
+	if (!SZ_CanEverFit(buf, length))
+	{
+		if (length < 0 || length > (int)sizeof(discard))
+			Sys_Error ("SZ_GetSpace: %i bytes can't fit in %i", length, buf->maxsize);
+		return discard;
+	}
 
 	if (buf->cursize + length > buf->maxsize)
 	{
@@ -2792,6 +2861,8 @@ void *SZ_GetSpace (sizebuf_t *buf, int length)
 
 void SZ_Write (sizebuf_t *buf, const void *data, int length)
 {
+	if (!SZ_CanEverFit(buf, length))
+		return;
 	Q_memcpy (SZ_GetSpace(buf,length),data,length);
 }
 
@@ -2801,6 +2872,8 @@ void SZ_Print (sizebuf_t *buf, const char *data)
 
 	len = Q_strlen(data)+1;
 
+	if (!SZ_CanEverFit(buf, len))
+		return;
 	if (!buf->cursize || buf->data[buf->cursize-1])
 		Q_memcpy ((qbyte *)SZ_GetSpace(buf, len),data,len); // no trailing 0
 	else
@@ -3112,7 +3185,7 @@ qboolean COM_RequireExtension(char *path, const char *extension, int maxlen)
 		if (elen+1 > maxlen)
 			Sys_Error("extension longer than path buffer");
 		okay = false;
-		plen = maxlen - 1+elen;
+		plen = maxlen - (1+elen);
 	}
 
 	//do the copy
@@ -3191,7 +3264,9 @@ unsigned int utf8_decode(int *error, const void *in, char const**out)
 	else if ((*str & 0xfe) == 0xfc)
 	{
 		//six bytes
-		if ((str[1] & 0xc0) == 0x80 && (str[2] & 0xc0) == 0x80 && (str[3] & 0xc0) == 0x80 && (str[4] & 0xc0) == 0x80)
+		//FTESurf Patch 667: the sixth was read and stepped over untested, so a
+		//string ending in five of them left `out` past its terminator.
+		if ((str[1] & 0xc0) == 0x80 && (str[2] & 0xc0) == 0x80 && (str[3] & 0xc0) == 0x80 && (str[4] & 0xc0) == 0x80 && (str[5] & 0xc0) == 0x80)
 		{
 			l = 6;
 			uc = ((str[0] & 0x01)<<30) | ((str[1] & 0x3f)<<24) | ((str[2] & 0x3f)<<18) | ((str[3] & 0x3f)<<12) | ((str[4] & 0x3f)<<6) | ((str[5] & 0x3f)<<0);
@@ -3345,7 +3420,7 @@ unsigned int utf8_encode(void *out, unsigned int unicode, int maxlen)
 	}
 
 	//error if needed
-	if (maxlen < bcount)
+	if (maxlen <= 0 || (unsigned int)maxlen < bcount)
 		return 0;
 
 	//output it.
@@ -3586,7 +3661,7 @@ size_t unicode_strtoupper(const char *in, char *out, size_t outsize, qboolean ma
 	//also it can't easily cope with accent prefixes.
 	int error;
 	unsigned int c;
-	size_t l = 0;
+	size_t l, total = 0;	//FTESurf Patch 1661: a running total; the limit used the last character's length
 	outsize -= 1;
 
 	while(*in)
@@ -3596,12 +3671,15 @@ size_t unicode_strtoupper(const char *in, char *out, size_t outsize, qboolean ma
 			c = towupper(c & 0x7f) + (c & 0xff80);
 		else
 			c = towupper(c);
-		l = unicode_encode(out, c, outsize - l, markup);
+		l = unicode_encode(out, c, outsize - total, markup);
+		if (!l)
+			break;	//did not fit: stop, so the result is a prefix (the encoders write nothing then)
 		out += l;
+		total += l;
 	}
 	*out = 0;
 
-	return l;
+	return total;
 }
 
 size_t unicode_strtolower(const char *in, char *out, size_t outsize, qboolean markup)
@@ -3610,7 +3688,7 @@ size_t unicode_strtolower(const char *in, char *out, size_t outsize, qboolean ma
 	//also it can't easily cope with accent prefixes.
 	int error;
 	unsigned int c;
-	size_t l = 0;
+	size_t l, total = 0;	//FTESurf Patch 1661: a running total; the limit used the last character's length
 	outsize -= 1;
 
 	while(*in)
@@ -3620,12 +3698,15 @@ size_t unicode_strtolower(const char *in, char *out, size_t outsize, qboolean ma
 			c = towlower(c & 0x7f) + (c & 0xff80);
 		else
 			c = towlower(c);
-		l = unicode_encode(out, c, outsize - l, markup);
+		l = unicode_encode(out, c, outsize - total, markup);
+		if (!l)
+			break;	//did not fit: stop, so the result is a prefix (the encoders write nothing then)
 		out += l;
+		total += l;
 	}
 	*out = 0;
 
-	return l;
+	return total;
 }
 
 ///=====================================
@@ -4015,7 +4096,12 @@ static void COM_BiDi_Parse(conchar_t *fte_restrict start, size_t length)
 	for (i = 0; i < length; i++)
 	{
 		c = start[i] & CON_CHARMASK;
-		if (c >= bidi_charcount)
+		if ((start[i] & CON_LONGCHAR_MASK) == CON_LONGCHAR && i+1 < length)
+		{	//a char past 0xffff is two conchars: one neutral run keeps them together (and in order, below)
+			fl[i++] = BIDI_NEUTRAL;
+			fl[i] = BIDI_NEUTRAL;
+		}
+		else if (c >= bidi_charcount)
 			fl[i] = BIDI_NEUTRAL;
 		else
 			fl[i] = bidi_chartype[c];
@@ -4047,7 +4133,7 @@ static void COM_BiDi_Parse(conchar_t *fte_restrict start, size_t length)
 			else
 				run = para;
 
-			while(runstart <= i)
+			while(runstart <= i && runstart < length)	//i is length when the run reaches the end
 				fl[runstart++] = run;
 			i++;
 		}
@@ -4077,6 +4163,16 @@ static void COM_BiDi_Parse(conchar_t *fte_restrict start, size_t length)
 					swap = start[runstart+j];
 					start[runstart+j] = start[i-j-1];
 					start[i-j-1] = swap;
+				}
+				for (j = runstart; j+1 < i; j++)
+				{	//each long char's lead conchar now follows its second: swap them back
+					if ((start[j+1] & CON_LONGCHAR_MASK) == CON_LONGCHAR)
+					{
+						swap = start[j];
+						start[j] = start[j+1];
+						start[j+1] = swap;
+						j++;
+					}
 				}
 			}
 			run = next;
@@ -4172,8 +4268,10 @@ conchar_t *COM_ParseFunString(conchar_t defaultflags, const char *str, conchar_t
 				continue;
 			}
 		}
-		if (ezquakemess && *str == '^')
+		if (ezquakemess && *str == '^' && str[1])	//a last ^ is plain text, not the end of the string
 		{
+			if (!--outsize)
+				break;
 			str++;
 			uc = (unsigned char)(*str++);
 			*out++ = (uc | ext) ^ CON_2NDCHARSETTEXT;
@@ -4331,7 +4429,7 @@ conchar_t *COM_ParseFunString(conchar_t defaultflags, const char *str, conchar_t
 					ext = extstack[extstackdepth];
 				}
 			}
-			else if (str[1] == 'U')	//unicode (16bit) char ^Uxxxx
+			else if (str[1] == 'U' && ishexcode(str[2]) && ishexcode(str[3]) && ishexcode(str[4]) && ishexcode(str[5]))	//unicode (16bit) char ^Uxxxx. FTESurf Patch 1236: all four digits, else "^U" at a string's end read and skipped past it
 			{
 				if (!keepmarkup)
 				{
@@ -4661,7 +4759,7 @@ skipwhite:
 			if (c=='\"' || !c)
 			{
 				com_token[len] = 0;
-				return (char*)data;
+				return (char*)(c?data:data-1);	//stop at the end of the string, not after it.
 			}
 			com_token[len] = c;
 			len++;
@@ -4804,7 +4902,7 @@ skipwhite:
 			if (c=='\"' || !c)
 			{
 				out[len] = 0;
-				return (char*)data;
+				return (char*)(c?data:data-1);	//stop at the end of the string, not after it.
 			}
 			out[len] = c;
 			len++;
@@ -4987,16 +5085,23 @@ skipwhite:
 				}
 				while (c=='\'')
 				{
+					if (len >= tokenlen-1)
+						break;
 					token[len] = c;
 					len++;
 					data++;
-					c = *(data+1);
+					c = *data?*(data+1):0;	//don't look past the end of the string.
+				}
+				if (!c || len >= tokenlen-1)
+				{	//data isn't past the end here.
+					token[len] = 0;
+					return (char*)data;
 				}
 			}
 			if (!c)
 			{
 				token[len] = 0;
-				return (char*)data;
+				return (char*)data-1;	//stop at the end of the string, not after it.
 			}
 			token[len] = c;
 			len++;
@@ -5050,7 +5155,7 @@ skipwhite:
 			i-=1;
 
 			macro = Cvar_FindVar(name);
-			if (macro)	//got one...
+			if (macro && !(macro->flags & CVAR_NOUNSAFEEXPAND))	//got one... (FTESurf P1984: never a secret; some callers tokenize outside text)
 			{
 				if (len+strlen(macro->string)-(i+1) >= tokenlen-1)	//give up.
 				{
@@ -5157,7 +5262,7 @@ skipwhite:
 			if (c=='\"' || !c)
 			{
 				token[len] = 0;
-				return (char*)data;
+				return (char*)(c?data:data-1);	//stop at the end of the string, not after it.
 			}
 			token[len] = c;
 			len++;
@@ -5367,6 +5472,13 @@ skipwhite:
 			if (c == '\\')
 			{
 				c = *data++;
+				if (!c)
+				{	//the string ended just after the backslash.
+					token[len] = 0;
+					if (lengthwritten)
+						*lengthwritten = len;
+					return (char*)data-1;
+				}
 				switch(c)
 				{
 				case '\r':
@@ -5488,7 +5600,9 @@ void COM_ParsePlusSets (qboolean docbuf)
 
 		if (docbuf)
 		{
-			if (c == 3 && (!strcmp(com_argv[i], "+set") || !strcmp(com_argv[i], "+seta") ||
+			if (c == 3 && !Q_strcasecmp(com_argv[i+1], "ui_review_token"))
+				;	//P2398: never a cvar; the early pass already said so
+			else if (c == 3 && (!strcmp(com_argv[i], "+set") || !strcmp(com_argv[i], "+seta") ||
 				!strcmp(com_argv[i], "-set") || !strcmp(com_argv[i], "-seta")))
 			{
 				char buf[8192];
@@ -5510,7 +5624,9 @@ void COM_ParsePlusSets (qboolean docbuf)
 		}
 		else
 		{
-			if (c == 3 && (!strcmp(com_argv[i], "+set") || !strcmp(com_argv[i], "+seta")))
+			if (c == 3 && !Q_strcasecmp(com_argv[i+1], "ui_review_token"))
+				Con_Printf("ui_review_token is not a cvar and is not taken from the command line: type it in the console\n");
+			else if (c == 3 && (!strcmp(com_argv[i], "+set") || !strcmp(com_argv[i], "+seta")))
 			{
 #if defined(Q2CLIENT) || defined(Q2SERVER)
 				if (!strcmp("basedir", com_argv[i+1]))
@@ -6123,6 +6239,7 @@ static cvar_t worker_sleeptime = CVARFD("worker_sleeptime", "0", CVAR_NOTFROMSER
 /*multithreading worker thread stuff*/
 void *com_resourcemutex;
 static int com_liveworkers[WG_COUNT];
+static qboolean com_workerstopping;	//P2398: COM_DestroyWorkerThread has begun: no worker may be created, and after it no thread but the main one runs main-thread work
 static void *com_workercondition[WG_COUNT];
 int com_hadwork[WG_COUNT];
 static volatile int com_workeracksequence;
@@ -6171,8 +6288,13 @@ void COM_InsertWork(wgroup_t tg, void(*func)(void *ctx, void *data, size_t a, si
 	//no worker there, just do it immediately on this thread instead of pushing it to the worker.
 	if (!com_liveworkers[tg] || (tg!=WG_MAIN && com_workererror))
 	{
-		func(ctx, data, a, b);
-		return;
+		if (!(tg == WG_MAIN && com_workerstopping && !Sys_IsMainThread()))
+		{
+			func(ctx, data, a, b);
+			return;
+		}
+		//P2398: after COM_DestroyWorkerThread another thread's post (ffmpeg's finish, a file dialog) is queued for the
+		//main thread's next pump, never run on that thread; the conditions outlive the destroy for this
 	}
 
 	//build the work
@@ -6205,8 +6327,12 @@ void COM_AddWork(wgroup_t tg, void(*func)(void *ctx, void *data, size_t a, size_
 	//no worker there, just do it immediately on this thread instead of pushing it to the worker.
 	if (!com_liveworkers[tg] || (tg!=WG_MAIN && com_workererror))
 	{
-		func(ctx, data, a, b);
-		return;
+		if (!(tg == WG_MAIN && com_workerstopping && !Sys_IsMainThread()))
+		{
+			func(ctx, data, a, b);
+			return;
+		}
+		//P2398: as COM_InsertWork
 	}
 
 	//build the work
@@ -6432,9 +6558,10 @@ void COM_AssertMainThread(const char *msg)
 #endif
 void COM_DestroyWorkerThread(void)
 {
-	int i;
+	int i, idle = 0;
 	if (!com_resourcemutex)
 		return;
+	com_workerstopping = true;	//P2398: a main-thread job run below that locks and unlocks the workers must not restart them
 //	com_workererror = false;
 	Sys_LockConditional(com_workercondition[WG_LOADER]);
 	for (i = 0; i < WORKERTHREADS; i++)
@@ -6445,15 +6572,34 @@ void COM_DestroyWorkerThread(void)
 	while(COM_DoWork(WG_LOADER, false))	//finish any work that got posted to it that it neglected to finish.
 		;
 	COM_WorkerFullSync();
+	/*FTESurf Patch 2398: FullSync returns at once while no worker has started (com_liveworkers counts a thread
+	  only once it runs), and COM_WorkerUnlock may have just created them all: at quit R_ShutdownRenderer's
+	  filesystem flush does, moments before SV_Shutdown gets here. A late starter then locked the condition
+	  destroyed below: SIGSEGV in Sys_LockConditional from COM_WorkerThread, on a fraction of quits. Every
+	  created thread sees WR_DIE when it runs and posts COM_WorkerSync_WorkerStopped, which joins it.*/
+	for (;;)
+	{
+		for (i = 0; i < WORKERTHREADS && !com_worker[i].thread; i++)
+			;
+		if (i == WORKERTHREADS)
+			break;
+		if (!COM_DoWork(WG_MAIN, false))
+		{
+			if (com_workererror && ++idle > 2000)
+				break;	//a loader died on an error, maybe with a lock another one waits for: don't hold quit
+			Sys_Sleep(0.001);
+		}
+	}
 	while(COM_DoWork(WG_MAIN, false))
 		;
 
-	for (i = 0; i < WG_COUNT; i++)
-	{
-		if (com_workercondition[i])
-			Sys_DestroyConditional(com_workercondition[i]);
-		com_workercondition[i] = NULL;
-	}
+	/*P2398 review round 2: main-thread work from here on runs inline on the main thread (another thread's is queued
+	  for it), switched under the lock so a racing post either queues before or sees the switch. The conditions are
+	  not freed: a thread already past its liveworkers check still locks a live one (5/300 crashed when they were).*/
+	Sys_LockConditional(com_workercondition[WG_MAIN]);
+	com_liveworkers[WG_MAIN] = 0;
+	Sys_UnlockConditional(com_workercondition[WG_MAIN]);
+	//no drain after the switch: a thread that keeps posting would hold quit here (the review's racepost arm)
 
 	Sys_DestroyMutex(com_resourcemutex);
 	com_resourcemutex = NULL;
@@ -6492,6 +6638,12 @@ void COM_WorkerUnlock(void)
 {
 	qboolean restarted = false;
 	int i;
+	if (!com_resourcemutex || com_workerstopping)
+	{	//P2398: during or after COM_DestroyWorkerThread a new worker never sees WR_DIE (or locks a freed condition)
+		while (COM_DoWork(WG_LOADER, false))
+			;
+		return;
+	}
 	for (i = 0; i < WORKERTHREADS; i++)
 	{
 		if (i >= worker_count.ival)
@@ -6529,8 +6681,8 @@ void COM_WorkerFullSync(void)
 	Sys_LockConditional(com_workercondition[WG_MAIN]);
 	do
 	{
-		if (!COM_HasWork())
-		{
+		if (!com_work_head[WG_MAIN])
+		{	//ask even while loader work is queued: a worker answers only once it is out of work, and that work may post nothing to wake us
 			Sys_UnlockConditional(com_workercondition[WG_MAIN]);
 			Sys_LockConditional(com_workercondition[WG_LOADER]);
 			repeat = false;
@@ -6630,6 +6782,31 @@ void COM_WorkerPartialSync(void *priorityctx, int *address, int value)
 		}
 	}
 
+#ifdef HAVE_CLIENT
+	{	//FTESurf Patch 1244: while a gamecode loading screen is up, poll instead of sleeping on
+		//the condition, so the screen keeps moving through a long worker job.
+		extern qboolean SCR_LoadingPumpWanted(void);
+		extern void SCR_LoadingPump(void);
+		if (SCR_LoadingPumpWanted())
+		{
+			while (*address == value && !com_workererror)
+			{
+				qboolean did = COM_DoWork(WG_MAIN, false);
+				SCR_LoadingPump();	//throttled: after a run of uploads as well as while idle
+				if (!did)
+				{	//FTESurf Patch 2741: until a worker posts something, or it is time to look at the screen again. It slept
+					//4 ms whatever happened, once for nearly every model and texture of a map, one after another
+					Sys_LockConditional(com_workercondition[WG_MAIN]);
+					if (!com_work_head[WG_MAIN] && *address == value && !com_workererror)
+						Sys_ConditionWaitMs(com_workercondition[WG_MAIN], 4);
+					Sys_UnlockConditional(com_workercondition[WG_MAIN]);
+				}
+			}
+			return;
+		}
+	}
+#endif
+
 	Sys_LockConditional(com_workercondition[WG_MAIN]);
 	do
 	{
@@ -6702,7 +6879,9 @@ static void QDECL COM_WorkerCount_Change(cvar_t *var, char *oldvalue)
 		if (i >= count)
 		{
 			//higher thread indexes need to die.
+			Sys_LockConditional(com_workercondition[WG_LOADER]);	//a worker reads this under the lock before it sleeps
 			com_worker[i].request = WR_DIE;	//flag them all to die
+			Sys_UnlockConditional(com_workercondition[WG_LOADER]);
 		}
 		else
 		{
@@ -6845,6 +7024,7 @@ void COM_Init (void)
 	Cvar_Register (&host_mapname, "Scripting");
 	Cvar_Register (&developer, "Debugging");
 	Cvar_Register (&sys_platform, "Gamecode");
+	Cvar_ForceSet (&sys_platform, PLATFORM);	/*Patch 1646: Cvar_Register keeps a launch +set's string*/
 	Cvar_Register (&pr_engine, "Gamecode");
 	Cvar_Register (&registered, "Copy protection");
 	Cvar_Register (&gameversion, "Gamecode");
@@ -6856,6 +7036,22 @@ void COM_Init (void)
 	Cvar_Register (&scr_usekfont, NULL);
 	Cvar_Register (&ezcompat_markup, NULL);
 	Cvar_Register (&pm_noround, NULL);
+	Cvar_Register (&pm_dispprobe, NULL);	//Patch 256, temporary
+	Cvar_Register (&pm_trisoup_bevels, NULL);	//Patch 258
+	Cvar_Register (&pm_rotatedboxhulls, NULL);	//Patch 320
+	Cvar_Register (&bih_tracecache, NULL);	//Patch 1266
+	{
+		extern void BIH_TraceStats_f(void);
+		Cmd_AddCommandD("bih_tracestats", BIH_TraceStats_f, "Debug: show collision cache statistics, then reset them.");
+	}
+	Cvar_Register (&pm_physentcull, NULL);	//Patch 1714
+	{
+		extern void PM_PhysentStats_f(void);
+		Cmd_AddCommandD("pm_physentstats", PM_PhysentStats_f, "Debug: show movement culling statistics, then reset them.");
+	}
+	Cvar_Register (&pm_ladderprobe, NULL);	//Patch 260, temporary
+	Cvar_Register (&pm_portalcsg_scanall, NULL);	//Patch 283
+	Cvar_Register (&pm_skipent_portals, NULL);		//Patch 283
 #endif
 	Cvar_Register (&com_highlightcolor, "Internationalisation");
 	com_parseutf8.ival = 1;
@@ -7508,9 +7704,72 @@ static qboolean InfoBuf_NeedsEncoding(const char *str, size_t size)
 	}
 	return false;
 }
+//FTESurf Patch 2728: this game's serverinfo has over 100 keys, and the movement code and QC read several of them for each
+//move and frame. The functions that add or remove a key keep the index, so a read never writes anything.
+#define INFOBUF_INDEXMIN 8	//fewer keys than this are compared one by one
+static unsigned int InfoBuf_HashName(const char *name)
+{
+	unsigned int h = 2166136261u;
+	while (*name)
+		h = (h ^ (qbyte)*name++) * 16777619u;
+	return h ^ (h>>15);
+}
+static void InfoBuf_IndexInsert(infobuf_t *info, size_t k)
+{
+	unsigned int i = InfoBuf_HashName(info->keys[k].name) & info->indexmask;
+	while (info->index[i])
+		i = (i+1) & info->indexmask;
+	info->index[i] = k+1;
+}
+//after keys were removed or replaced: every key number may have changed
+static void InfoBuf_Reindex(infobuf_t *info)
+{
+	size_t k, slots;
+	if (info->numkeys < INFOBUF_INDEXMIN)
+	{
+		Z_Free(info->index);
+		info->index = NULL;
+		info->indexmask = 0;
+		return;
+	}
+	for (slots = 32; slots < info->numkeys*3; slots *= 2)
+		;
+	if (!info->index || slots != (size_t)info->indexmask+1)
+	{
+		Z_Free(info->index);
+		info->index = Z_Malloc(slots*sizeof(*info->index));
+		info->indexmask = slots-1;
+	}
+	else
+		memset(info->index, 0, slots*sizeof(*info->index));
+	for (k = 0; k < info->numkeys; k++)
+		InfoBuf_IndexInsert(info, k);
+}
+//after a key was added at the end
+static void InfoBuf_IndexNewest(infobuf_t *info)
+{
+	if (info->index && info->numkeys*2 <= (size_t)info->indexmask+1)
+		InfoBuf_IndexInsert(info, info->numkeys-1);
+	else
+		InfoBuf_Reindex(info);
+}
 qboolean InfoBuf_FindKey (infobuf_t *info, const char *key, size_t *idx)
 {
 	size_t k;
+	if (info->index)
+	{
+		unsigned int i = InfoBuf_HashName(key) & info->indexmask;
+		for (; info->index[i]; i = (i+1) & info->indexmask)
+		{
+			k = info->index[i]-1;
+			if (!strcmp(info->keys[k].name, key))
+			{
+				*idx = k;
+				return true;
+			}
+		}
+		return false;
+	}
 	for (k = 0; k < info->numkeys; k++)
 	{
 		if (!strcmp(info->keys[k].name, key))
@@ -7572,6 +7831,7 @@ qboolean InfoBuf_RemoveKey (infobuf_t *info, const char *key)
 		info->totalsize -= strlen(info->keys[k].name)+2;
 		info->totalsize -= info->keys[k].size;
 		memmove(info->keys+k+0, info->keys+k+1, sizeof(*info->keys) * (info->numkeys-k));
+		InfoBuf_Reindex(info);
 
 		if (info->ChangeCB)
 			info->ChangeCB(info->ChangeCTX, kn);
@@ -7655,6 +7915,7 @@ qboolean InfoBuf_SyncReceive (infobuf_t *info, const char *key, size_t keysize, 
 		info->keys[k].size = 0;
 		info->keys[k].value = NULL;
 		info->totalsize += strlen(info->keys[k].name)+2;
+		InfoBuf_IndexNewest(info);
 	}
 	else
 	{
@@ -7715,6 +7976,7 @@ qboolean InfoBuf_SetStarBlobKey (infobuf_t *info, const char *key, const char *v
 		if (!ZF_ReallocElements((void**)&info->keys, &info->numkeys, info->numkeys+1, sizeof(*info->keys)))
 			return false; //out of memory!
 		info->keys[k].name = Z_StrDup(key);
+		InfoBuf_IndexNewest(info);
 
 		info->totalsize += strlen(info->keys[k].name)+2;
 	}
@@ -7774,6 +8036,7 @@ void InfoBuf_Clear(infobuf_t *info, qboolean all)
 		Z_Free(info->keys);
 		info->keys = NULL;
 	}
+	InfoBuf_Reindex(info);
 	info->totalsize = 0;
 }
 //the callback reports how much data it splurged.
@@ -7821,6 +8084,7 @@ void InfoBuf_Clone(infobuf_t *dest, infobuf_t *src)
 
 		dest->totalsize += strlen(dest->keys[k].name)+2+dest->keys[k].size;
 	}
+	InfoBuf_Reindex(dest);
 }
 void InfoBuf_FromString(infobuf_t *info, const char *infostring, qboolean append)
 {
@@ -8257,9 +8521,9 @@ char *Info_KeyForNumber (const char *s, int num)
 void Info_RemoveKey (char *s, const char *key)
 {
 	char	*start;
-	char	pkey[1024];
-	char	value[1024];
-	char	*o;
+	char	*pkey;
+	size_t	keylen = strlen(key);
+	size_t	len;
 
 	if (strstr (key, "\\"))
 	{
@@ -8272,26 +8536,21 @@ void Info_RemoveKey (char *s, const char *key)
 		start = s;
 		if (*s == '\\')
 			s++;
-		o = pkey;
+		//compare in place: keys and values can be any length
+		pkey = s;
 		while (*s != '\\')
 		{
 			if (!*s)
 				return;
-			*o++ = *s++;
+			s++;
 		}
-		*o = 0;
+		len = s - pkey;
 		s++;
 
-		o = value;
 		while (*s != '\\' && *s)
-		{
-			if (!*s)
-				return;
-			*o++ = *s++;
-		}
-		*o = 0;
+			s++;
 
-		if (!strcmp (key, pkey) )
+		if (len == keylen && !memcmp (key, pkey, len))
 		{
 			//strip out the value by copying the next string over the top of this one
 			//(we were using strcpy, but valgrind moaned)
@@ -8310,38 +8569,36 @@ void Info_RemoveKey (char *s, const char *key)
 void Info_RemovePrefixedKeys (char *start, char prefix)
 {
 	char	*s;
-	char	pkey[1024];
-	char	value[1024];
-	char	*o;
+	char	*pair;
+	char	*pkey;
+	char	first;
 
 	s = start;
 
 	while (1)
 	{
+		pair = s;
 		if (*s == '\\')
 			s++;
-		o = pkey;
+		pkey = s;
 		while (*s != '\\')
 		{
 			if (!*s)
 				return;
-			*o++ = *s++;
+			s++;
 		}
-		*o = 0;
+		first = (s == pkey)?0:*pkey;
 		s++;
 
-		o = value;
 		while (*s != '\\' && *s)
-		{
-			if (!*s)
-				return;
-			*o++ = *s++;
-		}
-		*o = 0;
+			s++;
 
-		if (pkey[0] == prefix)
+		if (first == prefix)
 		{
-			Info_RemoveKey (start, pkey);
+			//strip this pair out, then start again
+			while(*s)
+				*pair++ = *s++;
+			*pair = 0;
 			s = start;
 		}
 

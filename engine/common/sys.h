@@ -96,6 +96,7 @@ void Sys_ServerActivity(void);
 
 void Sys_SendKeyEvents (void);
 // Perform Key_Event () callbacks until the input que is empty
+void Sys_KeepAlive (void);	//FTESurf Patch 1442: Windows GL only (sys_win.c); callers guard
 
 int Sys_EnumerateFiles (const char *gpath, const char *match, int (QDECL *func)(const char *fname, qofs_t fsize, time_t modtime, void *parm, searchpathfuncs_t *spath), void *parm, searchpathfuncs_t *spath);
 
@@ -139,6 +140,27 @@ typedef struct
 	void (*WaitForCompletion)(void *priorityctx, int *address, int sleepwhilevalue);
 #define plugthreadfuncs_name "Threading"
 } plugthreadfuncs_t;
+//FTESurf Patch 2719: func(ctx, worker, idx) for every idx below count, on up to PARALLEL_MAX threads at once, the caller
+//one of them; returns when all are done. worker is below PARALLEL_MAX and no two calls at one time share it. For work that
+//shares nothing it writes. Traces see the caller's clip flags. On a dedicated server (Patch 2778) no more threads than cores
+//it may use, and the helpers give way: its machine may run others' games. One thread where there is no per-thread storage. An interface of its own, so an older exe answers NULL.
+#define PARALLEL_MAX 8
+typedef struct
+{
+	void (QDECL *For)(void (QDECL *func)(void *ctx, int worker, int idx), void *ctx, int count);
+#define plugparallelfuncs_name "FTESurfParallel/1"
+} plugparallelfuncs_t;
+void QDECL COM_ParallelFor(void (QDECL *func)(void *ctx, int worker, int idx), void *ctx, int count);
+//FTESurf Patch 2737: Start runs func(ctx) on a thread of its own and returns a handle for Finish, which waits for it. NULL
+//where COM_ParallelFor has one thread too, or when no thread could be made: the caller then runs it itself.
+typedef struct
+{
+	void *(QDECL *Start)(void (QDECL *func)(void *ctx), void *ctx);
+	void (QDECL *Finish)(void *handle);
+#define plugasyncfuncs_name "FTESurfAsync/1"
+} plugasyncfuncs_t;
+void *QDECL COM_AsyncStart(void (QDECL *func)(void *ctx), void *ctx);
+void QDECL COM_AsyncFinish(void *handle);
 
 #ifdef MULTITHREAD
 #if defined(_WIN32) && defined(_DEBUG)
@@ -149,6 +171,19 @@ void Sys_ThreadsInit(void);
 //qboolean Sys_IsThread(void *thread);
 qboolean Sys_IsMainThread(void);
 qboolean Sys_IsThread(void *thread);
+/* FTESurf Patch 1467: per-thread storage for tas_rollout_batch's workers -- POINTERS and plain flags only. GCC 16's
+ * native TLS on mingw took a thread-local array's or struct's plain address (.refptr: the TLS template) for indexed
+ * writes, so a thread-local pmove lost a worker's velocity changes; state lives in plain structs reached through
+ * a thread-local pointer (pm_thread.h, com_bih_ts.h). engine/tools/check_tls_refptr.py checks built objects. */
+#if defined(__GNUC__) || defined(__clang__)
+#define FTE_TLS __thread
+#define FTE_TLS_OK
+#elif defined(_MSC_VER)
+#define FTE_TLS __declspec(thread)
+#define FTE_TLS_OK
+#else
+#define FTE_TLS		/* no per-thread storage: tas_rollout_batch keeps to one thread */
+#endif
 void *Sys_CreateThread(char *name, int (*func)(void *), void *args, int priority, int stacksize);
 void Sys_WaitOnThread(void *thread);
 void Sys_DetachThread(void *thread);
@@ -169,6 +204,7 @@ void *Sys_CreateConditional(void);
 qboolean Sys_LockConditional(void *condv);
 qboolean Sys_UnlockConditional(void *condv);
 qboolean Sys_ConditionWait(void *condv);		//lock first
+qboolean Sys_ConditionWaitMs(void *condv, unsigned int ms);	//lock first. FTESurf Patch 2741: false once ms have passed unsignalled
 qboolean Sys_ConditionSignal(void *condv);		//lock first
 qboolean Sys_ConditionBroadcast(void *condv);	//lock first
 void Sys_DestroyConditional(void *condv);

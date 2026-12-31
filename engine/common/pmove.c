@@ -22,19 +22,126 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 movevars_t		movevars;
 playermove_t	pmove;
+FTE_TLS movevars_t		*mv_ctx = &movevars;	//Patch 1467: pm_thread.h's (a tas_rollout_batch worker binds its own)
+FTE_TLS playermove_t	*pm_ctx = &pmove;
+void PM_ThreadBind(playermove_t *pm, movevars_t *mv)
+{
+	pm_ctx = pm ? pm : &pmove;
+	mv_ctx = mv ? mv : &movevars;
+}
+#include "pm_thread.h"
+#include "pm_ag.h"
 extern cvar_t	pm_noround;	//evile.
 
 #define movevars_dpflags		MOVEFLAG_QWCOMPAT
 #define movevars_maxairspeed	30
 #define movevars_jumpspeed		270
 
-float		frametime;
+FTE_TLS float		frametime;
 
 vec3_t		forward, right, up;
+
+// P2241: Source/AG share the same flight response. Velocity is already in the
+// snapshot and prediction chain; don't carry a separate ramp or clock.
+void PM_NoclipStep(vec3_t direction, float speed, float dt)
+{
+	vec3_t target, delta;
+	float response, tau;
+	qboolean has_direction = VectorNormalize(direction) > 0;
+
+	if (has_direction)
+		VectorScale(direction, speed, target);
+	else
+		VectorClear(target);
+
+	if (!movevars.noclipsmooth || !(pmove.cmd.buttons & BUTTON_NOCLIP_SMOOTH) ||
+		(pmove.pm_type != PM_SPECTATOR && pmove.pm_type != PM_OLD_SPECTATOR))
+	{
+		VectorCopy(target, pmove.velocity);
+		VectorMA(pmove.origin, dt, pmove.velocity, pmove.origin);
+		return;
+	}
+
+	// Integrate the exponential, not just its end velocity. This makes a
+	// constant input independent of how the command was split into ticks.
+	// 55 ms time constant: 90% in 127 ms, a full reversal crosses zero in 38 ms.
+	// FTESurf Patch 2301: the player's own constant (userinfo ncsmooth, movevars.noclipsmoothtau) where the
+	// server advertises *ncsmooth; both ends read the same userinfo text, so prediction agrees.
+	if (dt <= 0)
+		return;
+	tau = movevars.noclipsmoothtau > 0 ? movevars.noclipsmoothtau : 0.055f;
+	response = 1 - expf(-dt / tau);
+	VectorSubtract(pmove.velocity, target, delta);
+	VectorMA(pmove.origin, dt, target, pmove.origin);
+	VectorMA(pmove.origin, tau * response, delta, pmove.origin);
+	VectorMA(target, 1 - response, delta, pmove.velocity);
+	// Stop the coast once it's smaller than the snapshot's velocity precision.
+	if (!has_direction && DotProduct(pmove.velocity, pmove.velocity) < 0.125f * 0.125f)
+		VectorClear(pmove.velocity);
+}
+
+// FTESurf Patch 2301: cl_noclipsmooth_time as sent in userinfo "ncsmooth": milliseconds to reach 90% of the
+// target speed (or to lose 90% of it), 50..1500. The exponential's time constant is that over ln 10.
+float PM_NoclipSmoothTau(const char *ms)
+{
+	float v;
+	if (!ms || !*ms)
+		return 0;
+	v = atof(ms);
+	if (!(v > 0))	//NaN fails it
+		return 0;
+	v = bound(50, v, 1500);
+	return (v / 1000.0f) / 2.302585093f;
+}
+
+qboolean PM_ApplyPreInput(playermove_t *move, const pmpreinput_t *input)
+{
+	int i;
+	/* Validate the entire selected payload before changing even the carrier. */
+	if (input->flags < 0 || (input->flags & ~PMPI_ALL))
+		return false;
+	if (input->flags & PMPI_BODY)
+	{
+		for (i = 0; i < 3; i++)
+			if (IS_NAN(input->origin[i]) || IS_NAN(input->velocity[i]))
+				return false;
+		if (input->onground != 0 && input->onground != 1)
+			return false;
+	}
+	if ((input->flags & PMPI_MODE) && (input->pm_type < PM_NORMAL || input->pm_type > PM_6DOF))
+		return false;
+	if ((input->flags & PMPI_DUCK) && input->forceduck != 1 && input->forceduck != 2)
+		return false;
+
+	if (input->flags & PMPI_BODY)
+	{
+		VectorCopy(input->origin, move->origin);
+		VectorCopy(input->velocity, move->velocity);
+		move->onground = input->onground;
+		move->safeorigin_known = false;
+	}
+	if (input->flags & PMPI_MODE)
+		move->pm_type = input->pm_type;
+	if (input->flags & PMPI_DUCK)
+	{
+		move->ducked = (input->forceduck == 2);
+		move->ducking = false;
+		move->ducktime = 0;
+		// A forced stand needs a fresh duck edge even if the key stayed held.
+		if (input->forceduck == 1)
+			move->oldbuttons &= ~BUTTON_DUCK;
+	}
+	if (input->flags & PMPI_HOLD)
+		move->cmd.msec = 0;
+	if (input->flags & PMPI_CLEARCARRIER)
+		VectorClear(move->basevelocity);
+	return true;
+}
 
 void PM_Init (void)
 {
 	PM_InitBoxHull();
+	PMPlayer_Init();	//FTESurf: registers pm_selftest
 }
 
 #define	MIN_STEP_NORMAL	0.7		// roughly 45 degrees
@@ -48,7 +155,7 @@ void PM_Init (void)
 /*
 ** Add an entity to touch list, discarding duplicates
 */
-static void PM_AddTouchedEnt (int num)
+void PM_AddTouchedEnt (int num)	//FTESurf: was static; the Source movement reuses it
 {
 	if (pmove.numtouch == MAX_PHYSENTS)
 		return;
@@ -89,46 +196,171 @@ void PM_ClipVelocity (vec3_t in, vec3_t normal, vec3_t out, float overbounce)
 }
 
 #include "pr_common.h"
-static qboolean PM_PortalTransform(world_t *w, int portalnum, vec3_t org, vec3_t move, vec3_t newang, vec3_t newvel)
+FTE_TLS int pm_portalqc;	//FTESurf Patch 1720: portal camera_transform QC runs, so cl_pred.c's memo never keeps a move that ran QC
+/* Patch 3045: does this door of the map lead so near that the command about to start has to know what stands behind it? Then
+ * the box of what counts there. The server lists by it (sv_user.c) and the client leaves out by it (cl_pred.c), so both test
+ * the exit against the same things. Older movements never knew them, and their recordings were made that way. */
+qboolean PM_DoorExitBox(const physent_t *door, vec3_t mins, vec3_t maxs)
 {
-	vec3_t rounded;
-	qboolean okay = true;
-	wedict_t *portal = WEDICT_NUM_UB(w->progs, portalnum);
+	const float half = max(door->portalhalf[0], door->portalhalf[1]);
+	int k;
+
+	if (movevars.physicsmode != PHYSMODE_SOURCE || !PMSRC_IS_NEW(movevars.sourceversion) || door->isportal != 1 || half <= 0)
+		return false;
+	for (k = 0; k < 3; k++)
+	{
+		if (fabsf(door->origin[k] - pmove.origin[k]) > half + 256)
+			return false;
+		mins[k] = door->portaltransform[0][k] - half - 256;
+		maxs[k] = door->portaltransform[0][k] + half + 256;
+	}
+	return true;
+}
+
+/* Patch 3045: no room behind a map's door, a brush reaches into the opening for example. The player is then moved in the plane
+ * of the opening, the middle of his box straight towards the middle of the opening, only until the box fits. org is the plain
+ * place behind the door, centre the middle of the box in the player. False, and org as it was: not even the middle has room. */
+qboolean PM_DoorExitRoom(const physent_t *door, vec3_t org, const vec3_t centre)
+{
+	const float *const middle = door->portaltransform[0], *const out = door->portaltransform[1];
+	const float ahead = 1/16.0f;	/* the sweep runs this far in front of the opening, or the door there would stop it */
+	vec3_t off, fits, from, to, at;
+	trace_t tr;
+	int i;
+
+	for (i = 0; i < 3; i++)
+		off[i] = org[i] + centre[i] - middle[i];
+	VectorMA(off, -DotProduct(off, out), out, off);
+	VectorSubtract(org, off, fits);
+	if (!PM_TestPlayerPosition(fits, true))
+		return false;
+	VectorMA(fits, ahead, out, from);
+	VectorMA(org, ahead, out, to);
+	tr = PM_PlayerTrace(from, to, MASK_PLAYERSOLID);
+	if (tr.startsolid || tr.allsolid)
+		return false;
+	VectorMA(tr.endpos, -ahead, out, at);
+	for (i = 0; i <= 8; i++)
+	{	/* a slanted face may still reach the box without that little bit in front: then further, at the latest to the middle */
+		VectorInterpolate(at, i / 8.0f, fits, to);
+		if (PM_TestPlayerPosition(to, true))
+		{
+			VectorCopy(to, org);
+			return true;
+		}
+	}
+	return false;
+}
+
+/* tight, if somebody asks: how far PM_DoorExitRoom had to move the player at the opening itself, zero with room. */
+static qboolean PM_PortalTransform(world_t *w, physent_t *pe, vec3_t org, vec3_t move, vec3_t newang, vec3_t newvel, vec3_t neweye, vec3_t tight)
+{
+	vec3_t rounded, centre = {0,0,0}, eye = {0,0,0};
+	qboolean linked = movevars.physicsmode == PHYSMODE_SOURCE && movevars.sourceversion >= 4 && pe->portalhalf[0] > 0;
+	// Patch 756, mover 5: snapping a linked landing to 1/8 put a walker's feet
+	// (floor + 1/32) exactly on the exit sill, where the window carve leaves the
+	// ground probes nothing to stand on: the player stalls until they jump or duck.
+	qboolean exact = linked && movevars.sourceversion >= 5;
+	qboolean okay = true, smoothwall = false;
+	wedict_t *portal = WEDICT_NUM_UB(w->progs, pe->info);
 	int oself = *w->g.self;
 	void *pr_globals = PR_globals(w->progs, PR_CURRENT);
 	int i;
 	int tmp;
 	float f;
 
+	if (tight)
+		VectorClear(tight);
 	*w->g.self = EDICT_TO_PROG(w->progs, portal);
-	//transform origin+velocity etc
-	VectorCopy(org, G_VECTOR(OFS_PARM0));
+	// Linked doors rotate the hull centre, not Source's feet origin.
+	if (linked)
+	{
+		VectorAdd(pmove.player_mins, pmove.player_maxs, centre);
+		VectorScale(centre, 0.5f, centre);
+		VectorCopy(pmove.portaloffset, eye);
+		eye[2] += pmove.viewheight;
+		VectorSubtract(eye, centre, eye);
+	}
+	VectorAdd(org, centre, G_VECTOR(OFS_PARM0));
 	VectorCopy(pmove.angles, G_VECTOR(OFS_PARM1));
 	VectorCopy(pmove.velocity, w->g.v_forward);
 	VectorCopy(move, w->g.v_right);
-	VectorCopy(pmove.gravitydir, w->g.v_up);
-	if (!DotProduct(w->g.v_up, w->g.v_up))
+	if (linked)
+		VectorCopy(eye, w->g.v_up);
+	else
+		VectorCopy(pmove.gravitydir, w->g.v_up);
+	if (!linked && !DotProduct(w->g.v_up, w->g.v_up))
 		w->g.v_up[2] = -1;
 
+	pm_portalqc++;
 	PR_ExecuteProgram (w->progs, portal->xv->camera_transform);
 
 	for (i = 0; i < 3; i++)
 	{
-		tmp = floor(G_VECTOR(OFS_RETURN)[i]*8 + 0.5);
-		rounded[i] = tmp/8.0;
+		tmp = floor((G_VECTOR(OFS_RETURN)[i] - centre[i])*8 + 0.5);
+		rounded[i] = exact ? G_VECTOR(OFS_RETURN)[i] - centre[i] : tmp/8.0;
 	}
-	//make sure the new origin is okay for the player. back out if its invalid.
-	if (!PM_TestPlayerPosition(rounded, true))
-		okay = false;
-	else
+	if (linked && movevars.sourceversion >= 6 && pe->isportal == PM_PORTAL_CONTACT)
+	{
+		vec3_t f, candidate, delta;
+		const float *normal = pe->portaltransform[1];
+		float depth;
+		// Stand just beyond the transfer plane so a deliberate reverse can
+		// cross it again, while one tick's remaining travel stays intact.
+		const float exitdepth = PM_CONTACT_WALL_TIP + 2 * PM_CONTACT_PLANE;
+		PM_PortalAxes(pe->angles, f, NULL, NULL);
+		if (PM_CONTACT_WALL_AXIAL(f) && PM_CONTACT_WALL_AXIAL(normal))
+		{
+			VectorAdd(rounded, centre, delta);
+			VectorSubtract(delta, pe->portaltransform[0], delta);
+			depth = DotProduct(delta, normal);
+			// If the partial hull can't fit, retain the ordinary safe landing.
+			VectorMA(rounded, exitdepth - depth, normal, candidate);
+			if (PM_TestPlayerPosition(candidate, false))
+			{
+				VectorCopy(candidate, rounded);
+				smoothwall = true;
+			}
+		}
+	}
+	// A normal landing still needs the full collision hull.
+	okay = smoothwall || PM_TestPlayerPosition(rounded, true);
+	if (!okay && pe->isportal == PM_PORTAL_CONTACT)
+	{	// P1929: too close to a wall or floor beside the exit: slide toward the exit's centre, where placement
+		// proved a standing hull fits, instead of refusing the portal
+		vec3_t off, base;
+		VectorCopy(rounded, base);
+		VectorAdd(base, centre, off);
+		VectorSubtract(off, pe->portaltransform[0], off);
+		VectorMA(off, -DotProduct(off, pe->portaltransform[1]), pe->portaltransform[1], off);
+		for (i = 1; i <= 8 && !okay; i++)
+		{
+			VectorMA(base, -i/8.0f, off, rounded);
+			okay = PM_TestPlayerPosition(rounded, true);
+		}
+	}
+	if (!okay && linked && pe->isportal != PM_PORTAL_CONTACT && PMSRC_IS_NEW(movevars.sourceversion))
+	{
+		vec3_t plain;
+		VectorCopy(rounded, plain);
+		okay = PM_DoorExitRoom(pe, rounded, centre);
+		if (okay && tight)
+			VectorSubtract(rounded, plain, tight);
+	}
+	if (okay)
 	{
 		VectorCopy(rounded, org);
 		VectorCopy(w->g.v_forward, newvel);
 		VectorCopy(w->g.v_right, move);
-//		VectorCopy(w->g.v_up, pmove.gravitydir);
+		VectorCopy(pmove.portaloffset, neweye);
+		if (linked)
+		{
+			VectorAdd(w->g.v_up, centre, neweye);
+			neweye[2] -= pmove.viewheight;
+		}
 
 		//floor+floor, ish
-		if (DotProduct(w->g.v_up, pmove.gravitydir) < 0.7)
+		if (!linked && DotProduct(w->g.v_up, pmove.gravitydir) < 0.7)
 		{
 			f = DotProduct(newvel, newvel);
 			if (f < 200*200)
@@ -142,6 +374,7 @@ static qboolean PM_PortalTransform(world_t *w, int portalnum, vec3_t org, vec3_t
 		VectorCopy(org, G_VECTOR(OFS_PARM0));
 		VectorCopy(pmove.angles, G_VECTOR(OFS_PARM1));
 		AngleVectors(pmove.angles, w->g.v_forward, w->g.v_right, w->g.v_up);
+		pm_portalqc++;
 		PR_ExecuteProgram (w->progs, portal->xv->camera_transform);
 		VectorAngles(w->g.v_forward, w->g.v_up, newang, false);
 	}
@@ -150,43 +383,365 @@ static qboolean PM_PortalTransform(world_t *w, int portalnum, vec3_t org, vec3_t
 	return okay;
 }
 
-static trace_t	PM_PlayerTracePortals(vec3_t start, vec3_t end, unsigned int solidmask, float *tookportal)
+/*FTESurf P1929: would this contact portal take the player from where they are?  The player is not moved, and the safe
+  origin PM_TestPlayerPosition keeps is put back (the portal QC still runs and overwrites v_*).  A ground probe asks, so a portal whose exit is blocked is the solid surface the move finds, not a hole that never lets you go.*/
+qboolean PM_ContactPortalOpen(physent_t *pe)
 {
-	trace_t trace = PM_PlayerTrace (start, end, MASK_PLAYERSOLID);
+	vec3_t org, move = {0,0,0}, ang, vel, eye, safe;
+	qboolean known = pmove.safeorigin_known, open;
+	VectorCopy(pmove.safeorigin, safe);
+	VectorCopy(pmove.origin, org);
+	open = PM_PortalTransform(pmove.world, pe, org, move, ang, vel, eye, NULL) && PM_TestPlayerPosition(org, false);
+	VectorCopy(safe, pmove.safeorigin);
+	pmove.safeorigin_known = known;
+	return open;
+}
+
+/* Assist a steep drop between floor portals. Do not let a tiny residual
+   sidemove from jumping onto the opening disable the loop entirely. */
+static qboolean PM_ContactFloorDrop(const physent_t *pe, const vec3_t f)
+{
+	float into;
+	vec3_t lateral;
+	if (pe->isportal != PM_PORTAL_CONTACT || f[2] < 0.94f || pe->portaltransform[1][2] < 0.94f ||
+		pmove.onground || pmove.pm_type != PM_NORMAL)
+		return false;
+	into = -DotProduct(pmove.velocity, f);
+	if (into < 75)
+		return false;
+	VectorMA(pmove.velocity, into, f, lateral);
+	return DotProduct(lateral, lateral) <= min(110*110, into*into * 0.45f*0.45f);
+}
+
+static void PM_ContactCenterFloorExit(const physent_t *pe, trace_t *exit, vec3_t end, vec3_t velocity)
+{
+	vec3_t centre, f, offset, step, shifted;
+	trace_t sweep;
+	float distance, gain;
+	PM_PortalAxes(pe->angles, f, NULL, NULL);
+	if (!PM_ContactFloorDrop(pe, f))
+		return;
+	VectorAdd(pmove.player_mins, pmove.player_maxs, centre);
+	VectorMA(exit->endpos, 0.5f, centre, offset);
+	VectorSubtract(pe->portaltransform[0], offset, offset);
+	VectorMA(offset, -DotProduct(offset, pe->portaltransform[1]), pe->portaltransform[1], offset);
+	distance = VectorLength(offset);
+	// Pull toward centre and tame residual sideways drift, not upward
+	// speed. Use a weaker correction while actively steering.
+	gain = (pmove.cmd.forwardmove || pmove.cmd.sidemove) ? 0.45f : 0.82f;
+	VectorScale(offset, min(gain, 22.0f/max(0.5f, distance)), step);
+	VectorAdd(exit->endpos, step, shifted);
+	sweep = PM_PlayerTrace(exit->endpos, shifted, MASK_PLAYERSOLID);
+	if (sweep.fraction == 1 && !sweep.startsolid && !sweep.allsolid && PM_TestPlayerPosition(shifted, false))
+	{
+		vec3_t lateral;
+		const float *normal = pe->portaltransform[1];
+		VectorCopy(shifted, exit->endpos);
+		VectorAdd(end, step, end);
+		VectorMA(velocity, -DotProduct(velocity, normal), normal, lateral);
+		VectorMA(velocity, -gain, lateral, velocity);
+	}
+}
+
+/* A fast airborne near-miss can move slightly in the plane of a gun portal.
+   Only an actual hit on its supporting BSP can qualify. Sweep the player hull
+   sideways before accepting it; do not expand the collision aperture, steer
+   velocity, or apply this to ordinary movement probes or authored doors. */
+static int PM_ContactPortalGuide(const trace_t *wall, unsigned int solidmask, vec3_t entry)
+{
+	vec3_t centre;
+	int i;
+	if (wall->entnum != 0 || wall->startsolid || wall->fraction >= 1 ||
+		movevars.physicsmode != PHYSMODE_SOURCE || movevars.sourceversion < 6 ||
+		pmove.pm_type != PM_NORMAL || pmove.onground ||
+		(fabsf(wall->plane.normal[2]) > 0.45f && wall->plane.normal[2] < 0.94f))
+		return -1;
+	VectorAdd(pmove.player_mins, pmove.player_maxs, centre);
+	VectorScale(centre, 0.5f, centre);
+	for (i = 1; i < pmove.numphysent; ++i)
+	{
+		const physent_t *pe = &pmove.physents[i];
+		vec3_t f, r, u, delta, side, start, end;
+		float into, support = 0, x, y, w, h, oval, shift, limit;
+		trace_t swept;
+		int k;
+		if (pe->isportal != PM_PORTAL_CONTACT || pe->nonsolid || pe->portalhalf[0] <= 0 || pe->portalhalf[1] <= 0)
+			continue;
+		PM_PortalAxes(pe->angles, f, r, u);
+		if (DotProduct(f, wall->plane.normal) < 0.999f)
+			continue;
+		// The oval guide must not pull a player through a solid side or lid.
+		if (pe->portalshelf && PM_CONTACT_WALL_AXIAL(f) && fabsf(u[2]) >= 0.99999f)
+			continue;
+		if (f[2] >= 0.94f)
+		{
+			if (!PM_ContactFloorDrop(pe, f))
+				continue;
+			limit = 6.0f;
+		}
+		else
+		{
+			into = -DotProduct(pmove.velocity, f);
+			if (into < 160 || into*into < 0.09f*DotProduct(pmove.velocity, pmove.velocity))
+				continue;
+			limit = 9;
+		}
+		VectorAdd(wall->endpos, centre, delta);
+		VectorSubtract(delta, pe->origin, delta);
+		for (k = 0; k < 3; ++k)
+			support += 0.5f * (pmove.player_maxs[k] - pmove.player_mins[k]) * fabsf(f[k]);
+		if (fabsf(DotProduct(delta, f) - support) > 0.25f)
+			continue;
+		w = PM_CONTACT_APERTURE * pe->portalhalf[0];
+		h = PM_CONTACT_APERTURE * pe->portalhalf[1];
+		x = DotProduct(delta, r);
+		y = DotProduct(delta, u);
+		oval = x*x/(w*w) + y*y/(h*h);
+		if (oval <= 1)
+			continue;
+		shift = 0.985f / sqrtf(oval) - 1;
+		VectorScale(r, x * shift, side);
+		VectorMA(side, y * shift, u, side);
+		if (DotProduct(side, side) > limit*limit)
+			continue;
+		// A small normal standoff keeps an exactly parallel sweep out of the wall.
+		VectorMA(wall->endpos, 0.25f, f, start);
+		VectorAdd(start, side, end);
+		swept = PM_PlayerTrace(start, end, solidmask);
+		if (swept.startsolid || swept.allsolid || swept.fraction < 1)
+			continue;
+		VectorAdd(wall->endpos, side, entry);
+		return i;
+	}
+	return -1;
+}
+
+// A quarter-turn swaps the width reserve and the height reserve. Bring
+// just the excess shoulder offset back inside the future sill/ceiling on
+// the entry side, where we can sweep the full box before transforming it.
+static qboolean PM_FitTurn(const physent_t *p, vec3_t from, vec3_t start)
+{
+	vec3_t f, r, u, delta, target;
+	float x, limit, adjust;
+	trace_t side;
+	if (p->isportal == PM_PORTAL_CONTACT || movevars.physicsmode != PHYSMODE_SOURCE ||
+		movevars.sourceversion < 22 || p->portalhalf[0] <= 0 || fabsf(p->portaltransform[2][2]) < 0.99999f)
+		return true;
+	PM_PortalAxes(p->angles, f, r, u);
+	if (fabsf(u[2]) < 0.99999f || !PM_CONTACT_WALL_AXIAL(f))
+		return true;
+	// The exit can be resized independently of the entry. Older QC may
+	// not provide a partner; in that case retain the ordinary guarded exit.
+	if (!(p->portalexitwidth > 0))
+		return true;
+	limit = p->portalexitwidth - 0.5f * (pmove.player_maxs[2] - pmove.player_mins[2]) - 0.03125f;
+	if (limit < 0)
+		return false;
+	VectorSubtract(from, p->origin, delta);
+	x = DotProduct(delta, r);
+	if (fabsf(x) <= limit)
+		return true;
+	adjust = (x < 0 ? -limit : limit) - x;
+	if (fabsf(adjust) > 16.0625f)
+		return false;
+	// Sweep the entire corrected approach, not just the adjustment at
+	// the starting depth. A prop near the door can block a fast diagonal.
+	VectorMA(from, adjust, r, target);
+	side = PM_TurnTrace(start, target, p);
+	if (side.startsolid || side.allsolid || side.fraction != 1)
+		return false;
+	VectorCopy(target, from);
+	return true;
+}
+
+/*FTESurf Patch 203: no longer static -- the Source movement calls it
+  too now.  Declared in pmove.h.*/
+trace_t	PM_PlayerTracePortals(vec3_t start, vec3_t end, unsigned int solidmask, float *tookportal)
+{
+	qboolean contact;
+	trace_t trace = PM_PlayerTraceWithContact(start, end, MASK_PLAYERSOLID, tookportal ? &contact : NULL);
+	vec3_t guidedentry, turnend;
+	trace_t jamb;
+	qboolean turning = false;
+	int guided = -1;
+	if (tookportal) *tookportal = 0;
+	if (tookportal && trace.fraction < 1 && !trace.startsolid &&
+		movevars.physicsmode == PHYSMODE_SOURCE && movevars.sourceversion >= 22 &&
+		trace.entnum == 0 && fabsf(trace.plane.normal[2]) < 0.001f)
+	{
+		// A diagonal walk along the jamb can hit the side before it
+		// reaches the transfer plane. V22 spent a whole move stepping
+		// sideways, even when the plane was still several moves away.
+		int j;
+		for (j = 1; j < pmove.numphysent; ++j)
+		{
+			const physent_t *p = &pmove.physents[j];
+			vec3_t f, r, u, delta, step, target;
+			float along, edge;
+			if (p->isportal != 1 || p->nonsolid || p->portalhalf[0] <= 0 || fabsf(p->portaltransform[2][2]) < 0.99999f)
+				continue;
+			PM_PortalAxes(p->angles, f, r, u);
+			VectorSubtract(start, p->origin, delta);
+			VectorSubtract(end, start, step);
+			along = DotProduct(delta, f);
+			edge = fabsf(DotProduct(delta, r));
+			if (along < 0 || along > 16.125f || DotProduct(step, f) > -0.001f ||
+				fabsf(DotProduct(trace.plane.normal, r)) < 0.99999f ||
+				edge > p->portalhalf[0] - 16 + 0.03125f ||
+				delta[2] + pmove.player_mins[2] < -p->portalhalf[1] ||
+				delta[2] + pmove.player_maxs[2] > p->portalhalf[1])
+				continue;
+			if (movevars.sourceversion >= 23 && along + DotProduct(step, f) >= 0)
+				continue;
+			VectorCopy(start, target);
+			if (!PM_FitTurn(p, target, start) || fabsf(DotProduct(target, r)-DotProduct(start, r)) <= 0.03125f)
+				continue;
+			if (movevars.sourceversion == 22)
+				return PM_TurnTrace(start, target, p);
+
+			// Slide along the jamb from the swept fit. Keep the inward
+			// travel and vertical motion, including the part past the plane.
+			// Only a real hit on this door can commit either leg of the move.
+			edge = DotProduct(step, r);
+			VectorMA(step, -edge, r, step);
+			VectorAdd(target, step, turnend);
+			jamb = trace;
+			trace = PM_PlayerTrace(target, turnend, solidmask);
+			if (trace.entnum != j || trace.startsolid || trace.allsolid || trace.fraction >= 1)
+				return jamb;
+			turning = true;
+			break;
+		}
+	}
 	if (tookportal)
-		*tookportal = 0;
+	{
+		if (contact && pmove.world && trace.entnum == 0)
+			guided = PM_ContactPortalGuide(&trace, solidmask, guidedentry);
+	}
 	if (trace.entnum >= 0 && pmove.world)
 	{
-		physent_t *impact = &pmove.physents[trace.entnum];
+		physent_t *impact = &pmove.physents[guided >= 0 ? guided : trace.entnum];
 		if (impact->isportal)
 		{
 			vec3_t move;
 			vec3_t from;
-			vec3_t newang, newvel = {0,0,0};
+			vec3_t newang, neweye, newvel = {0,0,0}, safe, tight;
+			qboolean safeknown = pmove.safeorigin_known;
+			qboolean guardedexit = impact->isportal != PM_PORTAL_CONTACT && impact->portalhalf[0] > 0 &&
+				movevars.physicsmode == PHYSMODE_SOURCE && (movevars.sourceversion >= 21 ||
+				(movevars.sourceversion >= 20 && fabs(impact->portaltransform[2][2]) > 0.99999f));
 
-			VectorCopy(trace.endpos, from);	//just in case
-			VectorSubtract(end, trace.endpos, move);
-			if (PM_PortalTransform(pmove.world, impact->info, from, move, newang, newvel))
+			VectorCopy(pmove.safeorigin, safe);
+			VectorCopy((guided >= 0 ? guidedentry : trace.endpos), from);
+			VectorSubtract((turning ? turnend : end), trace.endpos, move);
+			if (PM_FitTurn(impact, from, start) && PM_PortalTransform(pmove.world, impact, from, move, newang, newvel, neweye, tight))
 			{
 				trace_t exit;
+				vec3_t exit_end;
 				int i, tmp;
-				VectorAdd(from, move, end);
-				
-				//if we follow the portal, then we basically need to restart from the other side.
-				exit = PM_PlayerTrace (from, end, MASK_PLAYERSOLID);
-
-				for (i = 0; i < 3; i++)
-				{
-					tmp = floor(exit.endpos[i]*8 + 0.5);
-					exit.endpos[i] = tmp/8.0;
+				VectorAdd(from, move, exit_end);
+				if (tight[0] || tight[1] || tight[2])
+				{	/* Patch 3045: he makes room for himself where the move ends, not at the opening. By then he has often
+					 * fallen a little, so it takes less. Only if nothing stands between the two places. */
+					vec3_t late, middle;
+					VectorSubtract(exit_end, tight, late);
+					VectorAdd(pmove.player_mins, pmove.player_maxs, middle);
+					VectorScale(middle, 0.5f, middle);
+					if (PM_DoorExitRoom(impact, late, middle))
+					{
+						exit = PM_PlayerTrace(from, late, MASK_PLAYERSOLID);
+						if (exit.fraction == 1 && !exit.startsolid && !exit.allsolid)
+							VectorCopy(late, exit_end);
+					}
 				}
+				if (impact->isportal != PM_PORTAL_CONTACT && !guardedexit)
+					VectorCopy(exit_end, end);
+
+				// Re-trace what remains of this move on the far side.
+				exit = PM_PlayerTrace (from, exit_end, MASK_PLAYERSOLID);
+
+				// Mover 5 keeps a linked landing exact; see PM_PortalTransform.
+				if (!(movevars.physicsmode == PHYSMODE_SOURCE && movevars.sourceversion >= 5 && impact->portalhalf[0] > 0))
+					for (i = 0; i < 3; i++)
+					{
+						tmp = floor(exit.endpos[i]*8 + 0.5);
+						exit.endpos[i] = tmp/8.0;
+					}
 				if (PM_TestPlayerPosition(exit.endpos, false))
 				{
+					if (tookportal && impact->isportal == PM_PORTAL_CONTACT)
+						PM_ContactCenterFloorExit(impact, &exit, exit_end, newvel);
+					VectorCopy(exit_end, end);
 					if (tookportal)
-						*tookportal = trace.fraction;
+						*tookportal = movevars.physicsmode == PHYSMODE_SOURCE && movevars.sourceversion >= 4 ? max(trace.fraction, 0.000001f) : trace.fraction;
+					if (impact->isportal == PM_PORTAL_CONTACT && impact->portaltransform[1][2] >= PM_CONTACT_UPWARD)
+					{	// P1929: out of a floor or ramp, with time to steer clear of the opening
+						float out = DotProduct(newvel, impact->portaltransform[1]);
+						if (out < PM_CONTACT_FLOOREXIT)
+							VectorMA(newvel, PM_CONTACT_FLOOREXIT - out, impact->portaltransform[1], newvel);
+					}
+					if (tookportal && impact->isportal == PM_PORTAL_CONTACT)
+					{
+						++pmove.gunportalcrossings;
+						Con_DPrintf("portalgun transfer: entry %.3f %.3f %.3f exit %.3f %.3f %.3f speed %.1f duck %i\n",
+							trace.endpos[0], trace.endpos[1], trace.endpos[2], from[0], from[1], from[2],
+							VectorLength(newvel), pmove.player_maxs[2] - pmove.player_mins[2] < movevars.standheight - 0.01f);
+					}
+					if (guided >= 0)
+						Con_DPrintf("portalgun: guided airborne entry\n");
 					VectorCopy(newang, pmove.angles);
 					VectorCopy(newvel, pmove.velocity);
+					VectorCopy(neweye, pmove.portaloffset);
+
 					return exit;
+				}
+
+				/* FTESurf Patch 203.  A refusal here is INVISIBLE from outside:
+				   the player is left standing against the portal, and because
+				   the bump made no progress the movement then deletes
+				   their velocity -- so the symptom is "the doorway is a wall
+				   that eats your speed", with no clue as to which of the three
+				   gates said no.  It cost a full run and a hand derivation of
+				   PM_PortalCSG's plane arithmetic to learn that the landing was
+				   0.3 units behind the exit plane against a 0.125 tolerance.
+				   Say which gate, and where. */
+				Con_DPrintf("portal %i: landing refused at %.3f %.3f %.3f\n",
+					impact->info, exit.endpos[0], exit.endpos[1], exit.endpos[2]);
+			}
+			else
+				Con_DPrintf("portal %i: transform refused from %.3f %.3f %.3f\n",
+					impact->info, trace.endpos[0], trace.endpos[1], trace.endpos[2]);
+			if (turning)
+			{
+				VectorCopy(safe, pmove.safeorigin);
+				pmove.safeorigin_known = safeknown;
+				return jamb;
+			}
+			if (guided >= 0)
+			{
+				// A rejected near-miss keeps the unaided wall trace and safe origin.
+				VectorCopy(safe, pmove.safeorigin);
+				pmove.safeorigin_known = safeknown;
+			}
+			else if (impact->isportal == PM_PORTAL_CONTACT)
+			{
+				// A blocked exit (e.g. a moving brush) leaves a real wall.
+				impact->nonsolid = true;
+				trace = PM_PlayerTrace(start, end, solidmask);
+				impact->nonsolid = false;
+			}
+			else if (guardedexit)
+			{
+				// A refused exit is a wall, not a licence to walk
+				// behind the gate. Stay one trace epsilon in front: rounding
+				// onto the far side defeats the next front-to-back test.
+				float approach = DotProduct(start, trace.plane.normal) - DotProduct(end, trace.plane.normal);
+				VectorCopy(safe, pmove.safeorigin);
+				pmove.safeorigin_known = safeknown;
+				if (approach > 0)
+				{
+					trace.fraction = max(0, trace.fraction - (1/32.0f) / approach);
+					VectorInterpolate(start, trace.fraction, end, trace.endpos);
 				}
 			}
 		}
@@ -1425,16 +1980,44 @@ void PM_PlayerMove (float gamespeed)
 	frametime = pmove.cmd.msec * 0.001*gamespeed;
 	pmove.numtouch = 0;
 
-	if (pmove.pm_type == PM_NONE || pmove.pm_type == PM_FREEZE)
-	{
-		PM_CategorizePosition ();
-		return;
-	}
+	/*FTESurf Patch 325: zeroed HERE, above the PHYSMODE_SOURCE dispatch, and not
+	  in PMPlayer_Command.  `pmove` is one global shared by eight call sites and
+	  only the Source path ever writes ticksrun, so a QuakeWorld move -- or one of
+	  the builtins that drives this with no PMSrc bracketing at all -- would
+	  otherwise hand its caller the PREVIOUS mover's count as if it were its own.
+	  Zeroing at the single common entry makes "no Source move ran" read as 0
+	  rather than as stale, for every present and future caller. */
+	pmove.ticksrun = 0;
+	pmove.tickused = 0;
+	pmove.portalcrossings = 0;	//FTESurf Patch 346
+	pmove.gunportalcrossings = 0;
 
 	// take angles directly from command
 	pmove.angles[0] = SHORT2ANGLE(pmove.cmd.angles[0]);
 	pmove.angles[1] = SHORT2ANGLE(pmove.cmd.angles[1]);
 	pmove.angles[2] = SHORT2ANGLE(pmove.cmd.angles[2]);
+
+	//FTESurf: Counter-Strike: Source movement lives in its own module and
+	//shares nothing below this line but the trace layer.  Defaults to off,
+	//so every other game on this engine keeps QuakeWorld's physics exactly.
+	if (movevars.physicsmode == PHYSMODE_AG || movevars.agprofile)
+	{
+		if (!PMAg_ContextValid(&movevars))
+			Host_Error("Refusing movement: unbound or mismatched AG context");
+		PMAg_PlayerMove(gamespeed);
+		return;
+	}
+	if (movevars.physicsmode == PHYSMODE_SOURCE)
+	{
+		PMPlayer_Command (gamespeed);
+		return;
+	}
+
+	if (pmove.pm_type == PM_NONE || pmove.pm_type == PM_FREEZE)
+	{
+		PM_CategorizePosition ();
+		return;
+	}
 
 	AngleVectors (pmove.angles, forward, right, up);
 

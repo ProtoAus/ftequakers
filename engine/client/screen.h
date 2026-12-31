@@ -28,6 +28,7 @@ extern	int			sb_lines;
 
 extern	int			clearnotify;	// set to 0 whenever notify text is drawn
 extern	qboolean	scr_disabled_for_loading;
+extern	quint64_t	scr_frame_serial;
 
 extern	cvar_t		scr_fov;
 extern	cvar_t		scr_fov_viewmodel;
@@ -315,6 +316,18 @@ enum
 int SCR_GetLoadingStage(void);
 void SCR_SetLoadingStage(int stage);
 void SCR_SetLoadingFile(char *str);
+qboolean SCR_LoadingPumpWanted(void);	//FTESurf Patch 1244
+void SCR_LoadingPump(void);
+void SCR_ShaderPrep(const char *phase, int compiled, double elapsed);
+void SCR_ShaderPrepDone(double elapsed);
+void SCR_SetLoadingFileNow(char *str);	//FTESurf Patch 1453
+void SCR_NoteTextureSource(const char *pack);	//FTESurf Patch 1453: any thread
+void SCR_ReleaseLoadingPlaque(const char *dlname);	//FTESurf Patch 1258
+extern qboolean scr_loadingdraw, scr_loadingpumping;
+extern double scr_loadingswap;
+void SCR_LoadTimesBegin(const char *label);	//FTESurf Patch 1022, scr_loadtimes
+void SCR_LoadTimesStage(const char *next);
+void SCR_LoadTimesEnd(void);
 
 /*fonts*/
 void Font_Init(void);
@@ -323,7 +336,9 @@ int Font_RegisterTrackerImage(const char *image);	//returns a unicode char value
 qboolean Font_TrackerValid(unsigned int imid);
 struct font_s *Font_LoadFont(const char *fontfilename, float height, float scale, int outline, unsigned int flags);
 #define FONT_MONO 1
+#define FONT_LINEAR 2 // per-face override; does not change the console/HUD sampler
 void Font_Free(struct font_s *f);
+void Font_KernDump_f(void);	//FTESurf Patch 1236
 void Font_BeginString(struct font_s *font, float vx, float vy, int *px, int *py);
 void Font_BeginScaledString(struct font_s *font, float vx, float vy, float szx, float szy, float *px, float *py); /*avoid using*/
 void Font_Transform(float vx, float vy, int *px, int *py);
@@ -397,4 +412,6 @@ fte_inline float M_LinearToSRGB(float x, float mag)
 
 void R_NetgraphInit(void);
 void R_NetGraph (void);
+void R_NetGraphOverlay (void);	//FTESurf Patch 1901
+qboolean R_FrameTime_Lows(float *fps1, float *low1, float *low01, float *median);
 void R_FrameTimeGraph (float frametime, float scale);

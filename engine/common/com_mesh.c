@@ -2,6 +2,10 @@
 
 #include "com_bih.h"
 #include "com_mesh.h"
+#include "pose_rigid.h"
+#ifdef FTE_POSE_SIMD
+cvar_t r_pose_simd = CVARFD("r_pose_simd", "1", CVAR_NOTFROMSERVER, "Move animated models' vertices four numbers at a time on the CPU. The result is identical. 0 one at a time, 1 on.");
+#endif
 
 #ifdef __F16C__
 #ifdef _MSC_VER
@@ -33,11 +37,18 @@ cvar_t r_skel_spinebend						= CVARFD ("r_skel_spinebend", "1", CVAR_ARCHIVE, "E
 cvar_t r_skel_blendnormalize				= CVARFD ("r_skel_blendnormalize", "1", CVAR_ARCHIVE, "Re-orthonormalize blended IQM bone matrices so frame-blend scale can't compound down the skeleton (the player-model warp). 0 = off (set only for models that bake intentional non-unit bone scale).");
 cvar_t r_showragdoll						= CVARD ("r_showragdoll", "0", "Force-draw every ragdoll collision body (dark box/sphere) + joint anchor (cyan Z / yellow X gizmo) regardless of the .doll draw flags. Doll-tuning debug: the joint gizmo sits at the real constraint anchor, so mis-placed joints show as gizmos away from where two limbs meet.");
 cvar_t r_ragdoll_timescale					= CVARD ("r_ragdoll_timescale", "1", "Time scale for the CLIENT (csqc_world) ragdoll physics step. 1 = normal, 0.1 = slow motion, 0 = frozen (read-back + camera still run, so you can orbit and inspect a paused pose). Doll-tuning aid; does not affect gameplay/server physics.");
+//FTESurf Patch 2279: the Quake crash-body physics step rate (was a fixed 100 Hz). Drawing interpolates between steps.
+//FTESurf Patch 2281: step them on a worker thread (pr_csqc.c CSQC_RagKick).
+cvar_t r_ragdoll_async						= CVARFD ("r_ragdoll_async", "1", CVAR_ARCHIVE, "1 = step client ragdoll physics (the Quake crash bodies) on a worker thread while the main thread draws, so a big pile costs the main thread almost nothing; bodies are drawn one frame later. 0 = step them on the main thread. 2 = 1 and print the main thread's and the worker's physics time once a second; 3 = 0 and print it, to compare.");
+cvar_t r_ragdoll_rate						= CVARFD ("r_ragdoll_rate", "20", CVAR_ARCHIVE, "Physics steps per second for client ragdolls (the Quake crash bodies), 20 to 200. Each body is drawn between its last two steps, so 50 still moves smoothly at any frame rate at about half the CPU cost; lower values let fast bodies clip through each other more. Does not change how fast they move (r_ragdoll_timescale does).");
 #ifdef MD1MODELS
 cvar_t mod_h2holey_bugged					= CVARD ("mod_h2holey_bugged", "0", "Hexen2's holey-model flag uses index 0 as transparent (and additionally 255 in gl, due to a bug). GLQuake engines tend to have bugs that use ONLY index 255, resulting in a significant compatibility issue that can be resolved only with this shitty cvar hack.");
 cvar_t mod_halftexel						= CVARD ("mod_halftexel", "1", "Offset texture coords by a half-texel, for compatibility with glquake and the majority of engine forks.");
 cvar_t mod_nomipmap							= CVARD ("mod_nomipmap", "0", "Disables the use of mipmaps on quake1 mdls, consistent with its original software renderer.");
 #endif
+// P2667: ordinary alias skins. The P2294 avatar setting remains independent.
+cvar_t mod_model_nearest = CVARFD("r_model_nearest", "1", CVAR_ARCHIVE, "Point sample model skins (including weapon and projectile models). Reload video to apply. Ragdoll and Quake players use r_ragdoll_nearest separately.");
+cvar_t mod_quake_nearest						= CVARAFD("r_ragdoll_nearest", "1", "r_quake_nearest", CVAR_ARCHIVE, "Point sample the Ragdoll Man and Quake player skins up close, with filtered mipmaps at a distance and at grazing angles. 0 uses normal model filtering. Reload video (vid_reload) to apply.");
 #ifdef MODELFMT_OBJ
 cvar_t mod_obj_orientation					= CVARD("mod_obj_orientation", "1", "Controls how the model's axis are interpreted.\n0: x=forward, z=up (Quake)\n1: x=forward, y=up\n2: z=forward, y=up");
 #endif
@@ -502,6 +513,14 @@ static void Alias_TransformVerticies_VNST(const float *bonepose, int vertcount, 
 	int i, j;
 	const float *matrix, *matrix1;
 	float mat[12];
+#ifdef FTE_POSE_SIMD
+	if (r_pose_simd.ival && sizeof(vecV_t) == 4*sizeof(float))
+	{
+		Pose_Transform(bonepose, vertcount, bidx, weights, xyzin, xyzout,
+			normin, normout, sdirin, sdirout, tdirin, tdirout);
+		return;
+	}
+#endif
 	for (i = 0; i < vertcount; i++, bidx+=4, weights+=4)
 	{
 		matrix = &bonepose[12*bidx[0]];
@@ -3311,10 +3330,17 @@ qboolean Mod_SkipCollisionHulls(model_t *mod)
 	//Mod_LoadIQMFile runs on a LOADER WORKER, and Cvar_Get REGISTERS the cvar on first call.  This
 	//started life as a lazy Cvar_Get here and crashed the game on any map with props: worker_count
 	//defaults to 4, a prop map loads many IQMs at once, and several workers hit the first-ever
-	//Cvar_Get simultaneously and raced to insert into the cvar hash.  (The neighbouring
-	//Cvar_Get("sv_prop_decomp") gets away with the same shape ONLY because that cvar is already in
-	//the mod's server.cfg, so it is registered on the main thread long before any model loads and the
-	//workers merely FIND it.  A brand-new cvar has no such protection -- do not copy that pattern.)
+	//Cvar_Get simultaneously and raced to insert into the cvar hash.
+	//
+	//FTESurf Patch 222: this comment used to go on to say that the neighbouring
+	//Cvar_Get("sv_prop_decomp") "gets away with the same shape ONLY because that cvar is already in
+	//the mod's server.cfg".  That was true of nettest and NOT of FTESurf, which sets it nowhere -- so
+	//every IQM load there took the first-ever Cvar_Get on a worker, and because the cvar carried
+	//CVAR_SERVERINFO the registration reallocated the global serverinfo buffer off the main thread
+	//(Cvar_Register -> Cvar_SetCore -> InfoBuf_SetStarBlobKey -> BZ_Realloc).  surf_kitsune crashed
+	//8 times in 8 on it.  Both of those cvars are now registered in Mod_Init like this one and merely
+	//READ down in Mod_ParseIQMMeshModel.  There is no longer a lazy Cvar_Get anywhere on a loader
+	//path -- do not add one; "it works because someone's cfg happens to set it" is not protection.
 	extern cvar_t mod_prop_hull_exclude;
 	const char *list, *sep;
 	size_t seglen;
@@ -4134,6 +4160,15 @@ static qboolean Mod_Trace(model_t *model, int forcehullnum, const framestate_t *
 	return trace->fraction != 1;
 }
 
+//FTESurf Patch 291: see com_mesh.h.  Mod_Trace itself, with no axis (the caller is already in
+//model space) and every mesh solid to the ray -- shader_here wants what is VISIBLE, and for an hl2
+//static prop that is not what funcs.NativeTrace answers: mod_hl2.c builds that from the model's
+//.phy hull, or from nothing at all for a non-solid prop.
+qboolean Mod_TraceRenderMesh(model_t *model, const framestate_t *framestate, const vec3_t start, const vec3_t end, trace_t *trace)
+{
+	return Mod_Trace(model, 0, framestate, NULL, start, end, vec3_origin, vec3_origin, false, ~0u, trace);
+}
+
 static unsigned int Mod_Mesh_PointContents(struct model_s *model, const vec3_t axis[3], const vec3_t p)
 {	//trisoup doesn't have any actual volumes, thus we can't report anything...
 	return 0;
@@ -4556,11 +4591,15 @@ static void Mod_DefaultMesh(galiasinfo_t *galias, const char *name, unsigned int
 void Mod_DestroyMesh(galiasinfo_t *galias)
 {
 #ifndef SERVERONLY
+	R_AliasBoxesForget();	//FTESurf Patch 2765
 	if (!qrenderer || !BE_VBO_Destroy)
 		return;
 	while(galias)
 	{
-		BE_VBO_Destroy(&galias->vbotexcoords, galias->vbomem);
+		if (galias->vbosharedverts)	//FTESurf Patch 1810: the vertex buffer is the twin's; free only our pad
+			BE_VBO_Destroy(&galias->vbosharedpad, galias->vbomem);
+		else
+			BE_VBO_Destroy(&galias->vbotexcoords, galias->vbomem);
 		BE_VBO_Destroy(&galias->vboindicies, galias->ebomem);
 		galias = galias->nextsurf;
 	}
@@ -4568,6 +4607,59 @@ void Mod_DestroyMesh(galiasinfo_t *galias)
 }
 
 #ifndef SERVERONLY
+/*FTESurf Patch 1810: an earlier surface whose vertex arrays are exactly this one's. A Source model with VVD fixups gives
+  every mesh of every LOD the whole model array (mod_hl2.c), and uploading a copy per surface multiplied its VRAM by the
+  LOD count. Not for morph poses or a per-surface GPU bone remap, which are per surface.*/
+static galiasinfo_t *Mod_MeshVBOTwin(model_t *mod, galiasinfo_t *galias)
+{
+	galiasinfo_t *s;
+	int i;
+#ifdef SKELETALMODELS
+	if (!galias->ofs_skel_xyz || (galias->ofs_skel_idx && galias->numbones > sh_config.max_gpu_bones && sh_config.max_gpu_bones))
+		return NULL;
+#else
+	return NULL;
+#endif
+	for (i = 0; i < galias->numanimations; i++)
+		if (galias->ofsanimations && galias->ofsanimations[i].poseofs)
+			return NULL;
+	for (s = mod->meshinfo; s && s != galias; s = s->nextsurf)
+	{
+		if (s->vbosharedverts || s->mappedbones || s->numverts != galias->numverts)
+			continue;
+		if (s->ofs_st_array != galias->ofs_st_array || s->ofs_lmst_array != galias->ofs_lmst_array ||
+			s->ofs_rgbaf != galias->ofs_rgbaf || s->ofs_rgbaub != galias->ofs_rgbaub)
+			continue;
+#ifdef SKELETALMODELS
+		if (s->ofs_skel_xyz != galias->ofs_skel_xyz || s->ofs_skel_norm != galias->ofs_skel_norm ||
+			s->ofs_skel_svect != galias->ofs_skel_svect || s->ofs_skel_tvect != galias->ofs_skel_tvect ||
+			s->ofs_skel_idx != galias->ofs_skel_idx || s->ofs_skel_weight != galias->ofs_skel_weight)
+			continue;
+#endif
+		return s;
+	}
+	return NULL;
+}
+static void Mod_GenerateMeshIndexVBO(galiasinfo_t *galias, galiasinfo_t *twin)
+{
+	vbobctx_t vboctx;
+	int pad = 0;
+	BE_VBO_Begin(&vboctx, sizeof(pad));
+	BE_VBO_Data(&vboctx, &pad, sizeof(pad), &galias->vbosharedpad);
+	BE_VBO_Finish(&vboctx, galias->ofs_indexes, sizeof(*galias->ofs_indexes) * galias->numindexes, &galias->vboindicies, &galias->vbomem, &galias->ebomem);
+	galias->vbotexcoords = twin->vbotexcoords;
+	galias->vbolmtexcoords = twin->vbolmtexcoords;
+	galias->vborgba = twin->vborgba;
+#ifdef SKELETALMODELS
+	galias->vbo_skel_verts = twin->vbo_skel_verts;
+	galias->vbo_skel_normals = twin->vbo_skel_normals;
+	galias->vbo_skel_svector = twin->vbo_skel_svector;
+	galias->vbo_skel_tvector = twin->vbo_skel_tvector;
+	galias->vbo_skel_bonenum = twin->vbo_skel_bonenum;
+	galias->vbo_skel_bweight = twin->vbo_skel_bweight;
+#endif
+	galias->vbosharedverts = true;
+}
 static void Mod_GenerateMeshVBO(model_t *mod, galiasinfo_t *galias)
 //vec3_t *vc, vec2_t *tc, vec3_t *nv, vec3_t *sv, vec3_t *tv, index_t *idx, int numidx, int numverts)
 {
@@ -4590,7 +4682,7 @@ static void Mod_GenerateMeshVBO(model_t *mod, galiasinfo_t *galias)
 	if (galias->ofs_rgbaf)
 		vbospace += sizeof(*galias->ofs_rgbaf) * galias->numverts;
 	else if (galias->ofs_rgbaub)
-		vbospace += sizeof(*galias->ofs_rgbaub) * galias->numverts;
+		vbospace += (qrenderer == QR_VULKAN ? sizeof(vec4_t) : sizeof(*galias->ofs_rgbaub)) * galias->numverts;
 #ifdef SKELETALMODELS
 	if (galias->ofs_skel_xyz)
 		vbospace += sizeof(*galias->ofs_skel_xyz) * galias->numverts;
@@ -4621,7 +4713,21 @@ static void Mod_GenerateMeshVBO(model_t *mod, galiasinfo_t *galias)
 	if (galias->ofs_rgbaf)
 		BE_VBO_Data(&vboctx, galias->ofs_rgbaf, sizeof(*galias->ofs_rgbaf) * galias->numverts, &galias->vborgba);
 	else if (galias->ofs_rgbaub)
-		BE_VBO_Data(&vboctx, galias->ofs_rgbaub, sizeof(*galias->ofs_rgbaub) * galias->numverts, &galias->vborgba);
+	{
+		if (qrenderer == QR_VULKAN)
+		{
+			// VK's mesh layout expects float4, including imported detail sprite bakes.
+			size_t bytes = sizeof(vec4_t) * galias->numverts;
+			vec4_t *colours = BZ_Malloc(bytes);
+			unsigned int i;
+			for (i = 0; i < galias->numverts; ++i)
+				Vector4Scale(galias->ofs_rgbaub[i], 1.0f/255.0f, colours[i]);
+			BE_VBO_Data(&vboctx, colours, bytes, &galias->vborgba);
+			BZ_Free(colours);
+		}
+		else
+			BE_VBO_Data(&vboctx, galias->ofs_rgbaub, sizeof(*galias->ofs_rgbaub) * galias->numverts, &galias->vborgba);
+	}
 #ifdef SKELETALMODELS
 	if (galias->ofs_skel_xyz)
 		BE_VBO_Data(&vboctx, galias->ofs_skel_xyz, sizeof(*galias->ofs_skel_xyz) * galias->numverts, &galias->vbo_skel_verts);
@@ -4779,6 +4885,27 @@ static int Mod_CountSkinFiles(model_t *mod)
 	return i;
 }
 
+// IF_NEAREST keeps the mipmaps and the anisotropy (GL_Texturemode_Apply, VK_CreateSampler). Keep colour layers in step.
+unsigned int Mod_PlayerSkinFilter(const model_t *mod)
+{
+	static const char *const smooth[] = {
+		"models/weapons/v_models/v_rocketlauncher_soldier.mdl",
+		"models/weapons/w_models/w_rocketlauncher.mdl",
+		"models/weapons/w_models/w_rocket.mdl",
+		"models/weapons/c_models/c_bet_rocketlauncher/c_bet_rocketlauncher.mdl",
+	};
+	size_t i;
+	if (!Q_strcasecmp(mod->name, "models/ragman/ragman.iqm") ||
+		!Q_strcasecmp(mod->name, "models/wos_quake/avatar.md5") ||
+		!Q_strcasecmp(mod->name, "models/wos_quake/crash.md5"))
+		return mod_quake_nearest.ival ? IF_NEAREST : 0;
+	//FTESurf Patch 2698 (Lex): TF2's launchers and their rocket keep Source's own filtering; Quake's stay point sampled.
+	for (i = 0; i < countof(smooth); i++)
+		if (!Q_strcasecmp(mod->name, smooth[i]))
+			return 0;
+	return mod_model_nearest.ival ? IF_NEAREST : 0;
+}
+
 void Mod_LoadAliasShaders(model_t *mod)
 {
 	galiasinfo_t *ai = mod->meshinfo;
@@ -4827,6 +4954,9 @@ void Mod_LoadAliasShaders(model_t *mod)
 	if (mod->fromgame == fg_quake && mod_nomipmap.ival)
 		imageflags |= IF_NOMIPMAP;
 #endif
+	if ((mod->engineflags & MDLF_QUAKELMPSKIN) && mod_quake_nearest.ival)
+		imageflags |= IF_NEAREST;	//FTESurf Patch 2294
+	imageflags |= Mod_PlayerSkinFilter(mod);
 
 	slash = COM_SkipPath(mod->name);
 	if (slash != mod->name && slash-mod->name < sizeof(alttexpath))
@@ -4846,9 +4976,14 @@ void Mod_LoadAliasShaders(model_t *mod)
 
 	for (ai = mod->meshinfo, numskins = 0; ai; ai = ai->nextsurf)
 	{
+		galiasinfo_t *twin;
 		if (numskins < ai->numskins)
 			numskins = ai->numskins;
-		Mod_GenerateMeshVBO(mod, ai);	//FIXME: shares verts
+		twin = (BE_VBO_Begin && ai->numverts) ? Mod_MeshVBOTwin(mod, ai) : NULL;
+		if (twin)
+			Mod_GenerateMeshIndexVBO(ai, twin);	//FTESurf Patch 1810
+		else
+			Mod_GenerateMeshVBO(mod, ai);
 	}
 	for (i = 0; i < numskins; i++)
 	{
@@ -4926,7 +5061,7 @@ void Mod_LoadAliasShaders(model_t *mod)
 					R_BuildLegacyTexnums(f->shader, basename, alttexpath, loadflags, imageflags, skintranstype, s->skinwidth, s->skinheight, f->texels, host_basepal);
 				}
 				else
-					R_BuildDefaultTexnums(&f->texnums, f->shader, 0);
+					R_BuildDefaultTexnums(&f->texnums, f->shader, imageflags & (IF_NEAREST | IF_POINTMIP));
 			}
 		}
 		Mod_WipeSkin(skinid, false);
@@ -7265,7 +7400,8 @@ shader_t *Mod_ShaderForSkin(model_t *model, int surfaceidx, int num, float time,
 	galiasskin_t *skin;
 	skinframe_t *skinframe;
 
-	*out_texnums = NULL;
+	if (out_texnums)
+		*out_texnums = NULL;
 
 	if (!model || model->loadstate != MLS_LOADED)
 	{
@@ -7290,14 +7426,15 @@ shader_t *Mod_ShaderForSkin(model_t *model, int surfaceidx, int num, float time,
 		while(surfaceidx-->0 && inf)
 			inf = inf->nextsurf;
 
-		if (!inf || num >= inf->numskins)
+		if (!inf || num < 0 || num >= inf->numskins)
 			return NULL;
 		skin = inf->ofsskins;
 		skin += num;
 		skinframe = skin->frame;
 		if (skin->numframes)
 			skinframe += (int)(time*skin->skinspeed)%skin->numframes;
-		*out_texnums = &skinframe->texnums;
+		if (out_texnums)
+			*out_texnums = &skinframe->texnums;
 		return skinframe->shader;
 	default:
 		return NULL;
@@ -10453,9 +10590,15 @@ static galiasinfo_t *Mod_ParseIQMMeshModel(model_t *mod, const char *buffer, siz
 		//body vs wheels); 1 = geometric ACD (recursive concavity-split — concavity WITHIN a mesh,
 		//hollow pipe / arch); 2 = offline .acd sidecar (Phase B; falls through to 1 here for now).
 		{
-			cvar_t *cdecomp = Cvar_Get("sv_prop_decomp", "0", CVAR_SERVERINFO,
-				"Prop convex-DECOMPOSITION method for sv_prop_collision 3, read at model LOAD (reload to apply): 0=per-submesh (one hull per mesh part), 1=geometric ACD (splits concavity within a single mesh: hollow pipe, arch), 2=offline-baked .acd sidecar if present else 1. Builds the collision geometry, so for client-PREDICTED props the client and server must use the SAME value (a content constant — set it server-side; a listen server shares one cvar).");
-			int decomp = cdecomp ? cdecomp->ival : 0;
+			/* FTESurf Patch 222: READ it, do not Cvar_Get it.  This function runs on a
+			   LOADER WORKER (Mod_LoadModelWorker <- COM_DoWork <- COM_WorkerThread) and
+			   Cvar_Get REGISTERS on first call; for a CVAR_SERVERINFO cvar that
+			   reallocates the global serverinfo buffer off the main thread.  Registered
+			   in Mod_Init (gl_model.c) instead -- the full account is on the declaration
+			   there.  This is the same defect Patch 102 fixed for sv_prop_hull_exclude
+			   and the comment at Mod_SkipCollisionHulls above warns about by name. */
+			extern cvar_t mod_prop_decomp;
+			int decomp = mod_prop_decomp.ival;
 
 			//gate ACD to <=32 submeshes: the shared piece counter across submeshes is then bounded
 			//(<=64 cap + ~8 unwind + <=32 roots = <=104 < ACD_ARRAY 128), so the hard backstop never
@@ -10467,9 +10610,11 @@ static galiasinfo_t *Mod_ParseIQMMeshModel(model_t *mod, const char *buffer, siz
 				;	//offline .acd bake loaded -> convhulls/numhulls set; skip the runtime ACD
 			 else
 			 {	//runtime geometric ACD (decomp 1, or 2 with no/invalid sidecar)
-				cvar_t *cconc = Cvar_Get("sv_prop_decomp_concavity", "0.06", CVAR_SERVERINFO,
-					"Geometric-ACD concavity threshold as a fraction of the model extent (clamped 0.01..0.5); smaller = more/finer pieces. Read at model load.");
-				float frac = cconc ? cconc->value : 0.06f;
+				//FTESurf Patch 222: read, do not Cvar_Get -- see the sibling above.
+				//Unreachable before Mod_Init registers it, because getting here needs
+				//mod_prop_decomp >= 1 and that is 0 until the same registration runs.
+				extern cvar_t mod_prop_decomp_concavity;
+				float frac = mod_prop_decomp_concavity.value;
 				float ext = mod->maxs[0]-mod->mins[0];
 				int m, nm = h->num_meshes ? (int)h->num_meshes : 1;
 				acdctx_t ctx;
@@ -11016,7 +11161,8 @@ static galiasinfo_t *Mod_ParseMD5MeshModel(model_t *mod, char *buffer, char *mod
 					{	//hack to try to deal with the rerelease using md5s for things that don't actually support skins properly.
 						char texbase[MAX_QPATH];
 						char texname[MAX_QPATH];
-						Q_strncpyz(texbase, mod->name, sizeof(frames[0].shadername));
+						//FTESurf Patch 2271: beside the .md5mesh (modname), not an EXTERNALANIM file elsewhere
+						Q_strncpyz(texbase, modname, sizeof(texbase));
 						*COM_SkipPath(texbase) = 0;
 						Q_strncatz(texbase, token, sizeof(texbase));
 						for (numskins = 0; ; numskins++)
@@ -11027,6 +11173,7 @@ static galiasinfo_t *Mod_ParseMD5MeshModel(model_t *mod, char *buffer, char *mod
 						}
 						if (numskins)
 						{
+							mod->engineflags |= MDLF_QUAKELMPSKIN;	//FTESurf Patch 2294: r_quake_nearest
 							skin = ZG_Malloc(&mod->memgroup, sizeof(*skin)*numskins);
 							inf->numskins = numskins;
 							inf->ofsskins = skin;
@@ -11354,6 +11501,51 @@ clampgroup test/idle1.md5anim
 frames test/idle1.md5anim
 
 */
+// Split a rigidly weighted accessory from a composite MD5 without modifying
+// mounted files. Both variants keep the original UVs, skin and bone indices.
+static qboolean Mod_MD5SelectBoneTriangles(galiasinfo_t *mesh, const char *bone, qboolean only)
+{
+	qboolean found = false;
+	for (; mesh; mesh = mesh->nextsurf)
+	{
+		int i, b, out = 0;
+		if (!mesh->ofs_skel_weight || !mesh->ofs_skel_idx)
+			return false;
+		for (b = 0; b < mesh->numbones; b++)
+			if (!strcmp(bone, mesh->ofsbones[b].name))
+				break;
+		if (b == mesh->numbones)
+			return false;
+		for (i = 0; i < mesh->numindexes; i += 3)
+		{
+			int k, w;
+			qboolean rigid = true;
+			for (k = 0; k < 3; k++)
+			{
+				int vert = mesh->ofs_indexes[i+k];
+				float weight = 0;
+				if (vert < 0 || vert >= mesh->numverts)
+					return false;
+				for (w = 0; w < 4; w++)
+					if (mesh->ofs_skel_idx[vert][w] == b)
+						weight += mesh->ofs_skel_weight[vert][w];
+				if (weight < 0.999f)
+					rigid = false;
+			}
+			if (rigid)
+				found = true;
+			if (rigid == only)
+			{
+				for (k = 0; k < 3; k++)
+					mesh->ofs_indexes[out+k] = mesh->ofs_indexes[i+k];
+				out += 3;
+			}
+		}
+		mesh->numindexes = out;
+	}
+	return found;
+}
+
 static qboolean QDECL Mod_LoadCompositeAnim(model_t *mod, void *buffer, size_t fsize)
 {
 	int i;
@@ -11365,6 +11557,7 @@ static qboolean QDECL Mod_LoadCompositeAnim(model_t *mod, void *buffer, size_t f
 	galiasanimation_t *newgroup = NULL;
 	float **poseofs;
 	char com_token[8192];
+	char meshname[MAX_QPATH];
 
 	buffer = COM_Parse(buffer);
 	if (strcmp(com_token, "EXTERNALANIM"))
@@ -11385,7 +11578,8 @@ static qboolean QDECL Mod_LoadCompositeAnim(model_t *mod, void *buffer, size_t f
 			return false;
 		}
 
-		root = Mod_ParseMD5MeshModel(mod, file, mod->name);
+		Q_strncpyz(meshname, com_token, sizeof(meshname));
+		root = Mod_ParseMD5MeshModel(mod, file, meshname);
 		if (root == NULL)
 		{
 			return false;
@@ -11414,7 +11608,19 @@ static qboolean QDECL Mod_LoadCompositeAnim(model_t *mod, void *buffer, size_t f
 		if (!buffer)
 			break;
 
-		if (!strcmp(com_token, "group"))
+		if (!strcmp(com_token, "dropbone") || !strcmp(com_token, "keepbone"))
+		{
+			qboolean only = !strcmp(com_token, "keepbone");
+			buffer = COM_Parse(buffer);
+			if (!buffer || !Mod_MD5SelectBoneTriangles(root, com_token, only))
+			{
+				Con_Printf(CON_ERROR "EXTERNALANIM: no rigid triangles for accessory %s (%s)\n", com_token, mod->name);
+				BZ_Free(grouplist);
+				BZ_Free(poseofs);
+				return false;
+			}
+		}
+		else if (!strcmp(com_token, "group"))
 		{
 			grouplist = BZ_Realloc(grouplist, sizeof(galiasanimation_t)*(numgroups+1));
 			poseofs = BZ_Realloc(poseofs, sizeof(*poseofs)*(numgroups+1));
@@ -11473,14 +11679,14 @@ static qboolean QDECL Mod_LoadCompositeAnim(model_t *mod, void *buffer, size_t f
 				//pull out each frame individually
 				for (i = 0; i < ng.numposes; i++)
 				{
-					grouplist[numgroups].skeltype = ng.skeltype;
-					grouplist[numgroups].loop = false;
-					grouplist[numgroups].numposes = 1;
-					grouplist[numgroups].rate = 24;
+					galiasanimation_t *frame = &grouplist[numgroups];
+					// This is a bone pose; a stale vertex-pose pointer crashes VBO construction.
+					memset(frame, 0, sizeof(*frame));
+					frame->skeltype = ng.skeltype;
+					frame->numposes = 1;
+					frame->rate = ng.rate;
 					poseofs[numgroups] = (float*)np + i*12*root->numbones;
-					Q_snprintfz(grouplist[numgroups].name, sizeof(grouplist[numgroups].name), "%s%i", namebkup, i);
-					Q_strncpyz(grouplist[numgroups].name, namebkup, sizeof(grouplist[numgroups].name));
-					grouplist[numgroups].loop = false;
+					Q_strncpyz(frame->name, namebkup, sizeof(frame->name));
 					numgroups++;
 				}
 			}
@@ -11882,10 +12088,15 @@ static qboolean QDECL Mod_LoadObjModel(model_t *mod, void *buffer, size_t fsize)
 
 void Alias_Register(void)
 {
+#ifdef FTE_POSE_SIMD
+	Cvar_Register(&r_pose_simd, NULL);
+#endif
 	Cvar_Register(&r_skel_spinebend, NULL);	//nettest Patch 36
 	Cvar_Register(&r_skel_blendnormalize, NULL);	//nettest warp fix (IQM frame-blend renormalize)
 	Cvar_Register(&r_showragdoll, NULL);	//nettest ragdoll debug draw toggle
 	Cvar_Register(&r_ragdoll_timescale, NULL);	//nettest ragdoll slow-mo/freeze
+	Cvar_Register(&r_ragdoll_rate, NULL);	//FTESurf Patch 2279
+	Cvar_Register(&r_ragdoll_async, NULL);	//FTESurf Patch 2281
 #ifdef MD1MODELS
 #ifndef SERVERONLY
 	Cvar_Register(&dpcompat_nofloodfill, NULL);

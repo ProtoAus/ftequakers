@@ -20,6 +20,16 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "quakedef.h"
 
+static void Skin_SendBegin(void)
+{
+	// FTESurf Patch 2346: QW asks for "skins" before the first snapshot. Keep the
+	// loading screen until CL_MakeActive finishes preparing the first frame.
+	if (cls.protocol != CP_QUAKEWORLD || cls.demoplayback || cls.state != ca_onserver || SCR_GetLoadingStage() != LS_CLIENT)
+		SCR_SetLoadingStage(LS_NONE);
+
+	CL_SendClientCommand(true, "begin %i", cl.servercount);
+}
+
 #ifdef QWSKINS
 cvar_t		baseskin = CVARD("baseskin", "", "The name of the player skin to use as a fallback.");
 cvar_t		noskins = CVAR("noskins", "0");
@@ -597,14 +607,7 @@ void	Skin_Skins_f (void)
 		cl.players[i].lastskin = NULL;
 
 	Skin_NextDownload ();
-
-
-//	if (Cmd_FromServer())
-	{
-		SCR_SetLoadingStage(LS_NONE);
-
-		CL_SendClientCommand(true, "begin %i", cl.servercount);
-	}
+	Skin_SendBegin();
 }
 
 
@@ -617,17 +620,27 @@ Sets all skins to one specific one
 */
 void	Skin_AllSkins_f (void)
 {
-	strcpy (allskins, Cmd_Argv(1));
+	//FTESurf Patch 489: this was a bare strcpy of a server-supplied string into
+	//`char allskins[128]`, and `qwskin_t skins[MAX_CACHED_SKINS]` is declared
+	//immediately after it, so the bytes past 128 landed in the skin cache.  The
+	//command is registered with no restriction level and had no Cmd_IsInsecure check,
+	//so a server's stufftext reached it -- measured: a 300-character argument left a
+	//canary word at offset 128 holding the argument's own bytes and the client died in
+	//Skin_Skins_f(), the next statement.  THE FIX IS THE BOUND, NOT A GATE: forcing
+	//skins is a legitimate QuakeWorld server feature, so this command must stay
+	//server-reachable.  127 characters is still accepted whole, and anything longer was
+	//already invisible downstream, where qwskin_t::name[64] truncates it to 63.
+	Q_strncpyz (allskins, Cmd_Argv(1), sizeof(allskins));
 	Skin_Skins_f ();
 }
 
 void Skin_FlushSkin(char *name)
 {
 	int i;
-	char sname[16]="";
+	char sname[MAX_QPATH]="";
 	if (strncmp(name, "skins/", 6))
 		return;
-	Q_strncpyz(sname, (name + 6), strlen(name+6)-3);
+	COM_StripExtension(name + 6, sname, sizeof(sname));
 	for (i=0 ; i<numskins ; i++)
 	{
 		if (!strcmp(skins[i].name, sname))
@@ -651,13 +664,7 @@ void	Skin_Skins_f (void)
 	}
 
 	R_GAliasFlushSkinCache(false);
-
-//	if (Cmd_FromServer())
-	{
-		SCR_SetLoadingStage(LS_NONE);
-
-		CL_SendClientCommand(true, "begin %i", cl.servercount);
-	}
+	Skin_SendBegin();
 }
 #endif
 

@@ -324,8 +324,9 @@ static LRESULT WINAPI D3D8_WindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
 		// Its delta is either positive or neg, and we generate the proper
 		// Event.
 		case WM_MOUSEWHEEL:
-			if (!vid_initializing)
+			if (!vid_initializing && INS_LegacyWheel())	//FTESurf Patch 2289: not the raw path's copy
 			{
+				INS_PointerSource(1);	//FTESurf Patch 1576: counted, never dropped (Patch 2289)
 				if ((short) HIWORD(wParam) > 0)
 				{
 					Key_Event(0, K_MWHEELUP, 0, true);
@@ -339,12 +340,21 @@ static LRESULT WINAPI D3D8_WindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
 			}
 			break;
 
+		case WM_USER_RAWKBD:
+			return lParam || wParam > RAWKBD_RESUME ? 1 : INS_RawInput_KeyboardControl((rawkbdop_t)wParam);
+
 		case WM_INPUT:
 			// raw input handling
 			if (!vid_initializing)
 				INS_RawInput_Read((HANDLE)lParam);
 			break;
+		case WM_INPUT_DEVICE_CHANGE:	//FTESurf Patch 2289: a raw input device arrived or left
+			if (!vid_initializing)
+				INS_RawInput_DeviceChange(wParam, (HANDLE)lParam);
+			lRet = 0;
+			break;
 		case WM_DEVICECHANGE:
+			INS_RawInput_DevicesChanged();	//FTESurf Patch 2289: before the main thread hears of it
 			COM_AddWork(WG_MAIN, INS_DeviceChanged, NULL, NULL, uMsg, 0);
 			lRet = TRUE;
 			break;
@@ -1245,6 +1255,11 @@ static void D3D8_SetupViewPortProjection(void)
 	w = x2 - x;
 	h = y2 - y;
 
+	// Match the real 3D viewport for screen-size tests in subviews.
+	r_refdef.pxrect.x = x;
+	r_refdef.pxrect.y = y;
+	r_refdef.pxrect.width = w;
+	r_refdef.pxrect.height = h;
 	vport.X = x;
 	vport.Y = y;
 	vport.Width = w;
@@ -1256,7 +1271,8 @@ static void D3D8_SetupViewPortProjection(void)
 	fov_x = r_refdef.fov_x;//+sin(cl.time)*5;
 	fov_y = r_refdef.fov_y;//-sin(cl.time+1)*5;
 
-	if ((r_refdef.flags & RDF_UNDERWATER) && !(r_refdef.flags & RDF_WATERWARP))
+	if ((r_refdef.flags & RDF_UNDERWATER) && !(r_refdef.flags & RDF_WATERWARP) &&
+		!(cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP)))
 	{
 		fov_x *= 1 + (((sin(cl.time * 4.7) + 1) * 0.015) * r_waterwarp.value);
 		fov_y *= 1 + (((sin(cl.time * 3.0) + 1) * 0.015) * r_waterwarp.value);
@@ -1298,7 +1314,8 @@ static void	(D3D8_R_RenderView)				(void)
 			else
 				r_refdef.flags &= ~RDF_UNDERWATER;
 		}
-		if (r_refdef.flags & RDF_UNDERWATER)
+		// Source views keep immersion for fog without using Quake warp.
+		if ((r_refdef.flags & RDF_UNDERWATER) && !(cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP)))
 		{
 			extern cvar_t r_projection;
 			if (!r_waterwarp.value || r_projection.ival)

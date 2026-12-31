@@ -7,18 +7,21 @@
 !!cvarf gl_mindist=4
 !!samps normalmap diffuse 4
 !!argb reflect=0		//s_t1 is a reflection instead of diffusemap
-!!argf strength_refl=0.1	//0.1 = fairly gentle, 0.2 = big waves
-!!argf strength_refr=0.1	//0.1 = fairly gentle, 0.2 = big waves
+!!argf strength=0.1		//legacy default for both strengths
+!!argf strength_refl=-1	//0.1 = fairly gentle, 0.2 = big waves; negative = strength
+!!argf strength_refr=-1	//0.1 = fairly gentle, 0.2 = big waves; negative = strength
 !!argf fresnel_exp=5.0	//water should be around 5
 !!argf fresnel_range=1.0
-!!argf fresnel_min=1.0
-!!argf txscale1=0.2		//wave strength
-!!argf txscale2=0.2		//wave strength
+!!argf fresnel_min=0.0
+!!argf txscale=0.2		//legacy default for both scales
+!!argf txscale1=-1		//wave strength; negative = txscale
+!!argf txscale2=-1		//wave strength; negative = txscale
 !!argb ripplemap=0		//s_t2 contains a ripplemap
-!!arg3f tint_refr=0.7 0.8 0.7	//some colour value
-!!arg3f tint_refl=0.7 0.8 0.7	//some colour value
+!!arg3f tint=0.7 0.8 0.7	//legacy default for tint_refr
+!!arg3f tint_refr=-1 -1 -1	//some colour value; negative = tint
+!!arg3f tint_refl=1.0 1.0 1.0	//some colour value
 !!argb depth=0			//s_t3 is a depth image
-!!argf alpha=0			//blend in the alpha channel
+!!argf alpha=-1			//blend in the alpha channel; negative = absent
 !!arg3f fogtint=0.2 0.3 0.2 //tints as it gets deeper
 
 
@@ -59,9 +62,15 @@ void main (void)
 	ntc.s = tc.s + sin(tc.t+e_time)*0.125;
 	ntc.t = tc.t + sin(tc.s+e_time)*0.125;
 
+	float txscale1 = arg_txscale1 < 0.0 ? arg_txscale : arg_txscale1;
+	float txscale2 = arg_txscale2 < 0.0 ? arg_txscale : arg_txscale2;
+	float strength_refr = arg_strength_refr < 0.0 ? arg_strength : arg_strength_refr;
+	float strength_refl = arg_strength_refl < 0.0 ? arg_strength : arg_strength_refl;
+	vec3 tint_refr = arg_tint_refr.x < 0.0 ? arg_tint : arg_tint_refr;
+
 	//generate the two wave patterns from the normalmap
-	n = (texture2D(s_normalmap, arg_txscale1*tc + vec2(e_time*0.1, 0.0)).xyz);
-	n += (texture2D(s_normalmap, arg_txscale2*tc - vec2(0, e_time*0.097)).xyz);
+	n = (texture2D(s_normalmap, txscale1*tc + vec2(e_time*0.1, 0.0)).xyz);
+	n += (texture2D(s_normalmap, txscale2*tc - vec2(0, e_time*0.097)).xyz);
 	n -= 1.0 - 4.0/256.0;
 
 	if (arg_ripplemap)
@@ -103,27 +112,29 @@ void main (void)
 
 
 	//refraction image (and water fog, if possible)
-	refr = texture2D(s_refract, stc + n.st*arg_strength_refr*cvar_r_glsl_turbscale_refract).rgb * arg_tint_refr;
+	refr = texture2D(s_refract, stc + n.st*strength_refr*cvar_r_glsl_turbscale_refract).rgb * tint_refr;
 	if (arg_depth)
 		refr = mix(refr, arg_fogtint, min(depth/4096.0, 1.0));
 
 	//reflection/diffuse
 	if (arg_reflect)
-		refl = texture2D(s_reflect, stc - n.st*arg_strength_refl*cvar_r_glsl_turbscale_reflect).rgb * arg_tint_refl;
+		refl = texture2D(s_reflect, stc - n.st*strength_refl*cvar_r_glsl_turbscale_reflect).rgb * arg_tint_refl;
 	else
-		refl = texture2D(s_diffuse, ntc).xyz;
+		refl = texture2D(s_diffuse, ntc).xyz * arg_tint_refl;
 
 	//FIXME: add specular tints
 
 	//interplate by fresnel
 	refr = mix(refr, refl, fres);
 
-	if (arg_alpha != 0)
+	if (arg_alpha >= 0.0)
 	{
 		vec4 ts = texture2D(s_diffuse, ntc);
 		vec4 surf = fog4blend(vec4(ts.rgb, arg_alpha*ts.a));
 		refr = mix(refr, surf.rgb, surf.a);
 	}
+	else
+		refr = fog3(refr);
 
 	//done
 	gl_FragColor = vec4(refr, 1.0);

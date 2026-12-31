@@ -90,6 +90,9 @@ void (APIENTRY *qglDeleteFramebuffersEXT)(GLsizei n, const GLuint* ids);
 void (APIENTRY *qglBindFramebufferEXT)(GLenum target, GLuint id);
 void (APIENTRY *qglDeleteRenderbuffersEXT)(GLsizei n, const GLuint* ids);
 void (APIENTRY *qglFramebufferTexture2DEXT)(GLenum target, GLenum attachmentPoint, GLenum textureTarget, GLuint textureId, GLint  level);
+void (APIENTRY *qglBlitFramebufferEXT)(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter);	//FTESurf Patch 1237: gl3 / EXT_framebuffer_blit, may be NULL
+void (APIENTRY *qglRenderbufferStorageMultisampleEXT)(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height);	//FTESurf Patch 1260: may be NULL
+void (APIENTRY *qglCopyImageSubData)(GLuint srcName, GLenum srcTarget, GLint srcLevel, GLint srcX, GLint srcY, GLint srcZ, GLuint dstName, GLenum dstTarget, GLint dstLevel, GLint dstX, GLint dstY, GLint dstZ, GLsizei w, GLsizei h, GLsizei d);	//FTESurf Patch 1885: gl4.3 / ARB_copy_image, may be NULL
 FTEPFNGLVERTEXATTRIBPOINTERPROC			qglVertexAttribPointer;
 FTEPFNGLVERTEXATTRIB4FPROC				qglVertexAttrib4f;
 FTEPFNGLGETVERTEXATTRIBIVPROC			qglGetVertexAttribiv;
@@ -145,6 +148,9 @@ void (APIENTRY *qglEndQueryARB)(GLenum target);
 //extern void (APIENTRY *qglGetQueryivARB)(GLenum target, GLenum pname, GLint *params);
 //extern void (APIENTRY *qglGetQueryObjectivARB)(GLuint id, GLenum pname, GLint *params);
 void (APIENTRY *qglGetQueryObjectuivARB)(GLuint id, GLenum pname, GLuint *params);
+void (APIENTRY *qglQueryCounter)(GLuint id, GLenum target);	//FTESurf Patch 782
+void (APIENTRY *qglGetQueryObjectui64v)(GLuint id, GLenum pname, unsigned long long *params);
+void (APIENTRY *qglGetInteger64v)(GLenum pname, long long *data);	//FTESurf Patch 2197: GL_TIMESTAMP now, to put GPU times on the CPU's clock
 
 
 //GL_OES_get_program_binary
@@ -205,6 +211,8 @@ void (APIENTRY *qglGetTexEnviv) (GLenum target, GLenum pname, GLint *params);
 
 void (APIENTRY *qglDrawRangeElements) (GLenum, GLuint, GLuint, GLsizei, GLenum, const GLvoid *);
 void (APIENTRY *qglMultiDrawElements) (GLenum mode, const GLsizei * count, GLenum type, const GLvoid * const * indices, GLsizei drawcount);
+void (APIENTRY *qglDrawElementsInstanced) (GLenum mode, GLsizei count, GLenum type, const GLvoid *indices, GLsizei instancecount);	//FTESurf Patch 831
+void (APIENTRY *qglTexBuffer) (GLenum target, GLenum internalformat, GLuint buffer);	//FTESurf Patch 831
 void (APIENTRY *qglArrayElement) (GLint i);
 void (APIENTRY *qglVertexPointer) (GLint size, GLenum type, GLsizei stride, const GLvoid *pointer);
 void (APIENTRY *qglNormalPointer) (GLenum type, GLsizei stride, const GLvoid *pointer);
@@ -249,6 +257,7 @@ void (APIENTRY * qglGetPointerv) (GLenum pname, GLvoid **parms);
 
 void (APIENTRY *qglDrawBuffers)(GLsizei n, GLsizei *ids);	//gl2
 #ifndef GL_STATIC
+void (APIENTRY *qglBlendFuncSeparate)(GLenum srgb, GLenum drgb, GLenum sa, GLenum da);	//gl1.4, FTESurf Patch 871
 void (APIENTRY *qglGenRenderbuffersEXT)(GLsizei n, GLuint *ids);
 void (APIENTRY *qglBindRenderbufferEXT)(GLenum target, GLuint id);
 void (APIENTRY *qglRenderbufferStorageEXT)(GLenum target, GLenum internalFormat, GLsizei width, GLsizei height);
@@ -720,6 +729,9 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 	qglBindRenderbufferEXT		= NULL;
 	qglRenderbufferStorageEXT	= NULL;
 	qglFramebufferTexture2DEXT	= NULL;
+	qglBlitFramebufferEXT		= NULL;
+	qglRenderbufferStorageMultisampleEXT = NULL;
+	qglCopyImageSubData			= NULL;	//FTESurf Patch 1885
 
 #endif
 
@@ -1015,6 +1027,8 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 	}
 #endif
 
+	GLR_InitRayHistoryAPI(getglfunction);
+
 	//ARB_map_buffer_range: core in gl3.0/gles3.0, the extension is backported, and thus no ARB postfix on functions.
 	qglMapBufferRange = qglUnmapBufferARB?(void *)getglext("glMapBufferRange"):NULL;
 
@@ -1202,6 +1216,19 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 		qglGetIntegerv(GL_MAX_VERTEX_ATTRIBS_ARB, &gl_config.maxattribs);
 	}
 
+	gl_config.arb_parallel_shader_compile = false;
+	if (gl_config.arb_shader_objects && (GL_CheckExtension("GL_ARB_parallel_shader_compile") || GL_CheckExtension("GL_KHR_parallel_shader_compile")))
+	{	//FTESurf Patch 2821: or the KHR one, the same but for the function's name
+		void (APIENTRY *setthreads)(GLuint) = GL_CheckExtension("GL_ARB_parallel_shader_compile") ?
+			(void *)getglext("glMaxShaderCompilerThreadsARB") : (void *)getglext("glMaxShaderCompilerThreadsKHR");
+		if (setthreads)
+		{
+			// NVIDIA links serially without the hint even when we submit a batch.
+			setthreads(8);
+			gl_config.arb_parallel_shader_compile = true;
+		}
+	}
+
 	if (gl_config.glversion >= 4.5)	//the core version
 		qglGetGraphicsResetStatus = (void *)getglext("glGetGraphicsResetStatus");
 	else if (GL_CheckExtension("GL_ARB_robustness"))	//desktop extension
@@ -1294,6 +1321,13 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 		qglFramebufferRenderbufferEXT	= (void *)getglext("glFramebufferRenderbuffer");
 		qglCheckFramebufferStatusEXT	= (void *)getglext("glCheckFramebufferStatus");
 		qglGetFramebufferAttachmentParameteriv	= (void *)getglext("glGetFramebufferAttachmentParameteriv");
+		if (gl_config.glversion >= 3 || GL_CheckExtension("GL_ARB_framebuffer_object"))
+		{
+			qglBlitFramebufferEXT	= (void *)getglext("glBlitFramebuffer");	//FTESurf Patch 1237: not in gles2
+			qglRenderbufferStorageMultisampleEXT = (void *)getglext("glRenderbufferStorageMultisample");	//FTESurf Patch 1260
+		}
+		if (!gl_config_gles && (gl_config.glversion >= 4.3 || GL_CheckExtension("GL_ARB_copy_image")))
+			qglCopyImageSubData		= (void *)getglext("glCopyImageSubData");	//FTESurf Patch 1885: the sun cascades' kept world depth
 
 		gl_config.arb_framebuffer_srgb = GL_CheckExtension("GL_ARB_framebuffer_sRGB");
 	}
@@ -1311,6 +1345,10 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 		qglFramebufferRenderbufferEXT	= (void *)getglext("glFramebufferRenderbufferEXT");
 		qglCheckFramebufferStatusEXT	= (void *)getglext("glCheckFramebufferStatusEXT");
 		qglGetFramebufferAttachmentParameteriv	= (void *)getglext("glGetFramebufferAttachmentParameterivEXT");
+		if (GL_CheckExtension("GL_EXT_framebuffer_blit"))
+			qglBlitFramebufferEXT	= (void *)getglext("glBlitFramebufferEXT");	//FTESurf Patch 1237
+		if (GL_CheckExtension("GL_EXT_framebuffer_multisample"))
+			qglRenderbufferStorageMultisampleEXT = (void *)getglext("glRenderbufferStorageMultisampleEXT");	//FTESurf Patch 1260
 	}
 /*	//I don't think we care about the differences, so this code should be safe, but I have no way to test that theory right now
 	else if (GL_CheckExtension("GL_OES_framebuffer_object"))
@@ -1404,6 +1442,19 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 		qglBeginQueryARB		= NULL;
 		qglEndQueryARB			= NULL;
 		qglGetQueryObjectuivARB	= NULL;
+	}
+	//FTESurf Patch 782: GPU timestamps for r_budget. Desktop GL only (GLES's is EXT_disjoint_timer_query).
+	if (!gl_config.gles && qglGenQueriesARB && (gl_config.glversion >= 3.3 || GL_CheckExtension("GL_ARB_timer_query")))
+	{
+		qglQueryCounter			= (void *)getglext("glQueryCounter");
+		qglGetQueryObjectui64v	= (void *)getglext("glGetQueryObjectui64v");
+		qglGetInteger64v		= (void *)getglext("glGetInteger64v");
+	}
+	else
+	{
+		qglQueryCounter			= NULL;
+		qglGetQueryObjectui64v	= NULL;
+		qglGetInteger64v		= NULL;
 	}
 
 	if (!gl_config.gles && gl_config_nofixedfunc)
@@ -1584,10 +1635,19 @@ static const char *glsl_hdrs[] =
 				"uniform mat4 m_invviewprojection;"
 				"uniform mat4 m_invmodelviewprojection;"
 				"uniform mat3 m_invmodelview;"
+				"uniform mat4 m_capturefix;\n"	//FTESurf Patch 1245
+				"#define FTE_CAPTUREFIX 1\n"
+				"uniform mat4 m_capturefixrefl;\n"	//FTESurf Patch 1474
+				"#define FTE_CAPTUREFIX2 1\n"
+				"uniform vec4 m_captureshift, m_captureshiftrefl;\n"	//FTESurf Patch 1475
+				"uniform mat4 m_capturedepthrefl;\n"
+				"#define FTE_CAPTUREPARALLAX 1\n"
+				"uniform float e_alphacoverage;\n"	//FTESurf Patch 1262
+				"#define FTE_ALPHACOVERAGE 1\n"
 
 				/*viewer properties*/
 				"uniform vec3 v_eyepos;"
-				"uniform vec4 w_fog[2];\n"
+				"uniform vec4 w_fog[3];\n"
 				"#define w_fogcolour	w_fog[0].rgb\n"
 				"#ifdef FOG\n"
 				"#define w_fogalpha		w_fog[0].a\n"
@@ -1605,6 +1665,8 @@ static const char *glsl_hdrs[] =
 				"#else\n"
 				"uniform vec4 e_lmscale;\n"
 				"#endif\n"
+				"uniform vec4 e_lmsize;\n"	//FTESurf Patch 1275
+				"uniform float e_linearout;\n"	//FTESurf Patch 1814: 1 on an alpha-blended pass to be blended as in linear light (GLBE_LinearBlend)
 				"uniform vec3 e_origin;"
 				"uniform float e_time;"
 				"uniform vec3 e_eyepos;"
@@ -1616,6 +1678,10 @@ static const char *glsl_hdrs[] =
 				"uniform vec3 e_light_dir;"
 				"uniform vec3 e_light_mul;"
 				"uniform vec3 e_light_ambient;"
+				//FTESurf Patch 268 C: Source's six-face ambient cube, +x -x +y -y +z -z in WORLD
+				//axes, for vertexlit.glsl's #BUMPCUBE.  Here and not in the u_entityinfo block
+				//above: USEUBOS is never defined, and a std140 array would reshuffle that block.
+				"uniform vec3 e_light_ambientcube[6];"
 
 				/*rtlight properties, use with caution*/
 				"uniform vec2	l_lightscreen;"
@@ -1624,6 +1690,7 @@ static const char *glsl_hdrs[] =
 				"uniform vec3	l_lightposition;"
 				"uniform vec3	l_lightdirection;"
 				"uniform vec3	l_lightcolourscale;"
+				"uniform vec4	l_sourceattn;"	//FTESurf Patch 2189
 				"uniform mat4	l_cubematrix;"
 				"uniform vec4	l_shadowmapproj;"
 				"uniform vec2	l_shadowmapscale;"
@@ -1837,21 +1904,29 @@ static const char *glsl_hdrs[] =
 			"#ifdef FRAGMENT_SHADER\n"
 				"#ifdef FOG\n"
 					"#ifndef DEFS_DEFINED\n"
-					"uniform vec4 w_fog[2];\n"
+					"uniform vec4 w_fog[3];\n"
 					"#define w_fogcolour	w_fog[0].rgb\n"
 					"#define w_fogalpha		w_fog[0].a\n"
 					"#define w_fogdensity	w_fog[1].x\n"
 					"#define w_fogdepthbias	w_fog[1].y\n"
 					"#endif\n"
+					//FTESurf Patch 1213: view depth, or (w_fog[2] set) the distance from the eye, as Source
+					//fogs. w_fog[2] rebuilds eye xy/depth from
+					//gl_FragCoord (GLBE_FogRadial); zero when off, so the factor is exactly 1.
+					"float fogdepth(void)"
+					"{"
+						"vec2 t = gl_FragCoord.xy * w_fog[2].xy + w_fog[2].zw;\n"
+						"return (gl_FragCoord.z / gl_FragCoord.w) * sqrt(1.0 + dot(t, t));\n"
+					"}\n"
 
 					"vec3 fog3(in vec3 regularcolour)"
 					"{"
 						"float z, fac;\n"
 						"#if #include \"cvar/r_fog_linear\"\n"
-							"z = gl_FragCoord.z / gl_FragCoord.w;\n"
+							"z = fogdepth();\n"
 							"fac = (w_fogdensity - z) / (w_fogdensity - w_fogdepthbias);\n"
 						"#else\n"
-							"z = w_fogdensity * gl_FragCoord.z / gl_FragCoord.w;\n"
+							"z = w_fogdensity * fogdepth();\n"
 							"z = max(0.0,z-w_fogdepthbias);\n"
 							"#if #include \"cvar/r_fog_exp2\"\n"
 								"z *= z;\n"
@@ -1859,16 +1934,23 @@ static const char *glsl_hdrs[] =
 							"fac = exp2(-(z * 1.442695));\n"
 						"#endif\n"
 						"fac = (1.0-w_fogalpha) + (clamp(fac, 0.0, 1.0)*w_fogalpha);\n"
+						//FTESurf Patch 2173: on a Source map (w_fog[1].z, GLBE r_fog_source) Source's blend, by the factor squared
+						//in linear light, not by the factor in display values
+						"if (w_fog[1].z > 0.5)\n"
+						"{\n"
+							"float f = 1.0 - fac;\n"
+							"return pow(mix(pow(max(regularcolour, vec3(0.0)), vec3(2.2)), pow(w_fogcolour, vec3(2.2)), f * f), vec3(1.0/2.2));\n"
+						"}\n"
 						"return mix(w_fogcolour, regularcolour, fac);\n"
 					"}\n"
 					"vec3 fog3additive(in vec3 regularcolour)"
 					"{"
 						"float z, fac;\n"
 						"#if #include \"cvar/r_fog_linear\"\n"
-							"z = gl_FragCoord.z / gl_FragCoord.w;\n"
+							"z = fogdepth();\n"
 							"fac = (w_fogdensity - z) / (w_fogdensity - w_fogdepthbias);\n"
 						"#else\n"
-							"z = w_fogdensity * gl_FragCoord.z / gl_FragCoord.w;\n"
+							"z = w_fogdensity * fogdepth();\n"
 							"z = max(0.0,z-w_fogdepthbias);\n"
 							"#if #include \"cvar/r_fog_exp2\"\n"
 							"z *= z;\n"
@@ -1876,6 +1958,8 @@ static const char *glsl_hdrs[] =
 							"fac = exp2(-(z * 1.442695));\n"
 						"#endif\n"
 						"fac = (1.0-w_fogalpha) + (clamp(fac, 0.0, 1.0)*w_fogalpha);\n"
+						"if (w_fog[1].z > 0.5)\n"
+							"fac = pow(1.0 - (1.0 - fac) * (1.0 - fac), 1.0/2.2);\n"	//FTESurf Patch 2173: fog3's blend over black
 						"return regularcolour * fac;\n"
 					"}\n"
 					"vec4 fog4(in vec4 regularcolour)"
@@ -1886,10 +1970,10 @@ static const char *glsl_hdrs[] =
 					"{"	//fog function for additive blends
 						"float z, fac;\n"
 						"#if #include \"cvar/r_fog_linear\"\n"
-							"z = gl_FragCoord.z / gl_FragCoord.w;\n"
+							"z = fogdepth();\n"
 							"fac = (w_fogdensity - z) / (w_fogdensity - w_fogdepthbias);\n"
 						"#else\n"
-							"z = w_fogdensity * gl_FragCoord.z / gl_FragCoord.w;\n"
+							"z = w_fogdensity * fogdepth();\n"
 							"z = max(0.0,z-w_fogdepthbias);\n"
 							"#if #include \"cvar/r_fog_exp2\"\n"
 							"z *= z;\n"
@@ -1897,16 +1981,18 @@ static const char *glsl_hdrs[] =
 							"fac = exp2(-(z * 1.442695));\n"
 						"#endif\n"
 						"fac = (1.0-w_fogalpha) + (clamp(fac, 0.0, 1.0)*w_fogalpha);\n"
+						"if (w_fog[1].z > 0.5)\n"
+							"fac = pow(1.0 - (1.0 - fac) * (1.0 - fac), 1.0/2.2);\n"	//FTESurf Patch 2173: fog3's blend over black
 						"return regularcolour * vec4(fac, fac, fac, 1.0);\n"
 					"}\n"
 					"vec4 fog4blend(in vec4 regularcolour)"
 					"{"	//fog function for regular alpha blends (uses the blend for fading, to avoid fighting the surface behind)
 						"float z, fac;\n"
 						"#if #include \"cvar/r_fog_linear\"\n"
-							"z = gl_FragCoord.z / gl_FragCoord.w;\n"
+							"z = fogdepth();\n"
 							"fac = (w_fogdensity - z) / (w_fogdensity - w_fogdepthbias);\n"
 						"#else\n"
-							"z = w_fogdensity * gl_FragCoord.z / gl_FragCoord.w;\n"
+							"z = w_fogdensity * fogdepth();\n"
 							"z = max(0.0,z-w_fogdepthbias);\n"
 							"#if #include \"cvar/r_fog_exp2\"\n"
 							"z *= z;\n"
@@ -1914,6 +2000,8 @@ static const char *glsl_hdrs[] =
 							"fac = exp2(-(z * 1.442695));\n"
 						"#endif\n"
 						"fac = (1.0-w_fogalpha) + (clamp(fac, 0.0, 1.0)*w_fogalpha);\n"
+						"if (w_fog[1].z > 0.5)\n"
+							"fac = pow(1.0 - (1.0 - fac) * (1.0 - fac), 1.0/2.2);\n"	//FTESurf Patch 2173: fog3's blend over black
 						"return regularcolour * vec4(1.0, 1.0, 1.0, fac);\n"
 					"}\n"
 				"#else\n"
@@ -2026,6 +2114,7 @@ static const char *glsl_hdrs[] =
 			//!!cvardf r_glsl_pcf
 			"#if !defined(PCF) && !defined(FAKESHADOWS)\n"
 				"#define ShadowmapFilter(smap,proj) 1.0\n"	//s_shadowmap generally. returns a scaler to say how much light should be used for this pixel.
+				"#define CascadeShadowFilter(smap,proj,wpos) 1.0\n"	//FTESurf Patch 1762
 			"#else\n"
 				"#ifndef r_glsl_pcf\n"
 					"#define r_glsl_pcf 9\n"
@@ -2177,6 +2266,77 @@ static const char *glsl_hdrs[] =
 					"#endif\n"
 #endif
 				"}\n"
+				//FTESurf Patch 1762: the sun cascades for a receiver that passes its WORLD position (the hl2 plugin's vmt
+				//shaders).  Sh_GenerateCascadeAtlas draws nested camera-centred cascades into the cells of one depth
+				//texture; the tightest cascade holding the pixel (with a margin for the PCF) is sampled like the single
+				//map, its edge fade only on the outermost, the contact fade scaled to the cascade's depth range
+				//(l_fakeshadowinfo[i].y).  l_fakeshadowinfo[0].z is 0 when the engine drew the single map instead.
+				"#if defined(FAKESHADOWS) && defined(FAKESHADOWS_CASCADE) && FAKESHADOWS_COUNT > 1\n"
+					"#ifdef FAKESHADOWS_PERSP_FIRST\n"
+						"#define FAKESHADOWS_SUNCELLS FAKESHADOWS_PERSP_FIRST\n"
+					"#else\n"
+						"#define FAKESHADOWS_SUNCELLS FAKESHADOWS_COUNT\n"
+					"#endif\n"
+					"uniform mat4 l_fakeshadowworld[FAKESHADOWS_COUNT];\n"
+					"uniform vec4 l_fakeshadowcell[FAKESHADOWS_COUNT];\n"
+					"uniform vec4 l_fakeshadowinfo[FAKESHADOWS_COUNT];\n"
+					"#ifdef USE_ARB_SHADOW\n"
+						"#define cascsamp(x,y) float(shadow2D(smap, sc + vec3(x,y,0.0)*l_shadowmapscale.xyx))\n"
+						"#define cascnear(z) float(shadow2D(smap, vec3(sc.xy, z)))\n"
+					"#else\n"
+						"#define cascsamp(x,y) float(texture2D(smap, sc.xy + vec2(x,y)*l_shadowmapscale.xy).r >= sc.z)\n"
+						"#define cascnear(z) float(texture2D(smap, sc.xy).r >= z)\n"
+					"#endif\n"
+					//FTESurf Patch 1918: a world receiver (lightmapped/transition/defaultwall) defines CASCADE_ZUNBIAS as
+					//r_shadows_bias - r_shadows_worldbias and gets that much of the cascade matrix's bias back (info.w is
+					//each cascade's 1/(2 x depth range)): the world casts its faces turned away from the sun, so it never
+					//meets itself, and the model bias let sun through concave seams
+					"#ifndef CASCADE_ZUNBIAS\n"
+						"#define CASCADE_ZUNBIAS 0.0\n"
+					"#endif\n"
+					"float CascadeShadowFilter(sampler2DShadow smap, vec4 cubeproj, vec3 wpos)\n"
+					"{\n"
+						"float sprev = -1.0, wprev = 0.0;\n"	//FTESurf Patch 1766: the cascade before, while blending into this one
+						"if (l_fakeshadowinfo[0].z < 0.5)\n"
+							"return ShadowmapFilter(smap, cubeproj);\n"
+						"for (int i = 0; i < FAKESHADOWS_SUNCELLS; i++)\n"
+						"{\n"
+							"vec4 cp = l_fakeshadowworld[i] * vec4(wpos, 1.0);\n"
+							"vec3 c = (cp.xyz/cp.w + vec3(1.0)) * 0.5;\n"
+							"float e = max(max(abs(c.x-0.5), abs(c.y-0.5)), abs(c.z-0.5));\n"
+							"c.z += CASCADE_ZUNBIAS * l_fakeshadowinfo[i].w;\n"
+							"if (e < 0.47 || (i == FAKESHADOWS_SUNCELLS-1 && e < 0.5))\n"
+							"{\n"
+								"vec3 sc = vec3(l_fakeshadowcell[i].xy + c.xy*l_fakeshadowcell[i].zw, c.z);\n"
+								"float s = (cascsamp(-1.0,-1.0) + cascsamp(-1.0,0.0) + cascsamp(-1.0,1.0) + cascsamp(0.0,-1.0) + cascsamp(0.0,0.0)"
+									" + cascsamp(0.0,1.0) + cascsamp(1.0,-1.0) + cascsamp(1.0,0.0) + cascsamp(1.0,1.0)) / 9.0;\n"
+								"if (i == FAKESHADOWS_SUNCELLS-1 && e > 0.35)\n"
+									"s = mix(s, 1.0, min(1.0, (e-0.35)/0.15));\n"
+								"#ifndef r_shadows_throwfade\n"
+									"#define r_shadows_throwfade 0.06\n"
+								"#endif\n"
+								"if (r_shadows_throwfade > 0.0 && l_fakeshadowinfo[i].y > 0.0)\n"	//FTESurf Patch 1765: y 0 = no fade (cascade maps)
+									"s = mix(1.0, s, cascnear(sc.z - r_shadows_throwfade*l_fakeshadowinfo[i].y));\n"
+								//FTESurf Patch 1766: the outer band of a cascade fades into the next one rather than switching at a
+								//line -- a thin caster (a pole, a plank) below the coarser cascade's texel otherwise vanished there
+								"if (sprev >= 0.0)\n"
+									"return mix(sprev, s, wprev)*0.5+0.5;\n"
+								"if (i < FAKESHADOWS_SUNCELLS-1 && e > 0.40)\n"
+								"{\n"
+									"sprev = s;\n"
+									"wprev = (e-0.40)/0.07;\n"
+									"continue;\n"
+								"}\n"
+								"return s*0.5+0.5;\n"
+							"}\n"
+						"}\n"
+						"if (sprev >= 0.0)\n"
+							"return sprev*0.5+0.5;\n"
+						"return 1.0;\n"
+					"}\n"
+				"#else\n"
+					"#define CascadeShadowFilter(smap,proj,wpos) ShadowmapFilter(smap,proj)\n"
+				"#endif\n"
 			"#endif\n"
 		,
 	NULL
@@ -2254,7 +2414,7 @@ static qboolean GLSlang_GenerateIncludes(struct glslparts_s *glsl, const char *s
 		if (!strncmp(incname, "cvar/", 5))
 		{
 			cvar_t *var = Cvar_Get(incname+5, "0", 0, "shader cvars");
-			if (var)
+			if (var && !(var->flags & CVAR_NOUNSAFEEXPAND))
 			{
 				var->flags |= CVAR_SHADERSYSTEM;
 				if (!GLSlang_GenerateIncludes(glsl, var->string, NULL, 0))
@@ -2828,6 +2988,7 @@ qboolean GLSlang_ValidateProgram(union programhandle_u *h, const char *name, qbo
 	return true;
 }
 
+qboolean glsl_nowait;	//FTESurf Patch 2821: asking for a shader's result waits for it; a failed one fails the link too
 union programhandle_u GLSlang_CreateProgram(program_t *prog, const char *name, int ver, const char **precompilerconstants, const char *vert, const char *cont, const char *eval, const char *geom, const char *frag, qboolean silent, vfsfile_t *blobfile)
 {
 	union programhandle_u ret;
@@ -2862,11 +3023,14 @@ union programhandle_u GLSlang_CreateProgram(program_t *prog, const char *name, i
 	cs = GLSlang_CreateShader(prog, name, ver, precompilerconstants, cont, GL_TESS_CONTROL_SHADER_ARB, silent);
 	es = GLSlang_CreateShader(prog, name, ver, precompilerconstants, eval, GL_TESS_EVALUATION_SHADER_ARB, silent);
 
-	fs = GLSlang_FinishShader(fs, name, GL_FRAGMENT_SHADER_ARB, &silent);
-	gs = GLSlang_FinishShader(gs, name, GL_GEOMETRY_SHADER_ARB, &silent);
-	vs = GLSlang_FinishShader(vs, name, GL_VERTEX_SHADER_ARB, &silent);
-	cs = GLSlang_FinishShader(cs, name, GL_TESS_CONTROL_SHADER_ARB, &silent);
-	es = GLSlang_FinishShader(es, name, GL_TESS_EVALUATION_SHADER_ARB, &silent);
+	if (!glsl_nowait)
+	{
+		fs = GLSlang_FinishShader(fs, name, GL_FRAGMENT_SHADER_ARB, &silent);
+		gs = GLSlang_FinishShader(gs, name, GL_GEOMETRY_SHADER_ARB, &silent);
+		vs = GLSlang_FinishShader(vs, name, GL_VERTEX_SHADER_ARB, &silent);
+		cs = GLSlang_FinishShader(cs, name, GL_TESS_CONTROL_SHADER_ARB, &silent);
+		es = GLSlang_FinishShader(es, name, GL_TESS_EVALUATION_SHADER_ARB, &silent);
+	}
 
 	if (!vs || !fs)
 		ret.glsl.handle = 0;
@@ -2974,6 +3138,13 @@ static qboolean GLSlang_LoadBlob(program_t *prog, unsigned int permu, vfsfile_t 
 */
 }
 
+void GLSlang_FreePermutation(struct programpermu_s *pp)
+{
+	qglDeleteProgramObject_(pp->h.glsl.handle);
+	BZ_Free(pp->parm);
+	Z_Free(pp);
+}
+
 static void GLSlang_DeleteProg(program_t *prog)
 {
 	unsigned int permu;
@@ -2987,14 +3158,11 @@ static void GLSlang_DeleteProg(program_t *prog)
 			if (pp == prog->permu[0] && permu)
 				continue;	//entry 0 (only) can get copied to avoid constant recompile failures (0 is always precompiled)
 
-			qglDeleteProgramObject_(pp->h.glsl.handle);
-			pp->h.glsl.handle = 0;
-
-			BZ_Free(pp->parm);
-			pp->parm = NULL;
-			pp->numparms = 0;
-
-			Z_Free(pp);
+			if (pp->raytemporal && pp->raytemporal != pp)
+				GLSlang_FreePermutation(pp->raytemporal);
+			if (pp->rayvariant && pp->rayvariant != pp)
+				GLSlang_FreePermutation(pp->rayvariant);
+			GLSlang_FreePermutation(pp);
 		}
 	}
 }
@@ -3027,12 +3195,46 @@ static void GLSlang_ProgAutoFields(program_t *prog, struct programpermu_s *pp, c
 	pp->parm = NULL;
 
 	pp->factorsuniform = qglGetUniformLocationARB(pp->h.glsl.handle, "factors");
+	pp->tintuniform = qglGetUniformLocationARB(pp->h.glsl.handle, "m_tints");	//P2760
+	if (pp->tintuniform == -1)
+		pp->tintuniform = qglGetUniformLocationARB(pp->h.glsl.handle, "m_tints[0]");
+	memset(pp->tintval, 0, sizeof(pp->tintval));
+	pp->instuniform[0] = qglGetUniformLocationARB(pp->h.glsl.handle, "s_instdata");	//FTESurf Patch 831
+	pp->instuniform[1] = qglGetUniformLocationARB(pp->h.glsl.handle, "s_instvc");
+	pp->instuniform[2] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_instbase");
+	pp->lampuniform[0] = qglGetUniformLocationARB(pp->h.glsl.handle, "s_lamptable");	//FTESurf Patch 2166
+	pp->lampuniform[1] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lampcount");
+	pp->lampuniform[2] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lampidx");
+	if (pp->lampuniform[2] == -1)
+		pp->lampuniform[2] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lampidx[0]");
+	pp->lampuniform[3] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_instlampbase");
+	pp->lampuniform[4] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lampfill");	//FTESurf Patch 2171
+	pp->lampuniform[5] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lampfillbox");	//FTESurf Patch 2180
+	if (pp->lampuniform[5] == -1)
+		pp->lampuniform[5] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lampfillbox[0]");
+	pp->lampuniform[6] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_fillidx");	//FTESurf Patch 2763
+	if (pp->lampuniform[6] == -1)
+		pp->lampuniform[6] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_fillidx[0]");
+	//FTESurf Patch 1262: only a program whose arguments ask for the alpha test (vmt/detail always does) turns its
+	//output alpha into coverage; a driver may report an unused uniform as active
+	pp->a2cuniform = (prog && prog->name && (strstr(prog->name, "#MASKLT") || !strncmp(prog->name, "vmt/detail", 10))) ?
+		qglGetUniformLocationARB(pp->h.glsl.handle, "e_alphacoverage") : -1;
+	pp->a2cval = -1;
+	pp->lmsizeuniform = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lmsize");	//FTESurf Patch 1275
+	pp->lmsizew = pp->lmsizeh = 0;
+	pp->linuniform = qglGetUniformLocationARB(pp->h.glsl.handle, "e_linearout");	//FTESurf Patch 1814
+	pp->linval = -1;
 
 	for (i = 0; shader_unif_names[i].name; i++)
 	{
 		uniformloc = qglGetUniformLocationARB(pp->h.glsl.handle, shader_unif_names[i].name);
 		if (uniformloc >= 0)
 		{
+			//FTESurf Patch 2362: drivers may resolve both adjacent array spellings.
+			//Keep both lookups, but only one upload for the same value at the same location.
+			if (pp->numparms && pp->parm[pp->numparms-1].handle == (unsigned int)uniformloc &&
+				pp->parm[pp->numparms-1].type == shader_unif_names[i].ptype)
+				continue;
 			if (pp->numparms >= maxparms)
 			{
 				maxparms = pp->numparms?pp->numparms * 2:8;
@@ -3078,7 +3280,7 @@ static void GLSlang_ProgAutoFields(program_t *prog, struct programpermu_s *pp, c
 		}
 		else
 		{
-			cvar_t *ref = Cvar_FindVar(cvarnames[i]);
+			cvar_t *ref = Shader_FindCvar(cvarnames[i]);
 			if (!ref)
 				continue;	//shouldn't happen...
 
@@ -3097,6 +3299,14 @@ static void GLSlang_ProgAutoFields(program_t *prog, struct programpermu_s *pp, c
 				pp->numparms++;
 			}
 		}
+	}
+
+	if (prog && prog->raymaterial)
+	{
+		// Combined texture units, outside the material, lamp and instancing slots.
+		qglUniform1iARB(qglGetUniformLocationARB(pp->h.glsl.handle, "s_tree"), SHADER_TMU_MAX);
+		qglUniform1iARB(qglGetUniformLocationARB(pp->h.glsl.handle, "s_albedo"), SHADER_TMU_MAX+1);
+		qglUniform1iARB(qglGetUniformLocationARB(pp->h.glsl.handle, "s_baked"), SHADER_TMU_MAX+2);
 	}
 
 	//now scan/set texture uniforms
@@ -3294,6 +3504,9 @@ void GL_ForgetPointers(void)
 	qglBindRenderbufferEXT		= NULL;
 	qglRenderbufferStorageEXT	= NULL;
 	qglFramebufferTexture2DEXT	= NULL;
+	qglBlitFramebufferEXT		= NULL;
+	qglRenderbufferStorageMultisampleEXT = NULL;
+	qglCopyImageSubData			= NULL;	//FTESurf Patch 1885
 #endif
 
 	//no GL_EXT_stencil_two_side
@@ -3413,11 +3626,19 @@ void GL_ForgetPointers(void)
 	qglBeginQueryARB		= NULL;
 	qglEndQueryARB			= NULL;
 	qglGetQueryObjectuivARB	= NULL;
+	qglQueryCounter			= NULL;	//FTESurf Patch 782
+	qglGetQueryObjectui64v	= NULL;
+	qglGetInteger64v		= NULL;
+	GLBudget_Reset();
+	GL_PipelineHud_Reset();	//FTESurf Patch 2197: its queries and fences went with the context
 
 	qglGenVertexArrays = NULL;
 	qglBindVertexArray = NULL;
 
 	qglDrawBuffers = NULL;
+#ifndef GL_STATIC
+	qglBlendFuncSeparate = NULL;
+#endif
 
 	qglLoadMatrixf = NULL;
 	qglPolygonMode = NULL;
@@ -3426,6 +3647,43 @@ void GL_ForgetPointers(void)
 
 	memset(&sh_config, 0, sizeof(sh_config));
 	memset(&gl_config, 0, sizeof(gl_config));
+}
+
+/*FTESurf Patch 2726: OpenGL only names its chip. Empty unless the name says which kind it is: a discrete card called
+  integrated would start on lower settings for nothing.*/
+static const char *GL_GPUKind(const char *name)
+{
+	static const char *soft[] = {"llvmpipe", "softpipe", "swrast", "SwiftShader", "GDI Generic", "Microsoft Basic Render"};
+	const char *s;
+	size_t i;
+
+	if (!name)
+		return "";
+	for (i = 0; i < countof(soft); i++)
+		if (Q_strcasestr(name, soft[i]))
+			return "software";
+	if (Q_strcasestr(name, "NVIDIA") || Q_strcasestr(name, "GeForce") || Q_strcasestr(name, "Quadro"))
+		return "discrete";
+	if (Q_strcasestr(name, "Intel"))
+	{	//the cards are Arc A770, B580; the ones in a processor Arc Graphics, Arc 140V, Iris, UHD, HD
+		for (s = Q_strcasestr(name, "Arc"); s && *s; s++)
+			if (*s == ' ' && (s[1] == 'A' || s[1] == 'B') && s[2] >= '0' && s[2] <= '9')
+				return "discrete";
+		return "integrated";
+	}
+	if (Q_strcasestr(name, "AMD Custom GPU"))
+		return "integrated";	//Steam Deck
+	if (Q_strcasestr(name, "Radeon"))
+	{
+		if (Q_strcasestr(name, "Radeon RX") || Q_strcasestr(name, "(TM) RX") || Q_strcasestr(name, "Radeon Pro") || Q_strcasestr(name, "FirePro"))
+			return "discrete";
+		if (Q_strcasestr(name, "Graphics"))
+			return "integrated";	//Radeon Graphics, Vega 8 Graphics, R5 Graphics
+		for (s = name; *s; s++)	//Radeon 780M; the laptop cards are RX 6800M
+			if (s[0] == ' ' && s[1] >= '1' && s[1] <= '9' && s[2] >= '0' && s[2] <= '9' && s[3] >= '0' && s[3] <= '9' && s[4] == 'M')
+				return "integrated";
+	}
+	return "";
 }
 
 //the vid routines have initialised a window, and now they are giving us a reference to some of of GetProcAddress to get pointers to the funcs.
@@ -3501,6 +3759,13 @@ qboolean GL_Init(rendererstate_t *info, void *(*getglfunction) (char *name))
 	qglDisableClientState	= (void *)getglcore("glDisableClientState");
 
 	qglMultiDrawElements	= (void *)getglext("glMultiDrawElements");	//since gl2
+	//FTESurf Patch 831: instanced props. Both since gl3.1, else the ARB extensions.
+	qglDrawElementsInstanced = (void *)getglext("glDrawElementsInstanced");
+	if (!qglDrawElementsInstanced)
+		qglDrawElementsInstanced = (void *)getglext("glDrawElementsInstancedARB");
+	qglTexBuffer = (void *)getglext("glTexBuffer");
+	if (!qglTexBuffer)
+		qglTexBuffer = (void *)getglext("glTexBufferARB");
 
 
 	qglGetTexEnviv		= (void *)getglext("glGetTexEnviv");
@@ -3528,6 +3793,7 @@ qboolean GL_Init(rendererstate_t *info, void *(*getglfunction) (char *name))
 	Con_SafePrintf ("GL_VENDOR: %s\n", gl_vendor);
 	gl_renderer = qglGetString (GL_RENDERER);
 	Con_SafePrintf ("GL_RENDERER: %s\n", gl_renderer);
+	Cvar_ForceSet(&vid_gpu_kind, GL_GPUKind(gl_renderer));	//FTESurf Patch 2726
 
 	gl_version = qglGetString (GL_VERSION);
 	Con_SafePrintf ("GL_VERSION: %s\n", gl_version);
@@ -3607,6 +3873,12 @@ qboolean GL_Init(rendererstate_t *info, void *(*getglfunction) (char *name))
 		qglDrawBuffers = (void *)getglext("glDrawBuffers");
 	else
 		qglDrawBuffers = NULL;
+#ifndef GL_STATIC
+	if (gl_config.gles ? gl_config.glversion >= 2 : gl_config.glversion >= 1.4)
+		qglBlendFuncSeparate = (void *)getglext("glBlendFuncSeparate");
+	else
+		qglBlendFuncSeparate = NULL;
+#endif
 
 	if (gl_config.gles && gl_config.glversion >= 2)
 	{

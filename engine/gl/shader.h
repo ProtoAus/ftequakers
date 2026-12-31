@@ -244,6 +244,9 @@ typedef struct shaderpass_s {
 		TC_GEN_SKYBOX,
 		TC_GEN_WOBBLESKY,
 		TC_GEN_REFLECT,
+		//nettest: GoldSrc's studio "chrome" mapping.  Not the same thing as
+		//TC_GEN_ENVIRONMENT and it has to be its own mode - see tcgen_chrome.
+		TC_GEN_CHROME,
 
 		TC_GEN_UNSPECIFIED
 	} tcgen;
@@ -304,6 +307,8 @@ typedef struct shaderpass_s {
 		T_GEN_GBUFFER5,		//one of the gbuffer images (deferred lighting).
 		T_GEN_GBUFFER6,		//one of the gbuffer images (deferred lighting).
 		T_GEN_GBUFFER7,		//one of the gbuffer images (deferred lighting).
+		T_GEN_CURRENTDEPTH,	//FTESurf Patch 1020: the current framebuffer's depth, copied once per top-level view (appended: no value moves)
+		T_GEN_REFLECTIONDEPTH,	//FTESurf Patch 1475: the main view's reflection depth, r_captureparallax (appended)
 	} texgen;
 
 	enum {
@@ -340,11 +345,38 @@ typedef struct shaderpass_s {
 #endif
 } shaderpass_t;
 
+// FTESurf Patch 2764: the pass gives every vertex the same colour (no vertex colour, normal or position is read).
+fte_inlinestatic qboolean Shader_PassOneColour(const shaderpass_t *pass)
+{
+	switch (pass->rgbgen)
+	{
+	case RGB_GEN_IDENTITY:
+	case RGB_GEN_IDENTITY_LIGHTING:
+	case RGB_GEN_IDENTITY_OVERBRIGHT:
+	case RGB_GEN_CONST:
+	case RGB_GEN_ENTITY:
+	case RGB_GEN_ONE_MINUS_ENTITY:
+	case RGB_GEN_WAVE:
+		return pass->alphagen == ALPHA_GEN_IDENTITY || pass->alphagen == ALPHA_GEN_CONST ||
+			pass->alphagen == ALPHA_GEN_ENTITY || pass->alphagen == ALPHA_GEN_WAVE;
+	default:
+		return false;
+	}
+}
+
 typedef struct
 {
 	texid_t			farbox_textures[6];
 	texid_t			nearbox_textures[6];
+	//ftesurf (P181): Source packs the four side faces of a skybox as HALF-HEIGHT
+	//images and puts the missing half back with "$basetexturetransform ... scale
+	//1 2", which pushes the image into the top half of the square face and lets
+	//CLAMPT smear its last row down over the rest.  We honour that here rather
+	//than in the image loader because the file is a perfectly ordinary 512x256
+	//texture -- nothing about it says it is half a face.  1 means "no transform".
+	float			farbox_tscale[6];
 } skydome_t;
+const skydome_t *R_StaticSkybox(void);
 
 enum{
 	#define PERMUTATION_GENERIC	0
@@ -379,7 +411,11 @@ enum{
 
 	#define PERMUTATION_VC				(1u<<PERMUTATION_BIT_VC)
 	PERMUTATION_BIT_VC,					//nettest: baked static-prop per-vertex colour multiplier (RGBPROPLIGHT)
+	#define PERMUTATION_INSTANCED		(1u<<PERMUTATION_BIT_INSTANCED)
+	PERMUTATION_BIT_INSTANCED,			//FTESurf Patch 831: one draw for a run of identical props, each prop's data from s_instdata
 
+	#define PERMUTATION_FAKESHADOWS (1u<<PERMUTATION_BIT_FAKESHADOWS)
+	PERMUTATION_BIT_FAKESHADOWS,			//GL receiver only; do not change the existing warm-list bit assignments
 	PERMUTATION_BIT_MAX
 };
 #define PERMUTATIONS				(1u<<PERMUTATION_BIT_MAX)
@@ -447,6 +483,8 @@ typedef struct {
 		SP_E_L_DIR, /*these light values are non-dynamic light as in classic quake*/
 		SP_E_L_MUL,
 		SP_E_L_AMBIENT,
+		SP_E_L_AMBIENTCUBE,	//FTESurf Patch 268 C: vec3[6], Source's six-face ambient cube (entity_t::light_cube), world axes. GL only.
+		SP_E_SRCLIGHT,		//FTESurf Patch 1919: vec4[SRCLIGHT_VEC4S], Source's lighting state (entity_t::srclight), exposed. GL only.
 		SP_E_EYEPOS, /*viewer's eyepos, in model space*/
 		SP_V_EYEPOS, /*viewer's eyepos, in world space*/
 		SP_W_FOG,
@@ -463,6 +501,17 @@ typedef struct {
 		SP_M_INVVIEWPROJECTION,
 		SP_M_INVMODELVIEWPROJECTION,
 		SP_M_INVMODELVIEW,
+		SP_M_CAPTUREFIX,	//FTESurf Patch 1245: this view's clip space to a reused capture's (identity when fresh)
+		SP_M_CAPTUREFIXREFL,	//FTESurf Patch 1474: the same for the reflection, which may be a frame apart
+		SP_M_CAPTURESHIFT,		//FTESurf Patch 1475: the eye's travel since the reused refraction rendered, in its clip space (0 fresh)
+		SP_M_CAPTURESHIFTREFL,	//and since the reused reflection did
+		SP_M_CAPTUREDEPTHREFL,	//the inverse of the projection the reflection rendered with (oblique), to read its depth
+		SP_M_TAAREPROJ,			//FTESurf Patch 2183: r_taa's unjittered clip space to last frame's
+		SP_E_TAAPARAMS,			//FTESurf Patch 2183: r_taa's x new-frame weight, y viewmodel depth limit
+		SP_M_TAAREPROJFAR,		//FTESurf Patch 2183: the same for a point infinitely far away (the cameras' turn only)
+		SP_M_SPEEDBLUR,			//FTESurf Patch 2276: r_speedblur's clip space to the camera moved back by half the streak
+		SP_E_SPEEDBLUR,			//FTESurf Patch 2276: r_speedblur's x strength, y longest half-streak (pixels), z viewmodel depth limit, w most samples
+		SP_E_LATEWARP,			//FTESurf Patch 2278: r_latewarp's composite, x the viewmodel depth limit (0: hold nothing)
 
 		SP_RENDERTEXTURESCALE,	/*multiplier for currentrender->texcoord*/
 		SP_SOURCESIZE,			/*size of $sourcecolour*/
@@ -472,14 +521,21 @@ typedef struct {
 		SP_LIGHTRADIUS, /*these light values are realtime lighting*/
 		SP_LIGHTCOLOUR,
 		SP_LIGHTCOLOURSCALE,
+		SP_LIGHTSOURCEATTN,		//FTESurf Patch 2189: a Strata light's Source falloff (c, l, q, 4/r)
+		SP_SOURCEGROUPCOUNT,
+		SP_SOURCEGROUPPOS,
+		SP_SOURCEGROUPRGB,
+		SP_SOURCEGROUPATTN,		//FTESurf Patch 2189: each grouped light's Source falloff
 		SP_LIGHTPOSITION,
 		SP_LIGHTDIRECTION,
 		SP_LIGHTSCREEN,
 		SP_LIGHTCUBEMATRIX,
 		SP_LIGHTSHADOWMAPPROJ,
 		SP_LIGHTSHADOWMAPSCALE,
+		SP_LIGHTCUBEWORLD,		//FTESurf Patch 1732: the light's projection alone (world space), for INSTANCED props whose model matrix is per instance
 		SP_FAKESHADOWMATRIX,	//nettest P110: mat4[N] - per-atlas-slot ortho proj*view for the multi-direction fake shadow. Composed with the model matrix at upload, exactly like SP_LIGHTCUBEMATRIX.
 		SP_FAKESHADOWCELL,		//nettest P110: vec4[N] - atlas cell remap per slot (xy = cell origin in GL bottom-origin UV, zw = cell scale).
+		SP_FAKESHADOWWORLD,		//FTESurf Patch 1762: mat4[N] - SP_FAKESHADOWMATRIX without the model matrix (world-space positions; the vmt receivers' cascades)
 		SP_FAKESHADOWINFO,		//nettest: vec4[N] - per-slot metadata for the PERSPECTIVE lamp cells. x = sun-suppression factor (how much a sun-visible receiver washes this lamp's shadow out; 0 on unbaked maps = feature inert). yzw reserved.
 
 		//things that are set immediatly
@@ -507,6 +563,7 @@ typedef struct {
 	unsigned int handle;
 } shaderprogparm_t;
 
+#define MATERIAL_TINT_COUNT 3	//P2760: vec4s of tint values, shader_t::tints
 struct programpermu_s
 {
 #if defined(GLQUAKE) || defined(D3DQUAKE)
@@ -540,7 +597,17 @@ struct programpermu_s
 	} h;
 #endif
 #ifdef GLQUAKE
+	struct programpermu_s *rayvariant, *raytemporal;	// lazy GL material variants, self on failure
 	int factorsuniform;
+	int instuniform[3];	//FTESurf Patch 831: s_instdata, s_instvc, e_instbase
+	int lampuniform[7];	//FTESurf Patch 2166: s_lamptable, e_lampcount, e_lampidx, e_instlampbase; 2171: e_lampfill; 2180: e_lampfillbox; 2763: e_fillidx (gl_backend.c GLBE_BindLamps)
+	int a2cuniform;		//FTESurf Patch 1262: e_alphacoverage, for an alpha-testing program (GLSlang_ProgAutoFields)
+	int a2cval;			//the value last written to it, -1 none
+	int lmsizeuniform;	//FTESurf Patch 1275: e_lmsize, the batch's lightmap page (w, h, 1/w, 1/h)
+	int lmsizew, lmsizeh;	//the size last written to it, 0 none
+	int tintuniform;	//P2760: m_tints, a shared program's tint values (Shader_ShareTints)
+	float tintval[MATERIAL_TINT_COUNT*4];	//the values last written to it (a new program's are 0)
+	int linuniform, linval;	//FTESurf Patch 1814: e_linearout and the value last written to it (-1 none)
 #endif
 	unsigned int permutation;
 	unsigned int attrmask;
@@ -557,8 +624,12 @@ typedef struct programshared_s
 	unsigned explicitsyms:1;	//avoid defining symbol names that'll conflict with other glsl (any fte-specific names must have an fte_ prefix)
 	unsigned tess:1;			//has a tessellation control+evaluation shader
 	unsigned geom:1;			//has a geometry shader
+	unsigned raymaterial:1;	// Source shader with a replaceable environment lookup
 	unsigned rayquery:1;		//needs a top-level acceleration structure.
+	unsigned materialquery:1;	// P2674: also binds static hit records and material textures at set 1
 	unsigned warned:1;			//one of the permutations of this shader has already been warned about. don't warn about all of them because that's potentially spammy.
+	unsigned stockglsldepth:1;	// actual engine-embedded, unmodified GL depthonly program; refreshed on reload
+	unsigned stockvkprogram:1;	// loaded from the engine's embedded Vulkan program table
 	unsigned short numsamplers;	//shader system can strip any passes above this
 	unsigned int defaulttextures;	//diffuse etc
 
@@ -568,6 +639,7 @@ typedef struct programshared_s
 	int shaderver;				//glsl version
 	char *preshade;		//general prefixed #defines
 	char *shadertext;		//the glsl text
+	signed char haslamps;	//FTESurf Patch 2166: 0 not yet known, 1 its non-BUMP permutations sum lamps, -1 none
 	unsigned char failed[(PERMUTATIONS+7)/8];		//so we don't try recompiling endlessly
 	struct programpermu_s *permu[PERMUTATIONS];	//set once compiled.
 
@@ -577,6 +649,14 @@ typedef struct programshared_s
 	qVkPipelineLayout layout;	//all permutations share the same layout. I'm too lazy not to.
 	qVkDescriptorSetLayout desclayout;
 	struct pipeline_s *pipelines;
+	qboolean sourcecutoutcoverage;	// blob supports A2C and this material has an active cutout
+	qboolean sourcelinearblend;	// blob can remap straight alpha for display-space blending
+	qboolean vktints;	//P2760: blob takes a shared program's tints (sys/source_tints.h), pushed with every draw
+	struct programshared_s *sunvariant;	//FTESurf Patch 2940: VKBE_SourceSunVariant's answer, NULL for none, while
+	unsigned int sunvariantepoch;	//this is shader_genericepoch
+	unsigned int sunfacts;	//what its name says to the live sun (VKBE_SunNameFacts), 0 while it has not been read
+	float sunmask;
+	unsigned int drawfacts;	//FTESurf Patch 2951: what its name says to every draw (VKBE_DrawFacts), 0 while it has not been read
 #endif
 } program_t;
 
@@ -716,6 +796,17 @@ struct shader_s
 #define MATERIAL_FACTOR_COUNT 5
 	vec4_t factors[MATERIAL_FACTOR_COUNT];
 
+	qboolean wireframe;	//FTESurf Patch 780: `fte_wireframe` -- GL draws the triangles as lines (Source's Wireframe). flags has no bit left.
+	qboolean reflectnoents;	//FTESurf Patch 868: `fte_reflectnoentities` -- Source water with no $reflectentities: its reflection draws only the world. Appended: plugins read shader_t by offset.
+	qboolean materialnofog;	//Authored policy; keep the shared prefix and full flag word unchanged.
+	float depthpush;		//FTESurf Patch 1251: `depthpush N` -- N depth steps away from the eye, negative toward it (BE_PolyOffset). Appended.
+	float decalsize[2];		//FTESurf Patch 1721: `decalsize W H` -- a Source decal material's world size (texture x $decalscale). Appended.
+	float waterlodend;		//FTESurf Patch 1729: `fte_waterlod <start> <end>` (stored max(start,end)) or `fte_waterlod map` (-1: r_cheapwaterstart/end); 0 none. GLBE_WaterLodCheap. Appended.
+	qboolean nonameguess;	//FTESurf Patch 1779: `fte_nonameguess` -- the material names every texture it uses: R_BuildDefaultTexnums does not look for <name>_luma/_glow. Appended.
+	unsigned int fillgood, fillbad;	//FTESurf Patch 2171: the main view whose world draws of it summed Strata's specular-only lights / did not (GLBE_FillWorldSkip). Appended.
+	vec4_t tints[MATERIAL_TINT_COUNT];	//P2760: the material's own numbers for a program shared with other tints (Shader_ShareTints): colour + reflection contrast, reflection tint, reflection saturation. Appended.
+	unsigned int tintbits;	//P2760: which of the four are set. Appended.
+
 	//arranged as a series of vec4s
 /*	struct
 	{
@@ -752,6 +843,7 @@ extern int be_maxpasses;
 
 
 char *Shader_GetShaderBody(shader_t *s, char *fname, size_t fnamesize);
+cvar_t *Shader_FindCvar(const char *name);
 void R_UnloadShader(shader_t *shader);
 int R_GetShaderSizes(shader_t *shader, int *width, int *height, qboolean blocktillloaded);
 shader_t *R_RegisterPic (const char *name, const char *subdirs);
@@ -768,6 +860,7 @@ void R_RemapShader(const char *sourcename, const char *destname, float timeoffse
 
 void Shader_TouchTexnums(texnums_t *t);
 void Shader_TouchTextures(void);
+float Shader_ReflectStrength(const shader_t *shader);	//P2760
 
 cin_t *R_ShaderGetCinematic(shader_t *s);
 cin_t *R_ShaderFindCinematic(const char *name);
@@ -787,6 +880,11 @@ void Shader_PolygonShader		(struct shaderparsestate_s *ps, const char *shortname
 
 void Shader_ResetRemaps(void);	//called on map changes to reset remapped shaders.
 void Shader_DoReload(void);		//called when the shader system dies.
+//nettest Patch 141: set this to a literal right before calling Shader_DoReload,
+//so its timing print can say which of the six call sites paid the cost.
+extern const char *shader_reload_why;
+//nettest Patch 141: likewise, but for whoever RAISED the flag.
+extern const char *shader_needreload_why;
 void Shader_Shutdown (void);
 qboolean Shader_Init (void);
 void Shader_NeedReload(qboolean rescanfs);
@@ -797,7 +895,14 @@ void Shader_ShaderList_f(void);
 
 program_t *Shader_FindGeneric(char *name, int qrtype);
 struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p);
+#ifdef GLQUAKE
+void GLR_InitRayHistoryAPI(void *(*getproc)(char *name));
+const char *GLR_MaterialRayLibrary(void);
+qboolean GLR_RayHistoryActive(void);
+struct programpermu_s *Shader_RayPermutation(program_t *prog, struct programpermu_s *base, const char *library, qboolean temporal);
+#endif
 void Shader_ReleaseGeneric(program_t *prog);
+extern unsigned int shader_genericepoch;	//FTESurf Patch 2940: goes up when the shared programs are all freed; never 0
 
 image_t *Mod_CubemapForOrigin(model_t *wmodel, vec3_t org);
 mfog_t *Mod_FogForOrigin(model_t *wmodel, vec3_t org);
@@ -816,6 +921,13 @@ mfog_t *Mod_FogForOrigin(model_t *wmodel, vec3_t org);
 #define BEF_FORCECOLOURMOD		(1u<<8) //q3 shaders default to 'rgbgen identity', and ignore ent colours. this forces ent colours to be considered
 #define BEF_LINES				(1u<<9)	//draw line pairs instead of triangles.
 #define BEF_FORCETWOSIDED		(1u<<10) //more evilness.s
+#define BEF_SKYDEPTH			(1u<<11) //FTESurf Patch 768: GL_SkyForceDepth's mask, pushed away from the eye (r_sky_forcedepth_push)
+#define BEF_UNDERBLEND			(1u<<12) //FTESurf Patch 847: a scene poly sorted before SHADER_SORT_BLEND (DRAWFLAG_UNDERBLEND)
+#define BEF_DECALDEPTH			(1u<<13) //FTESurf Patch 1218: a map's static decal: two depth steps when its shader has no polygonoffset
+#define BEF_DISPLACEMENT		(1u<<14) //FTESurf Patch 2303: a world batch of displacement surfaces (SURF_DISPLACEMENT); a tag, no render state
+#define BEF_PARTICLE			(1u<<15) //FTESurf Patch 2325: a particle batch (p_script.c's scene tris), for r_wireframe_particles; a tag, no render state
+#define BEF_FRESHCOPY			(1u<<17) //FTESurf Patch 2856: a world or brush Refract pane that takes a new screen copy (r_blendtree.h)
+#define BEF_VIEWMODEL			(1u<<16) //FTESurf Patch 2471: a first-person scene poly (DRAWFLAG_VIEWMODEL); BE_GenPolyBatches draws it last, as a viewmodel
 //#define	BEFF_POLYHASNORMALS		(1u<<31) //false flag - for cl_scenetries and not actually used by the backend.
 
 typedef struct
@@ -875,6 +987,7 @@ typedef struct
 	qboolean showbatches;	//print batches... cleared at end of video frame.
 } sh_config_t;
 extern sh_config_t sh_config;
+qboolean Shader_2DPicPremul(void);	//FTESurf Patch 1739
 #endif
 
 enum
@@ -935,6 +1048,7 @@ void GLBE_Init(void);
 void GLBE_Shutdown(void);
 void GLBE_SelectMode(backendmode_t mode);
 void GLBE_DrawMesh_List(shader_t *shader, int nummeshes, mesh_t **mesh, vbo_t *vbo, texnums_t *texnums, unsigned int beflags);
+qboolean GLBE_CascadeDepthRun(const shader_t *first, const shader_t *next, const vbo_t *vbo, unsigned int flags);
 void GLBE_DrawMesh_Single(shader_t *shader, mesh_t *meshchain, vbo_t *vbo, unsigned int beflags);
 void GLBE_SubmitBatch(batch_t *batch);
 batch_t *GLBE_GetTempBatch(void);
@@ -943,6 +1057,11 @@ void GLBE_ClearVBO(vbo_t *vbo, qboolean dataonly);
 void GLBE_UpdateLightmaps(void);
 void GLBE_DrawWorld (batch_t **worldbatches);
 qboolean GLBE_LightCullModel(vec3_t org, model_t *model);
+#ifdef RTLIGHTS
+const float *GLBE_FillWorldBox(void);	//FTESurf Patch 2762: no GL in these three
+void GLBE_FillEntBox(const entity_t *e, float *b);
+float GLBE_BoxDist2(const float *b, const vec3_t p);
+#endif
 void GLBE_SelectEntity(entity_t *ent);
 qboolean GLBE_SelectDLight(dlight_t *dl, vec3_t colour, vec3_t axis[3], unsigned int lmode);
 void GLBE_Scissor(srect_t *rect);
@@ -957,10 +1076,23 @@ void GLBE_VBO_Destroy(vboarray_t *vearray, void *mem);
 void GLBE_FBO_Sources(texid_t sourcecolour, texid_t sourcedepth);
 int GLBE_FBO_Push(fbostate_t *state);
 void GLBE_FBO_Pop(int oldfbo);
+void GLBE_FBO_SetWindow(fbostate_t *state, qboolean coverage);	//FTESurf Patch 1914
 void GLBE_FBO_Destroy(fbostate_t *state);
 int GLBE_FBO_Update(fbostate_t *state, unsigned int enables, texid_t *destcol, int colourbuffers, texid_t destdepth, int width, int height, int layer);
+int GLBE_SceneMSAA_Samples(void);	//FTESurf Patch 1260
+void GLBE_SceneMSAA_Begin(texid_t col, texid_t depth, int key);
+void GLBE_SceneMSAA_End(void);
+#ifndef GL_STATIC
+qboolean GLBE_SceneMSAA_ReadBegin(int x, int y, int w, int h, qboolean depth);
+void GLBE_SceneMSAA_ReadEnd(void);
+#else
+#define GLBE_SceneMSAA_ReadBegin(x,y,w,h,d) false
+#define GLBE_SceneMSAA_ReadEnd()
+#endif
 
 qboolean GLBE_BeginShadowMap(int id, int w, int h, uploadfmt_t encoding, int *restorefbo);
+qboolean GLBE_BeginShadowMapEx(int id, int w, int h, uploadfmt_t encoding, int *restorefbo, qboolean clear);	//FTESurf Patch 1883
+void GLBE_ClearShadowCell(int x, int y, int w, int h);	//FTESurf Patch 1883: GL bottom-origin pixels of the bound shadow map
 void GLBE_EndShadowMap(int restorefbo);
 void GLBE_SetupForShadowMap(dlight_t *dl, int texwidth, int texheight, float shadowscale);
 
@@ -971,6 +1103,8 @@ void GLBE_SetupForShadowMap(dlight_t *dl, int texwidth, int texheight, float sha
 //quarter-size cells).  The engine clamp and the shader's FAKESHADOWS_COUNT both derive from this, so they
 //cannot disagree about how many cells exist.
 #define MAX_FAKESHADOW_SLOTS 16	/*renderer-internal (NOT plugin abi): atlas cells, glsl uniform/varying arrays scale with this*/
+void GLBE_ClearFakeShadowLive(void);	//FTESurf Patch 1762
+extern float r_shadow_orthodepth;	//FTESurf Patch 1762
 void GLBE_SetFakeShadowCount(int count);						//0/1 = legacy single path
 void GLBE_CaptureFakeShadowSlot(int slot, const vec4_t cell);	//snapshot the CURRENT lightprojmatrix (set by GLBE_SelectDLight) as this slot's consumption matrix
 void GLBE_CaptureFakeShadowSlotMatrix(int slot, const float *matrix, const vec4_t cell);	//nettest Phase-1: snapshot an EXPLICIT matrix (proj*m_view actually rendered) -- for PERSPECTIVE prop cells where GLBE_SelectDLight's spot matrix would mismatch the face-4 render convention
@@ -978,6 +1112,19 @@ void GLBE_ClearFakeShadowSlot(int slot, const vec4_t cell);		//neutral matrix: p
 void GLBE_SetFakeShadowSlotInfo(int slot, const vec4_t info);	//nettest: per-slot metadata (l_fakeshadowinfo) -- x = sun-suppression factor for perspective lamp cells
 texid_t GLBE_GetFakeShadowAtlasTexture(void);					//nettest: the atlas depth texture (r_shadows_propshadows_showatlas debug view)
 void GLBE_FlushProjection(void);								//P114b: invalidate the cached render projection so the next per-cell depth pass re-reads r_refdef.m_projection_std
+typedef struct
+{	//FTESurf Patch 1880: the receivers' sun-cascade slot state, kept with the atlas it was drawn into (gl_shadow.c: the 3D sky room's)
+	float matrix[MAX_FAKESHADOW_SLOTS][16];
+	vec4_t cell[MAX_FAKESHADOW_SLOTS];
+	vec4_t info[MAX_FAKESHADOW_SLOTS];
+	int count;
+} fakeshadowstate_t;
+void GLBE_SaveFakeShadowState(fakeshadowstate_t *st);
+void GLBE_RestoreFakeShadowState(const fakeshadowstate_t *st, int atlas);
+qboolean GLBE_ShadowAtlasKept(int id, int w, int h, uploadfmt_t encoding);
+void GLBE_UseShadowAtlas(int id);
+qboolean GLBE_CanCopyShadow(void);	//FTESurf Patch 1885
+qboolean GLBE_CopyShadowRect(int srcid, int sx, int sy, int dstid, int dx, int dy, int w, int h);	//FTESurf Patch 1885
 
 qboolean GLVID_ApplyGammaRamps (unsigned int size, unsigned short *ramps);	//called when gamma ramps need to be reapplied
 qboolean GLVID_Init (rendererstate_t *info, unsigned char *palette);		//the platform-specific function to init gl state
@@ -1102,10 +1249,14 @@ void Sh_PreGenerateLights(void);
 //Draws lights, called from the backend
 void Sh_DrawLights(qbyte *vis);
 void Sh_GenerateFakeShadows(void);
+void Sh_NestedViewDone(void);	//FTESurf Patch 2145: the main view's sun cascades again after a portal's view
 int Sh_FakeShadowFilter(int visedictindex);	//nettest P110: 1 = this visedict casts into the atlas cell currently being rendered. Always 1 outside the fake-shadow pass.
-#ifdef RTLIGHTS
 void Sh_CheckSettings(void);
-#endif
+qboolean Sh_CanFakeShadows(void);
+void Sh_SunThrowDirection(vec3_t out);	//FTESurf Patch 2470: the sun cascades' throw (GL and Vulkan)
+float Sh_SunCascadeOuter(void);	//FTESurf Patch 2470: their reach (the outermost cascade's radius)
+qboolean Sh_SunSealed(void);	//FTESurf Patch 3037: a cascade map without a sky face, where nothing casts a sun shadow
+void Sh_ShadowModeChanged(cvar_t *var);
 void SH_FreeShadowMesh(struct shadowmesh_s *sm);
 //frees all memory
 void Sh_Shutdown(void);

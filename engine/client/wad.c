@@ -379,8 +379,8 @@ void W_ApplyGamma (qbyte *data, int len, int skipalpha)
 	}
 }
 */
-qbyte *W_ConvertWAD3Texture(miptex_t *tex, size_t lumpsize, int *width, int *height, uploadfmt_t *format)	//returns rgba
-{	
+qbyte *W_ConvertWAD3Texture(miptex_t *tex, size_t lumpsize, int *width, int *height, uploadfmt_t *format, qboolean asdecal)	//returns rgba
+{
 	qbyte *in, *data, *out, *pal;
 	int d, p;
 
@@ -419,11 +419,29 @@ qbyte *W_ConvertWAD3Texture(miptex_t *tex, size_t lumpsize, int *width, int *hei
 	else
 		pal = host_basepal;
 
-	/* handle decals type textures -eukara */
-	if (alpha == 1 && (pal[765] == 255 && pal[766] == 255 && pal[767] == 255))
-		alpha = 3;
-	if (alpha == 1 && !(pal[765] == 0 && pal[766] == 0 && pal[767] == 255))
-		alpha = 2;
+	/* handle decals type textures -eukara
+
+	   ONLY when the caller actually asked for a decal.  These two lines used to run for every '{'
+	   texture, which is wrong: in GoldSrc a '{' texture is MASKED (palette index 255 transparent,
+	   palette RGB kept) unless it is being loaded AS A DECAL -- xash3d-fwgs gates the identical
+	   gradient reading on IL_LOAD_DECAL in Image_LoadMIP.  Ungated, any '{' texture whose palette
+	   entry 255 was not exactly (0,0,255) got its RGB replaced by that palette entry and its alpha
+	   replaced by 255-pal[index], and the '{' shader is an ALPHA TEST (gl_shader.c, MASK=0.666), so
+	   the whole surface was then discarded.
+
+	   Real case: pizza_ya_san1 paints zebra crossings with "{stripeh" out of decals.wad -- near-white
+	   road paint, 0 of 4096 texels using index 255, pal[255] = (141,15,2).  It decoded to dark red at
+	   alpha 24..58, every texel below the 170 threshold, so all 418 worldspawn faces using it turned
+	   fully invisible and the sky showed through.  This is not map-specific: across 98 HL/CS/Sven wads
+	   727 of 1190 '{' textures took this path, including fences, vines and glass whose keyed background
+	   is (0,0,252) or (0,255,0) rather than exactly blue. */
+	if (asdecal)
+	{
+		if (alpha == 1 && (pal[765] == 255 && pal[766] == 255 && pal[767] == 255))
+			alpha = 3;
+		if (alpha == 1 && !(pal[765] == 0 && pal[766] == 0 && pal[767] == 255))
+			alpha = 2;
+	}
 
 	if (tex->offsets[0] + tex->width * tex->height > lumpsize)
 	{	//fucked texture.
@@ -440,7 +458,29 @@ qbyte *W_ConvertWAD3Texture(miptex_t *tex, size_t lumpsize, int *width, int *hei
 	{
 		p = *in++;
 		if (alpha == 1 && p == 255) {
-			out[0] = out[1] = out[2] = out[3] = 0;
+			//nettest: keep the KEY COLOUR and zero only the alpha.
+			//
+			//r_goldsrc_worldmask (gl_model.c:1625) draws a '{' texture that no brush entity
+			//uses as an OPAQUE world texture, matching GoldSrc, where masking needs an entity
+			//with Render Mode Solid.  Its shader therefore has no discard at all, so whatever
+			//sits in RGB here is what gets drawn.  That half of the patch only ever worked for
+			//textures EMBEDDED in the bsp, where gl_model.c:1758 rewrites TF_MIP4_8PAL24_T255
+			//to TF_MIP4_8PAL24 and index 255 comes back as its palette entry.  A wad-resident
+			//texture never has srcdata, so it takes this decoder instead - and this line used
+			//to zero the RGB too, painting every keyed-out texel OPAQUE BLACK.  That is not a
+			//corner: pizza_ya_san1 has 191 miptex and 0 of them carry embedded pixels, which
+			//is normal for GoldSrc maps.  gl_model.c:1749 predicts this failure in as many
+			//words; it just could not reach this decoder to prevent it.
+			//
+			//Alpha-tested callers are unaffected - alpha is still 0, so the texel is still
+			//discarded.  The RGB they now carry is the key colour rather than black, which is
+			//also what GoldSrc bleeds when it filters these, so masked fences keep their own
+			//keyed colour at distance instead of darkening toward black.
+			p *= 3;
+			out[0] = pal[p];
+			out[1] = pal[p+1];
+			out[2] = pal[p+2];
+			out[3] = 0;
 		} else if (alpha == 2) {
 			p *= 3;
 			/* this will be a blended decal -eukara */
@@ -466,11 +506,141 @@ qbyte *W_ConvertWAD3Texture(miptex_t *tex, size_t lumpsize, int *width, int *hei
 		out += 4;
 	}
 	*format = alpha?PTI_RGBA8:PTI_RGBX8;
+	//Deliberately NOT running Image_BleedTransparentRGB over this: the keyed-out texels now
+	//hold the key colour, which the r_goldsrc_worldmask path needs to draw literally.  The
+	//studio-model decoder has no such consumer and does bleed - see image.c.
+
+	//r_texdiag: report what this lump actually DECODED to, which is the one thing that
+	//separates "the wad decode is wrong" from "the decode is fine and something downstream
+	//is darkening it".  Reported as the mean of the texels that survive the '{' shader's
+	//alpha test (MASK 0.666 -> alpha >= 170), because those are the only ones ever drawn.
+	if (r_texdiag.ival)
+	{
+		int px, keyed = 0, lit = 0;
+		double sr = 0, sg = 0, sb = 0;
+		for (px = 0; px < tex->width * tex->height; px++)
+		{
+			qbyte *t = data + px*4;
+			if (t[3] < 170)
+				{ keyed++; continue; }
+			lit++;
+			sr += t[0]; sg += t[1]; sb += t[2];
+		}
+		Con_Printf("[texdiag]   %-16s decode=%s keyed=%.1f%% visible=%d mean RGB(%.0f,%.0f,%.0f) luma %.1f\n",
+			tex->name,
+			(alpha==0)?"opaque":(alpha==1)?"masked":(alpha==2)?"decal":"glass",
+			100.0*keyed/(double)max(1, tex->width*tex->height), lit,
+			lit?sr/lit:0, lit?sg/lit:0, lit?sb/lit:0,
+			lit?(0.299*sr + 0.587*sg + 0.114*sb)/lit:0);
+	}
+
 	if (!vid_hardwaregamma.value)
 		BoostGamma(data, tex->width, tex->height, *format);
 	return data;
 }
 
+//FTESurf Patch 1660: a GoldSrc map's texture whose WAD is not on this PC (Half-Life or Counter-Strike not
+//installed) draws in the average colour tools/wadcolours.py measured for that name, as scripts/matcolours.txt
+//does for Source materials. Only while the world is a BSP 30.
+typedef struct {char name[16]; qbyte rgb[3];} wadcolour_t;
+static qboolean wad_hlmap;
+static wadcolour_t *wadcolours;
+static int numwadcolours;
+static qboolean wadcolours_loaded;
+static int QDECL W_ColourCmp(const void *a, const void *b)
+{
+	return strncmp(((const wadcolour_t*)a)->name, ((const wadcolour_t*)b)->name, 16);
+}
+static void W_LoadColours(void)
+{
+	char *file = NULL, *line, *nl, *sp;
+	size_t size = 0;
+	int i, max;
+	unsigned int rgb;
+	vfsfile_t *f;
+
+	wadcolours_loaded = true;
+	for (i = 0; i < 2 && !file; i++)
+	{	//the menu's copy (gamedir loose files only, as the map tables), then the shipped one
+		if (!i)
+		{
+			f = FS_OpenTableVFS("data/wadcolours.net.txt", false);
+			if (f)
+			{
+				size = VFS_GETLEN(f);
+				file = (size > 0 && size < 4*1024*1024) ? BZ_Malloc(size + 1) : NULL;
+				if (file && VFS_READ(f, file, size) != (int)size)
+				{
+					BZ_Free(file);
+					file = NULL;
+				}
+				if (file)
+					file[size] = 0;
+				VFS_CLOSE(f);
+			}
+		}
+		else
+			file = FS_LoadMallocFile("scripts/wadcolours.txt", &size);
+		if (file && (size < 21 || strncmp(file, "FTESURF-WADCOLOURS 1", 20)))
+		{
+			BZ_Free(file);
+			file = NULL;
+		}
+	}
+	if (!file)
+		return;
+	for (max = 0, line = file; (line = strchr(line, '\n')); line++)
+		max++;
+	wadcolours = Z_Malloc(sizeof(*wadcolours) * (max + 1));
+	for (line = file; line && *line; line = nl)
+	{
+		nl = strchr(line, '\n');
+		if (nl)
+			*nl++ = 0;
+		sp = strchr(line, ' ');
+		if (*line == '#' || !sp || sp == line || sp - line > 15 || strlen(sp + 1) < 6 || numwadcolours >= max)
+			continue;	//the header, a comment, or not a row
+		if (sscanf(sp + 1, "%6x", &rgb) != 1)
+			continue;
+		memcpy(wadcolours[numwadcolours].name, line, sp - line);	//Z_Malloc zeroed the rest
+		wadcolours[numwadcolours].rgb[0] = (rgb >> 16) & 0xff;
+		wadcolours[numwadcolours].rgb[1] = (rgb >> 8) & 0xff;
+		wadcolours[numwadcolours].rgb[2] = rgb & 0xff;
+		numwadcolours++;
+	}
+	BZ_Free(file);
+	qsort(wadcolours, numwadcolours, sizeof(*wadcolours), W_ColourCmp);
+}
+static qbyte *W_ColourTexture(const char *texname, int *width, int *height, uploadfmt_t *format)
+{
+	wadcolour_t key, *c;
+	qbyte *data;
+	int i;
+
+	W_LockWads();
+	if (!wadcolours_loaded)
+		W_LoadColours();
+	W_UnlockWads();
+	if (!numwadcolours)
+		return NULL;
+	memset(&key, 0, sizeof(key));
+	Q_strncpyz(key.name, texname, sizeof(key.name));
+	c = bsearch(&key, wadcolours, numwadcolours, sizeof(*wadcolours), W_ColourCmp);
+	if (!c)
+		return NULL;
+	Con_DPrintf("wad: %s is not in any WAD here, flat colour %02x%02x%02x\n", texname, c->rgb[0], c->rgb[1], c->rgb[2]);
+	*width = *height = 16;
+	*format = PTI_RGBA8;
+	data = BZ_Malloc(16 * 16 * 4);
+	for (i = 0; i < 16 * 16; i++)
+	{
+		data[i*4+0] = c->rgb[0];
+		data[i*4+1] = c->rgb[1];
+		data[i*4+2] = c->rgb[2];
+		data[i*4+3] = 255;
+	}
+	return data;
+}
 qbyte *W_GetTexture(const char *name, int *width, int *height, uploadfmt_t *format)//returns rgba
 {
 	char texname[17];
@@ -478,6 +648,19 @@ qbyte *W_GetTexture(const char *name, int *width, int *height, uploadfmt_t *form
 	vfsfile_t *file;
 	miptex_t *tex;
 	qbyte *data;
+	qboolean asdecal = false;
+
+	//A '{' wad lump means two different things depending on why it is wanted, and the name alone cannot
+	//say which: a BSP face texture must decode MASKED, a decal must decode with the GoldSrc colour+ramp
+	//convention.  The engine has no decal loader of its own (this is CSQC's job), so the request opts in
+	//by prefix: ask for "waddecal/{TARGET" to get decal semantics, "{TARGET" to get masked.  Masked is
+	//the default because that is what every BSP face wants and BSP faces are the overwhelming majority.
+	//Checked before the "wad/" test below and distinct from it ("wadd" != "wad/").
+	if (!strncmp(name, "waddecal/", 9))
+	{
+		asdecal = true;
+		name += 9;
+	}
 
 	if (!strncmp(name, "gfx/", 4) || !strncmp(name, "wad/", 4))
 	{
@@ -601,7 +784,7 @@ qbyte *W_GetTexture(const char *name, int *width, int *height, uploadfmt_t *form
 					for (j = 0;j < MIPLEVELS;j++)
 						tex->offsets[j] = LittleLong(tex->offsets[j]);
 
-					data = W_ConvertWAD3Texture(tex, texwadlump[i].size, width, height, format);
+					data = W_ConvertWAD3Texture(tex, texwadlump[i].size, width, height, format, asdecal);
 					BZ_Free(tex);
 					return data;
 				}
@@ -611,6 +794,8 @@ qbyte *W_GetTexture(const char *name, int *width, int *height, uploadfmt_t *form
 		}
 	}	
 	W_UnlockWads();
+	if (wad_hlmap && !asdecal)
+		return W_ColourTexture(texname, width, height, format);	//P1660
 	return NULL;
 }
 
@@ -810,6 +995,32 @@ qboolean Wad_NextDownload (void)
 			}
 		}
 	}
+	//nettest: bias wad LOADING to the game the map actually came from.
+	//
+	//Wads are located by BARE FILENAME through the normal searchpath, so a Sven Co-op map asking
+	//for "halflife.wad" was getting Half-Life's copy: svencoop sits below valve/cstrike in the
+	//searchpath (fs_addons.txt order, and fs_load addons mount in file order at the tail).  Sven
+	//ships its own halflife.wad / xeno.wad / liquids.wad / decals.wad with the SAME texture names
+	//at the SAME dimensions but re-encoded pixel data -- measured: 3116/3116 shared lumps differ
+	//in halflife.wad alone -- so every wad texture drew as Half-Life's rendition.  Right slot,
+	//wrong pixels, which reads in-game as "some textures are subtly wrong".  cs_bdog.wad was the
+	//blatant case: CS 1.6's copy holds 132 textures, Sven's holds 25 unrelated ones.
+	//
+	//This reuses the hint the worldmodel load already relies on (the "*mappref" serverinfo key,
+	//set by SV_SpawnServer from a `map "@<spec>/<name>"` qualifier).  That window is opened and
+	//closed around Mod_ForName in the MODELLIST stage; wads load here, in the later "wads"
+	//precache stage, so they were never covered by it.
+	//
+	//Safe by construction: FS_FLocateFile treats the hint as a PREFERENCE, not a filter -- the
+	//preferred-searchpath pass runs first and, on a miss, leaves found==FF_NOTFOUND so the normal
+	//priority search still runs.  A wad the hinted game does not ship (fonts.wad, which only
+	//Half-Life has) therefore still resolves exactly as before.  Cleared before returning so the
+	//hint can never leak into the model/sound/texture loads that follow.
+	{
+		const char *mappref = InfoBuf_ValueForKey(&cl.serverinfo, "*mappref");
+		if (mappref && *mappref)
+			FS_SetPreferHint(mappref);
+	}
 	Wads_Flush();
 	if (*wads)	//now go about loading the wads, we are now safe from tempallocs
 	{
@@ -845,9 +1056,95 @@ qboolean Wad_NextDownload (void)
 			}
 		}
 	}
+	FS_ClearPreferHint();	//nettest: stop biasing -- everything after this is generic content
 	return true;
 }
 #endif
+
+/*FTESurf P1973: a map's fog key is a list of numbers. Each one is read here and only
+  numbers go to the fog command, queued as before; the key's own text never does.
+  The fog command reads six at most, so later numbers are dropped. A key with
+  anything else in it (or a number past +-1e6, inf or nan) is ignored.*/
+static void Mod_QueueMapFog(const char *command, const char *text)
+{
+	char out[256], num[64], *end;
+	int count = 0;
+	size_t len;
+	double v;
+
+	Q_strncpyz(out, command, sizeof(out));
+	for (;;)
+	{
+		while (*text == ' ' || *text == '\t')
+			text++;
+		if (!*text)
+			break;
+		len = strcspn(text, " \t");
+		if (len >= sizeof(num))
+			break;
+		memcpy(num, text, len);
+		num[len] = 0;
+		text += len;
+		v = strtod(num, &end);
+		if (end == num || *end || !(v >= -1e6 && v <= 1e6))
+			break;
+		if (count++ < 6)
+			Q_strncatz(out, va(" %.17g", v), sizeof(out));
+	}
+	if (*text)
+		Con_Printf(CON_WARNING "ignoring the map's %s key: it is not a list of numbers\n", command);
+	else if (count)
+	{
+		Cbuf_AddText(out, RESTRICT_INSECURE);
+		Cbuf_AddText("\n", RESTRICT_INSECURE);
+	}
+}
+
+/*FTESurf P1976: the only settings a map may change: how sky fog and the liquids draw (what its
+  skyfog/wateralpha/.. keys set), each from one number, kept in range. Cvar_LockFromServer keeps
+  the player's own value, which a saved config writes and CL_ClearState puts back, so none of
+  these may carry CVAR_NOSET, a latch or a cheat flag (Cvar_Set could not restore them).*/
+static const struct
+{
+	const char *name;
+	float min, max;
+	qboolean integer;
+} mod_mapcvars[] =
+{
+	{"r_skyfog", 0, 1},
+	{"r_wateralpha", 0, 1}, {"r_slimealpha", 0, 1}, {"r_lavaalpha", 0, 1}, {"r_telealpha", 0, 1},
+	{"r_waterstyle", 0, 3, true}, {"r_slimestyle", 0, 3, true}, {"r_lavastyle", 0, 3, true}, {"r_telestyle", 0, 3, true},
+};
+#define MAPCVAR_REFUSE (CVAR_NOSET|CVAR_NOTFROMSERVER|CVAR_CHEAT|CVAR_SEMICHEAT|CVAR_MAPLATCH|CVAR_VIDEOLATCH|CVAR_RENDERERLATCH|CVAR_RULESETLATCH|CVAR_USERINFO|CVAR_SERVERINFO)
+static void Mod_SetMapCvar(const char *name, const char *text)
+{
+	cvar_t *var;
+	char *end;
+	double v;
+	size_t i;
+
+	for (i = 0; i < countof(mod_mapcvars); i++)
+		if (!Q_strcasecmp(name, mod_mapcvars[i].name))
+			break;
+	var = (i < countof(mod_mapcvars))?Cvar_FindVar(mod_mapcvars[i].name):NULL;
+	if (!var || (var->flags & MAPCVAR_REFUSE))
+	{
+		Con_DPrintf("ignoring the map's setting for %s: maps may not change it\n", name);
+		return;
+	}
+	v = strtod(text, &end);
+	while (*end == ' ' || *end == '\t')
+		end++;
+	if (end == text || *end || !(v >= -1e6 && v <= 1e6))
+	{
+		Con_DPrintf("ignoring the map's setting for %s: it is not a number\n", name);
+		return;
+	}
+	v = bound(mod_mapcvars[i].min, v, mod_mapcvars[i].max);
+	if (mod_mapcvars[i].integer)
+		v = (int)v;
+	Cvar_LockFromServer(var, va("%g", v));
+}
 
 void Mod_ParseInfoFromEntityLump(model_t *wmodel)	//actually, this should be in the model code.
 {
@@ -862,6 +1159,7 @@ void Mod_ParseInfoFromEntityLump(model_t *wmodel)	//actually, this should be in 
 		strcpy(wads, "decals.wad");
 	else
 		wads[0] = '\0';
+	wad_hlmap = (wmodel && wmodel->fromgame == fg_halflife);	//P1660
 #endif
 
 	cl.skyrotate = 0;
@@ -875,6 +1173,8 @@ void Mod_ParseInfoFromEntityLump(model_t *wmodel)	//actually, this should be in 
 	// this hack is necessary to ensure Quake 2 maps get their default skybox, without breaking q1 etc
 	if (wmodel && wmodel->fromgame == fg_quake2)
 		strcpy(skyname, "unit1_");
+	else if (wmodel && wmodel->fromgame == fg_halflife)
+		strcpy(skyname, "desert");	//FTESurf Patch 1695: sv_skyname's default in Half-Life
 	else
 		skyname[0] = '\0';
 
@@ -901,55 +1201,33 @@ void Mod_ParseInfoFromEntityLump(model_t *wmodel)	//actually, this should be in 
 #endif
 		}
 		else if (!strcmp("skyfog", key)) //override cvars so mappers don't end up hacking cvars and fucking over configs (at least in other engines).
-			Cvar_LockFromServer(&r_skyfog, token);
+			Mod_SetMapCvar(r_skyfog.name, token);
 		else if (!strcmp("fog", key) || !strcmp("airfog", key))	//q1 extension. FIXME: should be made temporary.
-		{
-			key[0] = 'f';
-			key[1] = 'o';
-			key[2] = 'g';
-			key[3] = ' ';
-			Q_strncpyz(key+4, token, sizeof(key)-4);
-			Cbuf_AddText(key, RESTRICT_INSECURE);
-			Cbuf_AddText("\n", RESTRICT_INSECURE);
-		}
+			Mod_QueueMapFog("fog", token);
 		else if (!strcmp("waterfog", key))	//q1 extension. FIXME: should be made temporary.
-		{
-			memcpy(key, "waterfog ", 9);
-			Q_strncpyz(key+9, token, sizeof(key)-9);
-			Cbuf_AddText(key, RESTRICT_INSECURE);
-			Cbuf_AddText("\n", RESTRICT_INSECURE);
-		}
+			Mod_QueueMapFog("waterfog", token);
 		else if (!strcmp("skyroomfog", key))	//q1 extension. FIXME: should be made temporary.
-		{
-			memcpy(key, "skyroomfog ", 11);
-			Q_strncpyz(key+11, token, sizeof(key)-11);
-			Cbuf_AddText(key, RESTRICT_INSECURE);
-			Cbuf_AddText("\n", RESTRICT_INSECURE);
-		}
+			Mod_QueueMapFog("skyroomfog", token);
 		else if (!strncmp("cvar_", key, 5)) //override cvars so mappers don't end up hacking cvars and fucking over configs (at least in other engines).
-		{
-			cvar_t *var = Cvar_FindVar(key+5);
-			if (var && !(var->flags & CVAR_NOTFROMSERVER))
-				Cvar_LockFromServer(var, token);
-		}
+			Mod_SetMapCvar(key+5, token);	//FTESurf P1976: only those in mod_mapcvars
 		else if (!strcmp("wateralpha", key)) //override cvars so mappers don't end up hacking cvars and fucking over configs (at least in other engines).
 		{
-			Cvar_LockFromServer(&r_wateralpha, token);
+			Mod_SetMapCvar(r_wateralpha.name, token);
 			Cvar_LockFromServer(&r_waterstyle, "1");	//force vanilla-style water too.
 		}
 		else if (!strcmp("slimealpha", key))
 		{
-			Cvar_LockFromServer(&r_slimealpha, token);
+			Mod_SetMapCvar(r_slimealpha.name, token);
 			Cvar_LockFromServer(&r_slimestyle, "1");
 		}
 		else if (!strcmp("lavaalpha", key))
 		{
-			Cvar_LockFromServer(&r_lavaalpha, token);
+			Mod_SetMapCvar(r_lavaalpha.name, token);
 			Cvar_LockFromServer(&r_lavastyle, "1");
 		}
 		else if (!strcmp("telealpha", key))
 		{
-			Cvar_LockFromServer(&r_telealpha, token);
+			Mod_SetMapCvar(r_telealpha.name, token);
 			Cvar_LockFromServer(&r_telestyle, "1");
 		}
 		else if (!strcmp("skyroom", key)) // for Quake mappers that lack the proper tools

@@ -34,6 +34,36 @@ line of sight checks trace->crosscontent, but bullets don't
 #define SOLID_ISTRIGGER(solid) ((solid)==SOLID_TRIGGER||(solid)==SOLID_BSPTRIGGER||(solid)==SOLID_LADDER)
 
 size_t areagridsequence;	//used to avoid poking the same ent twice.
+static unsigned int world_linkgen;	//FTESurf Patch 1363: any link/unlink; invalidates the overflow-list snapshot
+#if defined(HAVE_CLIENT) && defined(CSQC_DAT)
+//FTESurf Patch 1363: CSQC entities whose collision may not match their link (csqc_linewalk stands aside
+//while any exist): a SOLID_BSP linked without a natively traced model (it collides as an unrotated box
+//hull), or one the network state moved without a relink (CSQC_EntStateToCSQC).  Cleared by a relink.
+static qbyte *lw_stale;
+static unsigned int lw_stalemax, lw_stalecount;
+void CSQC_LineWalkStale(unsigned int entnum, qboolean stale)
+{
+	if (entnum >= lw_stalemax)
+	{
+		unsigned int n = entnum + 1024;
+		if (!stale)
+			return;
+		lw_stale = BZ_Realloc(lw_stale, n);
+		memset(lw_stale + lw_stalemax, 0, n - lw_stalemax);
+		lw_stalemax = n;
+	}
+	if (stale && !lw_stale[entnum])
+	{
+		lw_stale[entnum] = 1;
+		lw_stalecount++;
+	}
+	else if (!stale && lw_stale[entnum])
+	{
+		lw_stale[entnum] = 0;
+		lw_stalecount--;
+	}
+}
+#endif
 
 extern cvar_t sv_compatiblehulls;
 extern cvar_t sv_gameplayfix_linknonsolid;
@@ -65,9 +95,20 @@ HULL BOXES
 */
 
 
-static	hull_t		box_hull;
-static	mclipnode_t	box_clipnodes[6];
-static	mplane_t	box_planes[6];
+//Patch 1467: one a thread (a tas_rollout_batch worker binds its own; World_InitBoxHull on each)
+typedef struct
+{
+	hull_t		box_hull;
+	mclipnode_t	box_clipnodes[6];
+	mplane_t	box_planes[6];
+} wbox_state_t;
+static wbox_state_t wbox_main;
+static FTE_TLS wbox_state_t *wbox_ctx = &wbox_main;
+size_t World_ThreadStateSize(void) { return sizeof(wbox_state_t); }
+void World_ThreadState(void *state) { wbox_ctx = state ? state : &wbox_main; }
+#define box_hull		(wbox_ctx->box_hull)
+#define box_clipnodes	(wbox_ctx->box_clipnodes)
+#define box_planes		(wbox_ctx->box_planes)
 
 /*
 ===================
@@ -77,6 +118,8 @@ Set up the planes and clipnodes so that the six floats of a bounding box
 can just be stored out and get a proper hull_t structure.
 ===================
 */
+static void World_InitBoxHull (void);
+void World_InitThreadBoxHull (void) { World_InitBoxHull(); }	//Patch 1467: a tas_rollout_batch worker's own box hull
 static void World_InitBoxHull (void)
 {
 	int		i;
@@ -359,6 +402,17 @@ static void World_ClearWorld_AreaGrid (world_t *w, qboolean relink)
 	}
 
 	World_InitBoxHull ();
+	world_linkgen++;
+#if defined(HAVE_CLIENT) && defined(CSQC_DAT)
+	{
+		extern world_t csqc_world;
+		if (w == &csqc_world && lw_stale)
+		{
+			memset(lw_stale, 0, lw_stalemax);
+			lw_stalecount = 0;
+		}
+	}
+#endif
 
 	if (w->gridareas)
 		memset (w->gridareas, 0, sizeof(*w->gridareas)*numareas);
@@ -444,7 +498,7 @@ void World_TouchLinks (world_t *w, wedict_t *ent, areanode_t *node)
 			break;
 		next = l->next;
 		touch = EDICT_FROM_AREA(l);
-		if (touch == ent)
+		if (touch == ent || !World_PuzzleAllows(touch, ent))
 			continue;
 
 		if (!touch->v->touch || !SOLID_ISTRIGGER(touch->v->solid))
@@ -503,6 +557,16 @@ void World_TouchLinks (world_t *w, wedict_t *ent, areanode_t *node)
 }
 #endif
 
+#ifdef USEAREAGRID
+static void World_LinkArea (areagridlink_t *link, wedict_t *ent, areagridlink_t *area)
+{
+	link->ed = ent;
+	VectorCopy (ent->v->absmin, link->absmin);
+	VectorCopy (ent->v->absmax, link->absmax);
+	InsertLinkBefore (&link->l, &area->l);
+}
+#endif
+
 /*
 ===============
 SV_LinkEdict
@@ -514,9 +578,17 @@ void QDECL World_LinkEdict (world_t *w, wedict_t *ent, qboolean touch_triggers)
 	pvec_t *mins;
 	pvec_t *maxs;
 	int solid;
+	qboolean rotatedbox;	//nettest: does this entity's box turn with .angles?
 
 #ifdef USEAREAGRID
 	World_UnlinkEdict (ent);	// unlink from old position
+#if defined(HAVE_CLIENT) && defined(CSQC_DAT)
+	{
+		extern world_t csqc_world;
+		if (w == &csqc_world)
+			CSQC_LineWalkStale(ent->entnum, false);
+	}
+#endif
 #else
 	areanode_t	*node;
 	
@@ -529,6 +601,7 @@ void QDECL World_LinkEdict (world_t *w, wedict_t *ent, qboolean touch_triggers)
 
 	if (ED_ISFREE(ent))
 		return;
+	ED_WRITTEN(w->progs, ent);
 
 	mins = ent->v->mins;
 	maxs = ent->v->maxs;
@@ -553,7 +626,35 @@ void QDECL World_LinkEdict (world_t *w, wedict_t *ent, qboolean touch_triggers)
 
 // set the abs box
 	solid = ent->v->solid;
-	if ((solid == SOLID_BSP||solid == SOLID_BSPTRIGGER||solid == SOLID_PHYSICS_BOX||solid == SOLID_PHYSICS_TRIMESH) &&
+	rotatedbox = (solid == SOLID_BSP||solid == SOLID_BSPTRIGGER||solid == SOLID_PHYSICS_BOX||solid == SOLID_PHYSICS_TRIMESH);
+
+	//nettest: a NON-SOLID brush model still needs its box rotated, for PVS.
+	//
+	//The list above is the set of solid types whose COLLISION broadphase needs the
+	//expansion, but absmin/absmax is also what FindTouchedLeafs() below derives
+	//pvsinfo from - so a rotating brush entity that happens to be non-solid got a
+	//PVS box that never turned with it.  Worse, the box is origin+mins/maxs and a
+	//brush model's bounds are not centred on its origin: They Hunger's headlight
+	//brush *26 spans x -450..-150, a box that does not even contain its own origin.
+	//So the entity was tested for visibility against a slab bolted to one side of
+	//the truck and pointing a fixed direction no matter which way the truck faced -
+	//it passed PVS from places it should not and drew through the level, while the
+	//truck body (SOLID_BSP, and therefore rotated here) behaved correctly.  That
+	//asymmetry is exactly what the func_tracktrain TT_PASSABLE flag produces.
+	//
+	//Only the PVS box is affected: SOLID_NOT returns before the area-grid link
+	//below, so this cannot change collision. Gated on modelindex+angles first so
+	//the Get_CModel call is only paid by rotating model entities, and inline brush
+	//models are already resident as part of the world.
+	if (!rotatedbox && solid == SOLID_NOT && ent->v->modelindex &&
+		(ent->v->angles[0] || ent->v->angles[1] || ent->v->angles[2]) )
+	{
+		model_t *bmod = w->Get_CModel(w, ent->v->modelindex);
+		if (bmod && bmod->type == mod_brush)
+			rotatedbox = true;
+	}
+
+	if (rotatedbox &&
 	(ent->v->angles[0] || ent->v->angles[1] || ent->v->angles[2]) )
 	{	// expand for rotation
 		// SOLID_PHYSICS_BOX added by the OBB patch: a ROTATED physics box needs the
@@ -645,8 +746,7 @@ void QDECL World_LinkEdict (world_t *w, wedict_t *ent, qboolean touch_triggers)
 	// find the first node that the ent's box crosses
 	if (ent->v->solid == SOLID_PORTAL)
 	{
-		ent->gridareas[0].ed = ent;
-		InsertLinkBefore (&ent->gridareas[0].l, &w->portallist.l);
+		World_LinkArea (&ent->gridareas[0], ent, &w->portallist);
 	}
 	else
 	{
@@ -656,17 +756,13 @@ void QDECL World_LinkEdict (world_t *w, wedict_t *ent, qboolean touch_triggers)
 		if ((maxg[0]-ming[0])*(maxg[1]-ming[1]) > countof(ent->gridareas)				//entity is too large to fit in our grid.
 			|| ming[0]<0||ming[1]<0||maxg[0]>=w->gridsize[0]||maxg[1]>=w->gridsize[1])	//entity crosses the boundary of the world.
 		{	//shove it in the overflow
-			ent->gridareas[0].ed = ent;
-			InsertLinkBefore (&ent->gridareas[0].l, &w->jumboarea.l);
+			World_LinkArea (&ent->gridareas[0], ent, &w->jumboarea);
 		}
 		else
 		{
 			for (ga = 0, g[0] = ming[0]; g[0] < maxg[0]; g[0]++)
 				for (    g[1] = ming[1]; g[1] < maxg[1]; g[1]++, ga++)
-				{
-					ent->gridareas[ga].ed = ent;
-					InsertLinkBefore (&ent->gridareas[ga].l, &w->gridareas[g[0] + g[1]*w->gridsize[0]].l);
-				}
+					World_LinkArea (&ent->gridareas[ga], ent, &w->gridareas[g[0] + g[1]*w->gridsize[0]]);
 		}
 	}
 #else
@@ -693,7 +789,19 @@ void QDECL World_LinkEdict (world_t *w, wedict_t *ent, qboolean touch_triggers)
 
 	InsertLinkBefore (&ent->area, &node->edicts);
 #endif
-	
+	world_linkgen++;	//absmin/absmax are final here, before any touch function can trace
+#if defined(HAVE_CLIENT) && defined(CSQC_DAT)
+	{
+		extern world_t csqc_world;
+		if (w == &csqc_world && ent->v->solid == SOLID_BSP)
+		{
+			model_t *m = w->Get_CModel(w, ent->v->modelindex);
+			if (!m || m->loadstate != MLS_LOADED || !m->funcs.NativeTrace)
+				CSQC_LineWalkStale(ent->entnum, true);
+		}
+	}
+#endif
+
 // if touch_triggers, touch all entities at this node and decend for more
 	if (touch_triggers && ent->v->solid != SOLID_NOT)
 		World_TouchAllLinks (w, ent);
@@ -1298,9 +1406,15 @@ static trace_t World_ClipMoveToEntity (world_t *w, wedict_t *ent, vec3_t eorg, v
 	}
 	else if (solid == SOLID_CORPSE && w->usesolidcorpse)
 		goto scorpse;
-	else if (ent->v->skin < 0)
+	else if (ent->v->skin < 0 && !PMSLIDE_FLAGS_FROM_SKIN((int)ent->v->skin))
 	{	//if forcedcontents is set, then ALL brushes in this model are forced to the specified contents value.
 		//we achive this by tracing against ALL then forcing it after.
+		//FTESurf Patch 280: a func_slide's skin (PMSLIDE_SKIN_MIN..MAX, pmove.h) is a
+		//tag for the movement, not a contents value, and is excluded above so the
+		//brush traces exactly as a skin-0 brush.  Left in, it would take safedefault
+		//below -- forcedcontents 0, a clean miss -- and every server-side trace
+		//(QC traceline/tracebox, the save-loc floor probe, run_eyeinfo) would fall
+		//straight through the thing the player is sliding on.
 		int forcedcontents;
 		safeswitch((enum q1contents_e)(int)ent->v->skin)
 		{
@@ -1323,6 +1437,29 @@ static trace_t World_ClipMoveToEntity (world_t *w, wedict_t *ent, vec3_t eorg, v
 		case Q1CONTENTS_PLAYERCLIP:		forcedcontents = FTECONTENTS_PLAYERCLIP;	break;
 		case Q1CONTENTS_CORPSE:scorpse: forcedcontents = FTECONTENTS_CORPSE;		break;
 		safedefault:					forcedcontents = 0;							break;
+		}
+		//nettest: A CLIP BRUSH DOES NOT EXIST IN HULL 0.
+		//
+		//GoldSrc compiles CONTENTS_CLIP (func_monsterclip, func_playerclip, the CLIP
+		//texture) into the COLLISION hulls only.  Hull 0 - the point hull that bullets,
+		//line-of-sight checks, gunfire and every other traceline run through - contains
+		//no clip geometry at all, which is why a Half-Life monster penned in by a
+		//monsterclip can still shoot straight through it.
+		//
+		//A forced-contents entity has no hulls of its own to differ: the same brush
+		//answers every trace shape identically, so the distinction has to be made here
+		//or a monsterclip volume blocks a monster's bullets and its sight as well as its
+		//feet.  A POINT trace (mins == maxs, necessarily the origin) is exactly the hull-0
+		//case, so that is the test.
+		//
+		//Scoped to a forced contents that is NOTHING BUT clip: HLCONTENTS_CLIP and the
+		//two Q1 clip values are the only ones affected, and a brush forcing water, solid,
+		//ladder or corpse keeps blocking point traces exactly as before.
+		{
+			const int clipbits = FTECONTENTS_PLAYERCLIP|FTECONTENTS_MONSTERCLIP;
+			if ((forcedcontents & clipbits) && !(forcedcontents & ~clipbits)
+				&& mins[0] == maxs[0] && mins[1] == maxs[1] && mins[2] == maxs[2])
+				forcedcontents = 0;	//falls into the clean-miss arm below
 		}
 		if (hitcontentsmask & forcedcontents)
 		{
@@ -1405,7 +1542,7 @@ static trace_t World_ClipMoveToEntity (world_t *w, wedict_t *ent, vec3_t eorg, v
 SV_AreaEdicts
 ================
 */
-int World_AreaEdicts (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **list, int maxcount, int areatype)
+static int World_AreaForActor (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **list, int maxcount, int areatype, wedict_t *actor)
 {
 	wedict_t *check;
 	areagridlink_t *start, *l;
@@ -1419,6 +1556,13 @@ int World_AreaEdicts (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **list, int
 	start = &w->jumboarea;
 	for (l=(areagridlink_t*)start->l.next  ; l != start ; l = (areagridlink_t*)l->l.next)
 	{
+		if (l->absmin[0] > maxs[0]
+		|| l->absmin[1] > maxs[1]
+		|| l->absmin[2] > maxs[2]
+		|| l->absmax[0] < mins[0]
+		|| l->absmax[1] < mins[1]
+		|| l->absmax[2] < mins[2])
+			continue;		// not touching
 		check = l->ed;
 
 //		if (check->gridareasequence == areagridsequence)
@@ -1434,14 +1578,10 @@ int World_AreaEdicts (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **list, int
 				continue;
 		}
 
-		if (check->v->absmin[0] > maxs[0]
-		|| check->v->absmin[1] > maxs[1]
-		|| check->v->absmin[2] > maxs[2]
-		|| check->v->absmax[0] < mins[0]
-		|| check->v->absmax[1] < mins[1]
-		|| check->v->absmax[2] < mins[2])
-			continue;		// not touching
-
+		// Foreign copies may overlap exactly. Do not let them exhaust the
+		// bounded result buffer before we see the owner's own trigger.
+		if (actor && !World_PuzzleAllows(check, actor))
+			continue;
 		if (count == maxcount)
 		{
 			Con_DPrintf ("World_AreaEdicts: MAXCOUNT\n");
@@ -1460,6 +1600,13 @@ int World_AreaEdicts (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **list, int
 			start = &w->gridareas[g[0] + g[1]*w->gridsize[0]];
 			for (l=(areagridlink_t*)start->l.next  ; l != start ; l = (areagridlink_t*)l->l.next)
 			{
+				if (l->absmin[0] > maxs[0]
+				|| l->absmin[1] > maxs[1]
+				|| l->absmin[2] > maxs[2]
+				|| l->absmax[0] < mins[0]
+				|| l->absmax[1] < mins[1]
+				|| l->absmax[2] < mins[2])
+					continue;		// not touching
 				check = l->ed;
 
 				if (check->gridareasequence == areagridsequence)
@@ -1475,14 +1622,8 @@ int World_AreaEdicts (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **list, int
 						continue;
 				}
 
-				if (check->v->absmin[0] > maxs[0]
-				|| check->v->absmin[1] > maxs[1]
-				|| check->v->absmin[2] > maxs[2]
-				|| check->v->absmax[0] < mins[0]
-				|| check->v->absmax[1] < mins[1]
-				|| check->v->absmax[2] < mins[2])
-					continue;		// not touching
-
+				if (actor && !World_PuzzleAllows(check, actor))
+					continue;
 				if (count == maxcount)
 				{
 					Con_Printf ("World_AreaEdicts: MAXCOUNT\n");
@@ -1494,6 +1635,73 @@ int World_AreaEdicts (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **list, int
 			}
 		}
 	}
+	return count;
+}
+
+int World_AreaEdicts (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **list, int maxcount, int areatype)
+{
+	return World_AreaForActor(w, mins, maxs, list, maxcount, areatype, NULL);
+}
+
+/* Patch 1467: World_AreaEdicts for a tas_rollout_batch worker: the same edicts in the same order, each visit kept
+ * in its own list instead of the shared edict stamp gridareasequence (which every query writes). */
+static int World_AreaLocalVisit (wedict_t *check, wedict_t **seen, int *nseen, vec3_t mins, vec3_t maxs, int areatype)
+{	//1: list it, 0: skip it, -1: the visit list is full
+	int s;
+	for (s = 0; s < *nseen && seen[s] != check; s++)
+		;
+	if (s < *nseen)
+		return 0;
+	if (*nseen == 1024)
+		return -1;
+	seen[(*nseen)++] = check;
+	if (areatype != AREA_ALL)
+	{
+		if (check->v->solid == SOLID_NOT)
+			return 0;
+		if ((check->v->solid == SOLID_TRIGGER||check->v->solid == SOLID_BSPTRIGGER) != (areatype == AREA_TRIGGER))
+			return 0;
+	}
+	if (check->v->absmin[0] > maxs[0] || check->v->absmin[1] > maxs[1] || check->v->absmin[2] > maxs[2]
+	 || check->v->absmax[0] < mins[0] || check->v->absmax[1] < mins[1] || check->v->absmax[2] < mins[2])
+		return 0;
+	return 1;
+}
+int World_AreaEdictsLocal (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **list, int maxcount, int areatype)
+{
+	wedict_t *seen[1024];
+	areagridlink_t *start, *l;
+	int count = 0, nseen = 0, v;
+	int ming[2], maxg[2], g[2];
+	CALCAREAGRIDBOUNDS(w, mins, maxs);
+	start = &w->jumboarea;	//too large for the grid: first, as World_AreaEdicts does
+	for (l=(areagridlink_t*)start->l.next  ; l != start ; l = (areagridlink_t*)l->l.next)
+	{
+		v = World_AreaLocalVisit(l->ed, seen, &nseen, mins, maxs, areatype);
+		if (v < 0 || (v && count == maxcount))
+		{
+			pm_threadabort = true;	//not all seen: the worker's candidate goes to the main thread
+			return count;
+		}
+		if (v)
+			list[count++] = l->ed;
+	}
+	for (g[0] = ming[0]; g[0] < maxg[0]; g[0]++)
+		for (g[1] = ming[1]; g[1] < maxg[1]; g[1]++)
+		{
+			start = &w->gridareas[g[0] + g[1]*w->gridsize[0]];
+			for (l=(areagridlink_t*)start->l.next  ; l != start ; l = (areagridlink_t*)l->l.next)
+			{
+				v = World_AreaLocalVisit(l->ed, seen, &nseen, mins, maxs, areatype);
+				if (v < 0 || (v && count == maxcount))
+				{
+					pm_threadabort = true;
+					return count;
+				}
+				if (v)
+					list[count++] = l->ed;
+			}
+		}
 	return count;
 }
 
@@ -1866,7 +2074,7 @@ static void World_ClipToEverything (world_t *w, moveclip_t *clip)
 		if ((touch->v->solid == SOLID_TRIGGER||touch->v->solid == SOLID_BSPTRIGGER) && !((int)touch->v->flags & FL_FINDABLE_NONSOLID))
 			continue;
 
-		if (touch == clip->passedict)
+		if (touch == clip->passedict || !World_PuzzleAllows(touch, clip->passedict))
 			continue;
 
 		if (clip->type & MOVE_NOMONSTERS && touch->v->solid != SOLID_BSP)
@@ -1960,7 +2168,7 @@ void World_TouchAllLinks (world_t *w, wedict_t *ent)
 {
 	wedict_t *touchedicts[2048], *touch;
 	int num, solid;
-	num = World_AreaEdicts(w, ent->v->absmin, ent->v->absmax, touchedicts, countof(touchedicts), AREA_TRIGGER);
+	num = World_AreaForActor(w, ent->v->absmin, ent->v->absmax, touchedicts, countof(touchedicts), AREA_TRIGGER, ent);
 	while (num-- > 0)
 	{
 		touch = touchedicts[num];
@@ -1971,7 +2179,7 @@ void World_TouchAllLinks (world_t *w, wedict_t *ent)
 		solid =touch->v->solid;
 		if (!touch->v->touch || (solid!= SOLID_TRIGGER && solid!= SOLID_BSPTRIGGER))
 			continue;
-		if (touch == ent)
+		if (touch == ent || !World_PuzzleAllows(touch, ent))
 			continue;
 
 		if (ent->v->absmin[0] > touch->v->absmax[0]
@@ -1987,7 +2195,11 @@ void World_TouchAllLinks (world_t *w, wedict_t *ent)
 
 		if (solid == SOLID_BSPTRIGGER)
 		{
-			if (!World_ClipMoveToEntity(w, touch, touch->v->origin, touch->v->angles, ent->v->origin, ent->v->mins, ent->v->maxs, ent->v->origin, 0, false, (ent->xv->geomtype == GEOMTYPE_CAPSULE), MASK_WORLDSOLID).startsolid)
+			//FTESurf Patch 881: a Source trigger is its whole model, whatever its brushes'
+			//contents; surf_network2008_final's are GRATE|TRANSLUCENT (CLIP here) and never fired.
+			model_t *tmod = w->Get_CModel(w, touch->v->modelindex);
+			unsigned int tmask = (tmod && tmod->fromgame == fg_new) ? ~0u : MASK_WORLDSOLID;
+			if (!World_ClipMoveToEntity(w, touch, touch->v->origin, touch->v->angles, ent->v->origin, ent->v->mins, ent->v->maxs, ent->v->origin, 0, false, (ent->xv->geomtype == GEOMTYPE_CAPSULE), tmask).startsolid)
 				continue;
 		}
 
@@ -1998,9 +2210,138 @@ void World_TouchAllLinks (world_t *w, wedict_t *ent)
 	}
 }
 
+//FTESurf Patch 1443: the trigger World_TouchAllLinks would fire first for ent's hull at org,
+//without touching it. The box is World_LinkEdict's (hull + 1). anytrigger also names triggers
+//with no .touch, by that box alone: QC finds those (limit/slide volumes) by overlap per command.
+wedict_t *World_TriggerAt (world_t *w, wedict_t *ent, vec3_t org, vec3_t mins, vec3_t maxs, qboolean anytrigger)
+{
+	wedict_t *touchedicts[2048], *touch;
+	vec3_t amin, amax;
+	int num, solid, i;
+	for (i = 0; i < 3; i++)
+	{
+		amin[i] = org[i] + mins[i] - 1;
+		amax[i] = org[i] + maxs[i] + 1;
+	}
+	num = World_AreaForActor(w, amin, amax, touchedicts, countof(touchedicts), AREA_TRIGGER, ent);
+	while (num-- > 0)
+	{
+		touch = touchedicts[num];
+		if (ED_ISFREE(touch) || touch == ent || !World_PuzzleAllows(touch, ent))
+			continue;
+		solid = touch->v->solid;
+		if ((!touch->v->touch && !anytrigger) || (solid != SOLID_TRIGGER && solid != SOLID_BSPTRIGGER))
+			continue;
+		if (amin[0] > touch->v->absmax[0] || amin[1] > touch->v->absmax[1] || amin[2] > touch->v->absmax[2] ||
+			amax[0] < touch->v->absmin[0] || amax[1] < touch->v->absmin[1] || amax[2] < touch->v->absmin[2])
+			continue;
+		if (!((int)ent->xv->dimension_solid & (int)touch->xv->dimension_hit))
+			continue;
+		if (!touch->v->touch)
+			return touch;		// anytrigger: the box decides, as QC's overlap tests would
+		if (solid == SOLID_BSPTRIGGER)
+		{
+			model_t *tmod = w->Get_CModel(w, touch->v->modelindex);
+			unsigned int tmask = (tmod && tmod->fromgame == fg_new) ? ~0u : MASK_WORLDSOLID;
+			if (!World_ClipMoveToEntity(w, touch, touch->v->origin, touch->v->angles, org, mins, maxs, org, 0, false, (ent->xv->geomtype == GEOMTYPE_CAPSULE), tmask).startsolid)
+				continue;
+		}
+		return touch;
+	}
+	return NULL;
+}
+
+/* Patch 1467: World_TriggerAt for a tas_rollout_batch worker: the local area query, and a brush trigger's model
+ * must already be loaded (loaded() says so, or marks the worker's candidate for the main thread). */
+wedict_t *World_TriggerAtLocal (world_t *w, wedict_t *ent, vec3_t org, vec3_t mins, vec3_t maxs, qboolean anytrigger,
+	qboolean (*loaded)(world_t *w, int modelindex))
+{
+#ifdef USEAREAGRID
+	wedict_t *touchedicts[2048], *touch;
+	vec3_t amin, amax;
+	int num, solid, i;
+	for (i = 0; i < 3; i++)
+	{
+		amin[i] = org[i] + mins[i] - 1;
+		amax[i] = org[i] + maxs[i] + 1;
+	}
+	num = World_AreaEdictsLocal(w, amin, amax, touchedicts, countof(touchedicts), AREA_TRIGGER);
+	while (num-- > 0)
+	{
+		touch = touchedicts[num];
+		if (ED_ISFREE(touch) || touch == ent || !World_PuzzleAllows(touch, ent))
+			continue;
+		solid = touch->v->solid;
+		if ((!touch->v->touch && !anytrigger) || (solid != SOLID_TRIGGER && solid != SOLID_BSPTRIGGER))
+			continue;
+		if (amin[0] > touch->v->absmax[0] || amin[1] > touch->v->absmax[1] || amin[2] > touch->v->absmax[2] ||
+			amax[0] < touch->v->absmin[0] || amax[1] < touch->v->absmin[1] || amax[2] < touch->v->absmin[2])
+			continue;
+		if (!((int)ent->xv->dimension_solid & (int)touch->xv->dimension_hit))
+			continue;
+		if (!touch->v->touch)
+			return touch;		// anytrigger: the box decides, as QC's overlap tests would
+		if (solid == SOLID_BSPTRIGGER)
+		{
+			model_t *tmod;
+			unsigned int tmask;
+			if (!loaded(w, touch->v->modelindex))
+				return NULL;
+			tmod = w->Get_CModel(w, touch->v->modelindex);	//loaded: no load happens
+			tmask = (tmod && tmod->fromgame == fg_new) ? ~0u : MASK_WORLDSOLID;
+			if (!World_ClipMoveToEntity(w, touch, touch->v->origin, touch->v->angles, org, mins, maxs, org, 0, false, (ent->xv->geomtype == GEOMTYPE_CAPSULE), tmask).startsolid)
+				continue;
+		}
+		return touch;
+	}
+#endif
+	return NULL;
+}
+
+/* FTESurf Patch 1572: World_TouchAllLinks' test of one trigger from its area list against ent's hull at org: 1 it
+ * touches (anytrigger: a trigger with no .touch by the box alone, as World_TriggerAt), 0 not, -1 loaded() refused its
+ * model (a worker). The caller walks the list from its end, as World_TouchAllLinks does, and passes the origin a touch
+ * earlier in the walk left (a push's lift moves it for the rest). */
+int World_TriggerTouches (world_t *w, wedict_t *ent, wedict_t *touch, vec3_t org, vec3_t mins, vec3_t maxs, qboolean anytrigger,
+	qboolean (*loaded)(world_t *w, int modelindex))
+{
+	vec3_t amin, amax;
+	int solid, i;
+	if (ED_ISFREE(touch) || touch == ent || !World_PuzzleAllows(touch, ent))
+		return 0;
+	solid = touch->v->solid;
+	if ((!touch->v->touch && !anytrigger) || (solid != SOLID_TRIGGER && solid != SOLID_BSPTRIGGER))
+		return 0;
+	for (i = 0; i < 3; i++)
+	{
+		amin[i] = org[i] + mins[i] - 1;
+		amax[i] = org[i] + maxs[i] + 1;
+	}
+	if (amin[0] > touch->v->absmax[0] || amin[1] > touch->v->absmax[1] || amin[2] > touch->v->absmax[2] ||
+		amax[0] < touch->v->absmin[0] || amax[1] < touch->v->absmin[1] || amax[2] < touch->v->absmin[2])
+		return 0;
+	if (!((int)ent->xv->dimension_solid & (int)touch->xv->dimension_hit))
+		return 0;
+	if (!touch->v->touch)
+		return 1;
+	if (solid == SOLID_BSPTRIGGER)
+	{
+		model_t *tmod;
+		unsigned int tmask;
+		if (loaded && !loaded(w, touch->v->modelindex))
+			return -1;
+		tmod = w->Get_CModel(w, touch->v->modelindex);
+		tmask = (tmod && tmod->fromgame == fg_new) ? ~0u : MASK_WORLDSOLID;
+		if (!World_ClipMoveToEntity(w, touch, touch->v->origin, touch->v->angles, org, mins, maxs, org, 0, false, (ent->xv->geomtype == GEOMTYPE_CAPSULE), tmask).startsolid)
+			return 0;
+	}
+	return 1;
+}
+
 void World_UnlinkEdict (wedict_t *ent)
 {
 	size_t i;
+	world_linkgen++;
 	for (i = 0; i < countof(ent->gridareas); i++)
 	{
 		if (!ent->gridareas[i].l.prev)
@@ -2023,6 +2364,13 @@ static void World_ClipToLinks (world_t *w, areagridlink_t *node, moveclip_t *cli
 	for (l = node->l.next ; l != &node->l ; l = next)
 	{
 		next = l->next;
+		if (clip->boxmins[0] > ((areagridlink_t*)l)->absmax[0]
+		|| clip->boxmins[1] > ((areagridlink_t*)l)->absmax[1]
+		|| clip->boxmins[2] > ((areagridlink_t*)l)->absmax[2]
+		|| clip->boxmaxs[0] < ((areagridlink_t*)l)->absmin[0]
+		|| clip->boxmaxs[1] < ((areagridlink_t*)l)->absmin[1]
+		|| clip->boxmaxs[2] < ((areagridlink_t*)l)->absmin[2] )
+			continue;	//before anything that needs more than this link
 		touch = ((areagridlink_t*)l)->ed;
 
 		if (touch->gridareasequence == areagridsequence)
@@ -2031,7 +2379,7 @@ static void World_ClipToLinks (world_t *w, areagridlink_t *node, moveclip_t *cli
 
 		if (touch->v->solid == SOLID_NOT)
 			continue;
-		if (touch == clip->passedict)
+		if (touch == clip->passedict || !World_PuzzleAllows(touch, clip->passedict))
 			continue;
 
 		/*if its a trigger, we only clip against it if the flags are aligned*/
@@ -2074,14 +2422,6 @@ static void World_ClipToLinks (world_t *w, areagridlink_t *node, moveclip_t *cli
 			if (!((int)clip->passedict->xv->dimension_hit & (int)touch->xv->dimension_solid))
 				continue;
 		}
-
-		if (clip->boxmins[0] > touch->v->absmax[0]
-		|| clip->boxmins[1] > touch->v->absmax[1]
-		|| clip->boxmins[2] > touch->v->absmax[2]
-		|| clip->boxmaxs[0] < touch->v->absmin[0]
-		|| clip->boxmaxs[1] < touch->v->absmin[1]
-		|| clip->boxmaxs[2] < touch->v->absmin[2] )
-			continue;
 
 		if (clip->passedict && clip->passedict->v->size[0] && !touch->v->size[0])
 			continue;	// points never interact
@@ -2141,18 +2481,458 @@ static void World_ClipToLinks (world_t *w, areagridlink_t *node, moveclip_t *cli
 		}
 	}
 }
+#if defined(HAVE_CLIENT) && defined(CSQC_DAT)
+cvar_t csqc_emptygrid = CVARD("csqc_emptygrid", "1", "Skip collision-routine calls for empty area-grid cells; occupied-cell order and trace behavior are unchanged.");
+cvar_t csqc_linewalk = CVARD("csqc_linewalk", "1", "Server setting: faster client script traces. 0 off, 1 on.");
+static struct {unsigned int traces, fallbacks, checked, differed; unsigned long long cells, boxcells, boxskips, traced, rebuilds, visits;} lw_stats;
+
+//The move's XY footprint is the segment start..end widened by the box World_MoveBounds used (mins2/maxs2, +-1).
+//For grid line gf on axis fa, the cells it reaches along the other axis, clamped to [lo, hi).
+static void World_LineSpan(world_t *w, moveclip_t *clip, int fa, int gf, int lo, int hi, int *r0, int *r1)
+{
+	int va = !fa;
+	double f0 = (double)gf * w->gridscale[fa] - w->gridbias[fa], f1 = f0 + w->gridscale[fa];
+	double sf = clip->start[fa], df = (double)clip->end[fa] - sf;
+	double sv = clip->start[va], dv = (double)clip->end[va] - sv;
+	double bflo = clip->mins2[fa] - 2, bfhi = clip->maxs2[fa] + 2, bvlo = clip->mins2[va] - 2, bvhi = clip->maxs2[va] + 2;
+	double t0 = 0, t1 = 1, vlo, vhi;
+	if (gf == 0)
+		f0 = -1e30;	//CALCAREAGRIDBOUNDS clamps outside points into the edge lines
+	if (gf == w->gridsize[fa]-1)
+		f1 = 1e30;
+	//the centre's fa coordinate must lie in [f0-bfhi, f1-bflo]
+	if (df > 1e-9 || df < -1e-9)
+	{
+		double ta = (f0 - bfhi - sf) / df, tb = (f1 - bflo - sf) / df;
+		if (ta > tb) { double t = ta; ta = tb; tb = t; }
+		if (ta > t0) t0 = ta;
+		if (tb < t1) t1 = tb;
+	}
+	else if (sf < f0 - bfhi || sf > f1 - bflo)
+		t1 = -1;
+	if (t0 > t1)
+	{
+		*r0 = 1; *r1 = 0;
+		return;
+	}
+	vlo = sv + dv*t0; vhi = sv + dv*t1;
+	if (vlo > vhi) { double t = vlo; vlo = vhi; vhi = t; }
+	vlo += bvlo; vhi += bvhi;
+	*r0 = floor((vlo + w->gridbias[va]) / w->gridscale[va]);
+	*r1 = floor((vhi + w->gridbias[va]) / w->gridscale[va]);
+	//clamp both ends into [lo, hi), as CALCAREAGRIDBOUNDS files outside points in the edge cells
+	if (*r0 < lo) *r0 = lo;
+	if (*r0 > hi-1) *r0 = hi-1;
+	if (*r1 > hi-1) *r1 = hi-1;
+	if (*r1 < lo) *r1 = lo;
+}
+
+//Does the swept move (start..end widened by mins2/maxs2 and World_MoveBounds' 1 unit, plus slack) meet this box?
+//The bounding-box test passes every entity near a long diagonal ray; this one passes only what the ray reaches.
+static qboolean World_MoveMeetsBox(const moveclip_t *clip, const vec3_t absmin, const vec3_t absmax)
+{
+	double t0 = 0, t1 = 1;
+	int i;
+	for (i = 0; i < 3; i++)
+	{
+		double s = clip->start[i], d = (double)clip->end[i] - s;
+		double lo = (double)absmin[i] - clip->maxs2[i] - 2, hi = (double)absmax[i] - clip->mins2[i] + 2;
+		if (d < 1e-9 && d > -1e-9)
+		{
+			if (s < lo || s > hi)
+				return false;
+		}
+		else
+		{
+			double ta = (lo - s) / d, tb = (hi - s) / d;
+			if (ta > tb) { double t = ta; ta = tb; tb = t; }
+			if (ta > t0) t0 = ta;
+			if (tb < t1) t1 = tb;
+			if (t0 > t1)
+				return false;
+		}
+	}
+	return true;
+}
+
+//World_ClipToLinks' per-entity work, counting entities whose own trace could change the answer from
+//'base': shorter than it, or starting/staying in solid.  Others cannot touch clip->trace in any order.
+static void World_ClipToEdictCounted (world_t *w, wedict_t *touch, moveclip_t *clip, const trace_t *base, int *changers)
+{
+	trace_t		trace;
+
+	if (touch->v->solid == SOLID_NOT)
+		return;
+	if (touch == clip->passedict || !World_PuzzleAllows(touch, clip->passedict))
+		return;
+	if (SOLID_ISTRIGGER(touch->v->solid))
+	{
+		if (!(clip->type & MOVE_TRIGGERS))
+			return;
+		if (!((int)touch->v->flags & FL_FINDABLE_NONSOLID))
+			return;
+	}
+	if (clip->type & MOVE_LAGGED)
+	{
+		if (touch->entnum-1 < w->maxlagents)
+			if (w->lagents[touch->entnum-1].present)
+				return;
+	}
+	if ((clip->type & MOVE_NOMONSTERS) && (touch->v->solid != SOLID_BSP && touch->v->solid != SOLID_PORTAL)
+		&& !((clip->type & MOVE_HITPROPS) && SOLID_ISPHYSPROP(touch->v->solid)))
+		return;
+	if (clip->passedict)
+	{
+		if (!((int)clip->passedict->xv->dimension_hit & (int)touch->xv->dimension_solid))
+			return;
+	}
+	if (clip->boxmins[0] > touch->v->absmax[0]
+	|| clip->boxmins[1] > touch->v->absmax[1]
+	|| clip->boxmins[2] > touch->v->absmax[2]
+	|| clip->boxmaxs[0] < touch->v->absmin[0]
+	|| clip->boxmaxs[1] < touch->v->absmin[1]
+	|| clip->boxmaxs[2] < touch->v->absmin[2] )
+		return;
+	if (clip->passedict && clip->passedict->v->size[0] && !touch->v->size[0])
+		return;
+	if (clip->passedict)
+	{
+	 	if ((wedict_t*)PROG_TO_EDICT(w->progs, touch->v->owner) == clip->passedict)
+			return;
+		if ((wedict_t*)PROG_TO_EDICT(w->progs, clip->passedict->v->owner) == touch)
+			return;
+	}
+	if (touch->v->solid != SOLID_PORTAL && !World_MoveMeetsBox(clip, touch->v->absmin, touch->v->absmax))
+	{
+		lw_stats.boxskips++;
+		return;
+	}
+	if (touch->v->solid == SOLID_PORTAL)
+	{	//its CSG can lengthen the trace, so 'base' stops bounding the rest: always redo
+		World_PortalCSG(touch, clip->mins, clip->maxs, clip->start, clip->end, &clip->trace);
+		*changers += 2;
+	}
+
+	if ((int)touch->v->flags & FL_MONSTER)
+		trace = World_ClipMoveToEntity (w, touch, touch->v->origin, touch->v->angles, clip->start, clip->mins2, clip->maxs2, clip->end, clip->hullnum, clip->type & MOVE_HITMODEL, clip->capsule, clip->hitcontentsmask);
+	else
+		trace = World_ClipMoveToEntity (w, touch, touch->v->origin, touch->v->angles, clip->start, clip->mins, clip->maxs, clip->end, clip->hullnum, clip->type & MOVE_HITMODEL, clip->capsule, clip->hitcontentsmask);
+
+	lw_stats.traced++;
+	if (trace.fraction < base->fraction || trace.startsolid || trace.allsolid)
+		(*changers)++;
+
+	if (trace.fraction < clip->trace.fraction)
+	{
+		trace.startsolid |= clip->trace.startsolid;
+		trace.allsolid |= clip->trace.allsolid;
+		if (clip->trace.startsolid && !trace.startsolid)
+			trace.ent = clip->trace.ent;
+		else
+			trace.ent = touch;
+		clip->trace = trace;
+	}
+	else if (trace.startsolid || trace.allsolid)
+	{
+		clip->trace.startsolid |= trace.startsolid;
+		clip->trace.allsolid |= trace.allsolid;
+		clip->trace.contents |= trace.contents;
+		if (!clip->trace.ent || trace.fraction == clip->trace.fraction)
+			clip->trace.ent = touch;
+	}
+}
+
+static void World_ClipToLinksCounted (world_t *w, areagridlink_t *node, moveclip_t *clip, const trace_t *base, int *changers)
+{
+	link_t		*l, *next;
+	wedict_t		*touch;
+
+	for (l = node->l.next ; l != &node->l ; l = next)
+	{
+		next = l->next;
+		touch = ((areagridlink_t*)l)->ed;
+		lw_stats.visits++;
+		if (touch->gridareasequence == areagridsequence)
+			continue;
+		touch->gridareasequence = areagridsequence;
+		World_ClipToEdictCounted(w, touch, clip, base, changers);
+	}
+}
+
+//The overflow list (entities over countof(gridareas) cells), filed in the same grid by every cell of
+//its box, so a trace reads only the overflow entities its footprint reaches.  Rebuilt when anything
+//links or unlinks (world_linkgen): absmin/absmax change only in World_LinkEdict.  Boxes over
+//OVF_WIDE cells stay on a short list every trace tests.  Assumes no overflow entity is SOLID_PORTAL
+//(World_LinkEdict files those on the portal list, and a portal's CSG is not bounded by its box):
+//cl_portal.qc sets SOLID_PORTAL and relinks in the same call.
+#define OVF_WIDE 2048
+static struct {
+	world_t *world, *seenworld;
+	unsigned int gen, stamp, seengen;
+	int n, nwide, ncells;
+	struct ovf_s {wedict_t *ed; vec3_t mn, mx; unsigned int stamp;} *ents;
+	int *wide;			//indices into ents
+	int *start;			//ncells+1 offsets into idx
+	int *idx;
+	size_t entscap, widecap, idxcap;
+	int startcap;
+} ovf;
+static void World_OverflowRebuild (world_t *w)
+{
+	link_t *l;
+	int i, c, total = 0, ming[2], maxg[2], g[2];
+	int ncells = w->gridsize[0] * w->gridsize[1];
+	ovf.n = ovf.nwide = 0;
+	for (l = w->jumboarea.l.next; l != &w->jumboarea.l; l = l->next)
+	{
+		wedict_t *e = ((areagridlink_t*)l)->ed;
+		if (ovf.n == ovf.entscap)
+		{
+			ovf.entscap = ovf.entscap ? ovf.entscap * 2 : 256;
+			ovf.ents = BZ_Realloc(ovf.ents, sizeof(*ovf.ents) * ovf.entscap);
+		}
+		ovf.ents[ovf.n].ed = e;
+		VectorCopy(e->v->absmin, ovf.ents[ovf.n].mn);
+		VectorCopy(e->v->absmax, ovf.ents[ovf.n].mx);
+		ovf.ents[ovf.n].stamp = 0;
+		ovf.n++;
+	}
+	if (ovf.startcap < ncells + 1)
+	{
+		ovf.startcap = ncells + 1;
+		ovf.start = BZ_Realloc(ovf.start, sizeof(*ovf.start) * ovf.startcap);
+	}
+	memset(ovf.start, 0, sizeof(*ovf.start) * (ncells + 1));
+	for (i = 0; i < ovf.n; i++)
+	{
+		CALCAREAGRIDBOUNDS(w, ovf.ents[i].mn, ovf.ents[i].mx);
+		if ((maxg[0]-ming[0]) * (maxg[1]-ming[1]) > OVF_WIDE)
+		{
+			if (ovf.nwide == ovf.widecap)
+			{
+				ovf.widecap = ovf.widecap ? ovf.widecap * 2 : 64;
+				ovf.wide = BZ_Realloc(ovf.wide, sizeof(*ovf.wide) * ovf.widecap);
+			}
+			ovf.wide[ovf.nwide++] = i;
+			continue;
+		}
+		for (g[0] = ming[0]; g[0] < maxg[0]; g[0]++)
+			for (g[1] = ming[1]; g[1] < maxg[1]; g[1]++)
+				ovf.start[g[0] + g[1]*w->gridsize[0] + 1]++;
+	}
+	for (c = 0; c < ncells; c++)
+		ovf.start[c+1] += ovf.start[c];
+	total = ovf.start[ncells];
+	if (ovf.idxcap < (size_t)total)
+	{
+		ovf.idxcap = total;
+		ovf.idx = BZ_Realloc(ovf.idx, sizeof(*ovf.idx) * ovf.idxcap);
+	}
+	{	//fill: a cursor per cell, reusing start[c] shifted down one
+		int *cur = BZ_Malloc(sizeof(int) * ncells);
+		memcpy(cur, ovf.start, sizeof(int) * ncells);
+		for (i = 0; i < ovf.n; i++)
+		{
+			CALCAREAGRIDBOUNDS(w, ovf.ents[i].mn, ovf.ents[i].mx);
+			if ((maxg[0]-ming[0]) * (maxg[1]-ming[1]) > OVF_WIDE)
+				continue;
+			for (g[0] = ming[0]; g[0] < maxg[0]; g[0]++)
+				for (g[1] = ming[1]; g[1] < maxg[1]; g[1]++)
+					ovf.idx[cur[g[0] + g[1]*w->gridsize[0]]++] = i;
+		}
+		BZ_Free(cur);
+	}
+	ovf.ncells = ncells;
+	ovf.world = w;
+	ovf.gen = world_linkgen;
+	lw_stats.rebuilds++;
+}
+static void World_OverflowVisit (world_t *w, int i, moveclip_t *clip, const trace_t *base, int *changers)
+{
+	struct ovf_s *o = &ovf.ents[i];
+	if (o->stamp == ovf.stamp)
+		return;
+	o->stamp = ovf.stamp;
+	if (!World_MoveMeetsBox(clip, o->mn, o->mx))
+	{
+		lw_stats.boxskips++;
+		return;
+	}
+	o->ed->gridareasequence = areagridsequence;
+	World_ClipToEdictCounted(w, o->ed, clip, base, changers);
+}
+
+static void CSQC_LineWalkStats_f(void)
+{
+	extern world_t csqc_world;
+	link_t *l;
+	int n = 0, notsolid = 0, bsp = 0, trig = 0;
+	for (l = csqc_world.jumboarea.l.next; csqc_world.gridareas && l && l != &csqc_world.jumboarea.l; l = l->next)
+	{
+		wedict_t *e = ((areagridlink_t*)l)->ed;
+		n++;
+		if (e->v->solid == SOLID_NOT) notsolid++;
+		else if (e->v->solid == SOLID_BSP) bsp++;
+		else if (SOLID_ISTRIGGER(e->v->solid)) trig++;
+	}
+	Con_Printf("csqc overflow list: %i entities (%i SOLID_NOT, %i SOLID_BSP, %i triggers)\n", n, notsolid, bsp, trig);
+	{	//which classes, for the record (diagnostic)
+		const char *names[8]; int counts[8], nn = 0, i;
+		for (l = csqc_world.jumboarea.l.next; csqc_world.gridareas && csqc_world.progs && l && l != &csqc_world.jumboarea.l; l = l->next)
+		{
+			wedict_t *e = ((areagridlink_t*)l)->ed;
+			const char *cn = csqc_world.progs->StringToNative(csqc_world.progs, e->v->classname);
+			for (i = 0; i < nn && strcmp(names[i], cn); i++)
+				;
+			if (i < nn) counts[i]++;
+			else if (nn < 8) { names[nn] = cn; counts[nn++] = 1; }
+		}
+		for (i = 0; i < nn; i++)
+			Con_Printf("  %i x '%s'\n", counts[i], names[i]);
+	}
+	Con_Printf("csqc_linewalk %i: %u traces, %u redone the original way, %llu cells visited of %llu in their boxes; %u checked against the original walk, %u differed; %llu entity traces, %llu passed over by the move test, %llu overflow-grid rebuilds, %llu grid-list visits; %u entities with stale links now\n",
+		csqc_linewalk.ival, lw_stats.traces, lw_stats.fallbacks, lw_stats.cells, lw_stats.boxcells, lw_stats.checked, lw_stats.differed, lw_stats.traced, lw_stats.boxskips, lw_stats.rebuilds, lw_stats.visits, lw_stalecount);
+	memset(&lw_stats, 0, sizeof(lw_stats));
+}
+void CSQC_LineWalk_Register(const char *group)
+{
+	Cvar_Register(&csqc_linewalk, group);
+	Cmd_AddCommandD("csqc_linewalk_stats", CSQC_LineWalkStats_f, "Debug: print and reset the faster-trace counters.");
+}
+#endif
+
+#if defined(HAVE_CLIENT) && defined(CSQC_DAT)
+//Which traces take the fast path.  Point traces (hull 0: no box widening, no hull rounding) that hit only
+//SOLID_BSP and SOLID_PORTAL entities (MOVE_NOMONSTERS without MOVE_HITPROPS), with FTECONTENTS_BODY in
+//the mask (without it World_TransformedTrace reports allsolid for an unloaded model it never traced).
+//Their collision geometry lies inside the absbox World_LinkEdict computed, so the move test and the
+//footprint are exact for entities whose origin/angles/size/model last changed through a link
+//(setorigin/setsize/setmodel).  Engine-side exceptions mark the entity stale (lw_stale); QC field writes
+//cannot be seen, and this game's CSQC SOLID_BSP and SOLID_PORTAL entities all relink:
+//cl_sprites.qc Sprite_AddOccluder, cl_emit.qc drop solids, cl_portal.qc Portal_Refresh.
+static qboolean World_LineWalkEligible(const moveclip_t *clip)
+{
+	int i;
+	if ((clip->type & (MOVE_ENTCHAIN|MOVE_HITPROPS|MOVE_EVERYTHING|MOVE_OTHERONLY)) || !(clip->type & MOVE_NOMONSTERS))
+		return false;
+	if (!(clip->hitcontentsmask & FTECONTENTS_BODY))
+		return false;
+	for (i = 0; i < 3; i++)
+		if (clip->mins[i] || clip->maxs[i] || clip->mins2[i] || clip->maxs2[i] || IS_NAN(clip->start[i]) || IS_NAN(clip->end[i]))
+			return false;
+	return true;
+}
+
+//Patch 1363: the overflow list and the footprint's cells, every entity tested against the swept move
+//first.  An entity the move cannot reach cannot hit it or contain its start, so it never changes the
+//answer; with at most one entity that can, visiting order is irrelevant.  False: redo the original way.
+static qboolean World_ClipToAllLinksFast (world_t *w, moveclip_t *clip)
+{
+	int ming[2], maxg[2], g[2], r0, r1, changers = 0;
+	trace_t base = clip->trace;
+	areagridlink_t *node;
+
+	qboolean usegrid = true;
+
+	areagridsequence++;
+	if (ovf.world != w || ovf.gen != world_linkgen || ovf.ncells != w->gridsize[0] * w->gridsize[1])
+	{	//rebuild only once links have held still across a trace: code that relinks between traces walks the list
+		if (ovf.seenworld == w && ovf.seengen == world_linkgen)
+			World_OverflowRebuild(w);
+		else
+		{
+			ovf.seenworld = w;
+			ovf.seengen = world_linkgen;
+			usegrid = false;
+			World_ClipToLinksCounted(w, &w->jumboarea, clip, &base, &changers);
+		}
+	}
+	if (usegrid && ++ovf.stamp == 0)
+	{	//wrapped: no entry may look visited
+		int i;
+		for (i = 0; i < ovf.n; i++)
+			ovf.ents[i].stamp = 0;
+		ovf.stamp = 1;
+	}
+	if (usegrid)
+	{
+		int i;
+		for (i = 0; i < ovf.nwide; i++)
+			World_OverflowVisit(w, ovf.wide[i], clip, &base, &changers);
+	}
+	CALCAREAGRIDBOUNDS(w, clip->boxmins, clip->boxmaxs);
+	lw_stats.traces++;
+	lw_stats.boxcells += (unsigned long long)(maxg[0]-ming[0]) * (maxg[1]-ming[1]);
+	//row by row: cells of a row are adjacent in memory (order is irrelevant here, see above)
+	for (g[1] = ming[1]; g[1] < maxg[1]; g[1]++)
+	{
+		World_LineSpan(w, clip, 1, g[1], ming[0], maxg[0], &r0, &r1);
+		for (g[0] = r0; g[0] <= r1; g[0]++)
+		{
+			int c = g[0] + g[1]*w->gridsize[0], k;
+			node = &w->gridareas[c];
+			lw_stats.cells++;
+			for (k = usegrid ? ovf.start[c] : 0; usegrid && k < ovf.start[c+1]; k++)
+				World_OverflowVisit(w, ovf.idx[k], clip, &base, &changers);
+			if (node->l.next == &node->l)
+				continue;
+			World_ClipToLinksCounted(w, node, clip, &base, &changers);
+		}
+	}
+	if (changers > 1)
+	{
+		lw_stats.fallbacks++;
+		clip->trace = base;
+		return false;
+	}
+	if (csqc_linewalk.ival == 2)
+	{	//also walk the original way and compare every field the caller reads
+		trace_t fast = clip->trace;
+		clip->trace = base;
+		areagridsequence++;
+		World_ClipToLinks(w, &w->jumboarea, clip);
+		for (g[0] = ming[0]; g[0] < maxg[0]; g[0]++)
+			for (g[1] = ming[1]; g[1] < maxg[1]; g[1]++)
+				World_ClipToLinks(w, &w->gridareas[g[0] + g[1]*w->gridsize[0]], clip);
+		lw_stats.checked++;
+		if (fast.fraction != clip->trace.fraction || fast.truefraction != clip->trace.truefraction
+			|| fast.allsolid != clip->trace.allsolid || fast.startsolid != clip->trace.startsolid
+			|| fast.inopen != clip->trace.inopen || fast.inwater != clip->trace.inwater || fast.ent != clip->trace.ent
+			|| fast.entnum != clip->trace.entnum || fast.contents != clip->trace.contents || fast.surface != clip->trace.surface
+			|| fast.brush_id != clip->trace.brush_id || fast.brush_face != clip->trace.brush_face || fast.surface_id != clip->trace.surface_id
+			|| fast.triangle_id != clip->trace.triangle_id || fast.bone_id != clip->trace.bone_id
+			|| !VectorCompare(fast.endpos, clip->trace.endpos) || !VectorCompare(fast.plane.normal, clip->trace.plane.normal)
+			|| fast.plane.dist != clip->trace.plane.dist)
+			lw_stats.differed++;
+	}
+	return true;
+}
+#endif
+
 static void World_ClipToAllLinks (world_t *w, moveclip_t *clip)
 {
 	int ming[2], maxg[2], g[2];
+	qboolean skipempty = true;	//FTESurf Patch 2743: the server's world too
+#if defined(HAVE_CLIENT) && defined(CSQC_DAT)
+	extern world_t csqc_world;
+	if (csqc_linewalk.ival && w == &csqc_world && !lw_stalecount && World_LineWalkEligible(clip) && World_ClipToAllLinksFast(w, clip))
+		return;
+#endif
 	areagridsequence++;
 	World_ClipToLinks(w, &w->jumboarea, clip);
 
 	CALCAREAGRIDBOUNDS(w, clip->boxmins, clip->boxmaxs);
 
+#if defined(HAVE_CLIENT) && defined(CSQC_DAT)
+	skipempty = !!csqc_emptygrid.ival;
+#endif
 	for (    g[0] = ming[0]; g[0] < maxg[0]; g[0]++)
 		for (g[1] = ming[1]; g[1] < maxg[1]; g[1]++)
-		{
-			World_ClipToLinks(w, &w->gridareas[g[0] + g[1]*w->gridsize[0]], clip);
+		{	// Empty calls have no side effects. Keep every occupied head in order.
+			areagridlink_t *node = &w->gridareas[g[0] + g[1]*w->gridsize[0]];
+			if (node->l.next == &node->l && skipempty)
+				continue;
+			World_ClipToLinks(w, node, clip);
 		}
 }
 
@@ -2207,9 +2987,11 @@ static unsigned int World_ContentsOfLinks (world_t *w, areagridlink_t *node, vec
 		else
 			c = model->funcs.PointContents(model, NULL, pos_l);
 
-		if (c && touch->v->skin < 0)
+		if (c && touch->v->skin < 0 && !PMSLIDE_FLAGS_FROM_SKIN((int)touch->v->skin))
 		{	//if forcedcontents is set, then ALL brushes in this model are forced to the specified contents value.
 			//we achive this by tracing against ALL then forcing it after.
+			//FTESurf Patch 280: same exclusion as World_ClipMoveToEntity -- a slide tag
+			//would otherwise read as EMPTY to pointcontents().
 			unsigned int forcedcontents;
 			safeswitch((enum q1contents_e)(int)touch->v->skin)
 			{
@@ -2276,7 +3058,7 @@ static void World_ClipToLinks (world_t *w, areanode_t *node, moveclip_t *clip)
 		touch = EDICT_FROM_AREA(l);
 		if (touch->v->solid == SOLID_NOT)
 			continue;
-		if (touch == clip->passedict)
+		if (touch == clip->passedict || !World_PuzzleAllows(touch, clip->passedict))
 			continue;
 
 		/*if its a trigger, we only clip against it if the flags are aligned*/
@@ -2669,6 +3451,7 @@ qboolean SV_AntiKnockBack(world_t *w, client_t *client)
 	pmove.jump_held = frame->pmjumpheld;
 	pmove.waterjumptime = frame->pmwaterjumptime;
 	pmove.onladder = frame->pmonladder;
+	pmove.momlimit = client->momlimit;	pmove.momslide = client->momslide;	pmove.momcool = client->momcool;	//FTESurf Patch 882
 
 	//stuff not regenerated properly, shouldn't really be changing much or not very significant.
 	pmove.world = w;
@@ -2928,7 +3711,7 @@ trace_t World_Move (world_t *w, vec3_t start, vec3_t mins, vec3_t maxs, vec3_t e
 				touch = (wedict_t*)EDICT_NUM_PB(w->progs, i+1);
 				if (touch->v->solid == SOLID_NOT)
 					continue;
-				if (touch == clip.passedict)
+				if (touch == clip.passedict || !World_PuzzleAllows(touch, clip.passedict))
 					continue;
 				if (SOLID_ISTRIGGER(touch->v->solid))
 				{
@@ -3094,6 +3877,14 @@ void World_RBE_Shutdown(world_t *world)
 	wedict_t *ed;
 	if (!world->rbe)
 		return;
+#if defined(CSQC_DAT) && !defined(SERVERONLY) && defined(RAGDOLL)
+	{	//FTESurf Patch 2281: a ragdoll batch may still be stepping this world
+		extern world_t csqc_world;
+		extern void CSQC_RagJoin(void);
+		if (world == &csqc_world)
+			CSQC_RagJoin();
+	}
+#endif
 
 	if (world->progs)
 	{
@@ -3257,6 +4048,40 @@ static qboolean GenerateCollisionMesh_BSP(world_t *world, model_t *mod, wedict_t
 }
 
 #include "com_mesh.h"
+// P2643: a Source surface can address the model's entire vertex array. Don't
+// copy all of it into every surface of the collision mesh. Keep vertex order
+// within each surface and never weld across materials or LODs: Box3D uses
+// index pairs, not positions, to identify shared edges.
+static int CollisionMesh_PackSurface(const mesh_t *mesh, int *remap,
+	float *verts, int *elements, unsigned int base, float sc, const vec3_t center)
+{
+	int i, count = 0;
+	if (mesh->numindexes % 3)
+		return -1;
+	memset(remap, 0, mesh->numvertexes * sizeof(*remap));
+	for (i = 0; i < mesh->numindexes; i++)
+	{
+		if ((unsigned int)mesh->indexes[i] >= (unsigned int)mesh->numvertexes)
+			return -1;
+		remap[mesh->indexes[i]] = 1;
+	}
+	for (i = 0; i < mesh->numvertexes; i++)
+		if (remap[i])
+		{
+			vec3_t vs;
+			VectorScale(mesh->xyz_array[i], sc, vs);
+			VectorSubtract(vs, center, (verts + 3*(base+count)));
+			remap[i] = base + count++;
+		}
+	for (i = 0; i < mesh->numindexes; i += 3)
+	{
+		elements[i+0] = remap[mesh->indexes[i+2]];
+		elements[i+1] = remap[mesh->indexes[i+1]];
+		elements[i+2] = remap[mesh->indexes[i+0]];
+	}
+	return count;
+}
+
 static qboolean GenerateCollisionMesh_Alias(world_t *world, model_t *mod, wedict_t *ed, vec3_t geomcenter)
 {
 	mesh_t mesh;
@@ -3268,6 +4093,8 @@ static qboolean GenerateCollisionMesh_Alias(world_t *world, model_t *mod, wedict
 	int *ptr_elements;
 	float *ptr_verts;
 	float sc;	//nettest Patch 70: entity scale
+	unsigned int packed = 0, largest = 0;
+	int *remap = NULL;
 
 	numverts = 0;
 	numindexes = 0;
@@ -3283,6 +4110,8 @@ static qboolean GenerateCollisionMesh_Alias(world_t *world, model_t *mod, wedict
 	{
 		numverts += inf->numverts;
 		numindexes += inf->numindexes;
+		packed += min(inf->numverts, inf->numindexes);
+		largest = max(largest, inf->numverts);
 		inf = inf->nextsurf;
 	}
 
@@ -3291,8 +4120,18 @@ static qboolean GenerateCollisionMesh_Alias(world_t *world, model_t *mod, wedict
 		Con_DPrintf("entity %i (classname %s) has no geometry\n", NUM_FOR_EDICT(world->progs, (edict_t*)ed), PR_GetString(world->progs, ed->v->classname));
 		return false;
 	}
+#if defined(HAVE_CLIENT) && defined(CSQC_DAT)
+	// Both load-time preparation and later checks must use the same layout.
+	// Leave server physics, small meshes and dense vertex streams alone.
+	if ((mod->engineflags & MDLF_SOURCEPITCH) && numverts >= 4096 && packed <= numverts / 2)
+	{
+		extern world_t csqc_world;
+		if (world == &csqc_world)
+			remap = BZF_Malloc(largest * sizeof(*remap));
+	}
+#endif
 	ptr_elements = (int*)BZ_Malloc(numindexes*sizeof(*ptr_elements));
-	ptr_verts = (float*)BZ_Malloc(numverts*sizeof(vec3_t));
+	ptr_verts = (float*)BZ_Malloc((remap ? packed : numverts)*sizeof(vec3_t));
 
 	numverts = 0;
 	numindexes = 0;
@@ -3301,23 +4140,43 @@ static qboolean GenerateCollisionMesh_Alias(world_t *world, model_t *mod, wedict
 	while(inf)
 	{
 		Alias_GAliasBuildMesh(&mesh, NULL, inf, surfnum++, &re, false);
-		for (i = 0; i < mesh.numvertexes; i++)
-		{	//Patch 70: vert*sc - geomcenter (geomcenter already scaled)
-			vec3_t vs; VectorScale(mesh.xyz_array[i], sc, vs);
-			VectorSubtract(vs, geomcenter, (ptr_verts + 3*(numverts+i)));
-		}
-		for (i = 0; i < mesh.numindexes; i+=3)
+		if (remap)
 		{
-			//flip the triangles as we go
-			ptr_elements[numindexes+i+0] = numverts+mesh.indexes[i+2];
-			ptr_elements[numindexes+i+1] = numverts+mesh.indexes[i+1];
-			ptr_elements[numindexes+i+2] = numverts+mesh.indexes[i+0];
+			int n = -1;
+			if ((unsigned int)mesh.numvertexes == inf->numverts && (unsigned int)mesh.numindexes == inf->numindexes)
+				n = CollisionMesh_PackSurface(&mesh, remap, ptr_verts, ptr_elements + numindexes, numverts, sc, geomcenter);
+			if (n < 0)
+			{
+				BZ_Free(remap);
+				BZ_Free(ptr_elements);
+				BZ_Free(ptr_verts);
+				Alias_FlushCache();
+				return false;
+			}
+			numverts += n;
 		}
-		numverts += inf->numverts;
+		else
+		{
+			for (i = 0; i < mesh.numvertexes; i++)
+			{	//Patch 70: vert*sc - geomcenter (geomcenter already scaled)
+				vec3_t vs; VectorScale(mesh.xyz_array[i], sc, vs);
+				VectorSubtract(vs, geomcenter, (ptr_verts + 3*(numverts+i)));
+			}
+			for (i = 0; i < mesh.numindexes; i+=3)
+			{
+				//flip the triangles as we go
+				ptr_elements[numindexes+i+0] = numverts+mesh.indexes[i+2];
+				ptr_elements[numindexes+i+1] = numverts+mesh.indexes[i+1];
+				ptr_elements[numindexes+i+2] = numverts+mesh.indexes[i+0];
+			}
+			numverts += inf->numverts;
+		}
 		numindexes += inf->numindexes;
 		inf = inf->nextsurf;
 	}
 
+	if (remap)
+		BZ_Free(remap);
 	Alias_FlushCache();	//it got built using an entity on the stack, make sure other stuff doesn't get hurt.
 
 	ed->rbe.element3i = ptr_elements;

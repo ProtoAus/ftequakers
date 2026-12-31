@@ -245,9 +245,34 @@ struct pubprogfuncs_s
 	{
 		char	*tempstringbase;					//for engine's use. Store your base tempstring pointer here.
 		int		tempstringnum;						//for engine's use.
+		int		tempstringsize, tempstringcount;	//for engine's use: the pool's slot size and count (not in VM memory, where QC could change them)
 	} user;
+
+	//FTESurf Patch 800, appended so nothing above moves. SetProfiling takes effect only between calls
+	//(returns false while QC runs); ProfileExclude(true/false) brackets engine work called from QC;
+	//EnumProfile reports each function that ran, self and total in microseconds, and can reset.
+	pbool (PDECL *SetProfiling)					(pubprogfuncs_t *progfuncs, pbool on);
+	void (PDECL *ProfileExclude)				(pubprogfuncs_t *progfuncs, pbool begin);
+	void (PDECL *EnumProfile)					(pubprogfuncs_t *progfuncs, void (*cb)(void *ctx, const char *func, const char *file, double selfus, double totalus), void *ctx, pbool reset);
+	//FTESurf Patch 1451, appended: the tempstring collector's buffers allocated and touched now (NULL without THREADEDGC)
+	void (PDECL *PrewarmGC)						(pubprogfuncs_t *progfuncs);
+	pbool (PDECL *IsRunning)(pubprogfuncs_t *progfuncs); // callbacks must not re-enter an active VM
+	// One idle recorder callback: bounded GC-visible save, then restore and clear.
+	pbool (PDECL *SaveReserved)(pubprogfuncs_t *progfuncs);
+	void (PDECL *RestoreReserved)(pubprogfuncs_t *progfuncs);
+	//FTESurf P2080, appended: run the collector's start/finish check now if no QC is running (PR_RunGC's own rules)
+	void (PDECL *GCPoll)(pubprogfuncs_t *progfuncs);
+	//FTESurf Patch 2830, appended: by entity number, set by whatever may have changed a field of it: each write by QC here, and
+	//ED_WRITTEN for the engine's own. The server clears one as it looks (sv_ents.c). NULL: nothing keeps it.
+	unsigned char *entwritten;
 };
 
+typedef struct qcgcstats_s
+{	//FTESurf P2080: kept by qclib for the engine (main thread only); see progexterns_t.gcstats
+	size_t totalbytes, totalallocs;		//temp bytes (header and rounding included) and allocations ever made: never reset
+	size_t windowbytes, windowallocs;	//...since the last collection started
+	pbool collecting;					//a threaded collection is running (it finishes on the main thread)
+} qcgcstats_t;
 typedef struct progexterns_s {
 	int progsversion;	//PROGSTRUCT_VERSION
 
@@ -293,6 +318,11 @@ typedef struct progexterns_s {
 	int edictsize;	//size of edict_t
 
 	void *user;	/*contains the owner's world reference in FTE*/
+	int gcwritewatch;	//FTESurf Patch 1481: pr_gc_writewatch (initlib.c PR_QCGC_Snapshot)
+	size_t gcbytetrigger;	//FTESurf P2080: also start a collection once this many temp bytes are new (0: off; the server's only)
+	size_t gcalloctrigger;	//FTESurf P2080: ...or once this many temps are new (0: off)
+	qcgcstats_t *gcstats;	//FTESurf P2080: if set, qclib keeps it up to date
+	const int *jit;	//FTESurf Patch 2936: machine code (pr_jit64.c) while this is nonzero; NULL: never
 } progparms_t, progexterns_t;
 
 #if defined(QCLIBDLL_EXPORTS)
@@ -303,6 +333,7 @@ typedef struct progexterns_s {
 	#endif
 #endif
 pubprogfuncs_t * PDECL InitProgs(progparms_t *ext);
+int PR_FindStringField(pubprogfuncs_t *progfuncs, unsigned int field, unsigned int first, const char *match);	//FTESurf Patch 3030: find() by a text field
 
 typedef union eval_s
 {	//FIXME: we should not be using a leading underscore here. that is reserved for libc.
@@ -322,7 +353,7 @@ typedef union eval_s
 #define PR_CURRENT	-1
 #define PR_ANY	-2	//not always valid. Use for finding funcs
 #define PR_ANYBACK -3
-#define PROGSTRUCT_VERSION 4
+#define PROGSTRUCT_VERSION 5
 
 
 #ifndef DLL_PROG

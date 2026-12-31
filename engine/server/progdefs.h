@@ -140,6 +140,14 @@ typedef struct nqglobalvars_s
 	pvec_t *spawnparamglobals[NUM_SPAWN_PARMS];
 	string_t *parm_string;
 	pint_t *serverid;
+
+	// FTESurf Patch 675: read-only native PlayerPreThink command context.
+	pvec_t *input_cmd_kind;
+	pvec_t *input_cmd_sequence_lo;
+	pvec_t *input_cmd_sequence_hi;
+	pvec_t *input_cmd_msec;
+	pvec_t *input_cmd_piece_msec;
+	pvec_t *input_cmd_offset_msec;
 } globalptrs_t;
 
 #define P_VEC(v) (pr_global_struct->v)
@@ -313,6 +321,8 @@ and the extension fields are added on the end and can have extra vm-specific stu
 	comfieldfloat(light_lev,"This is the radius of an entity's light. This is not normally used by the engine, but is used for realtime lights (ones that are enabled with the pflags field).")\
 	comfieldfloat(style,"Used by the light util to decide how an entity's light should animate. On an entity with pflags set, this also affects realtime lights.")\
 	comfieldfloat(pflags,"Realtime lighting flags")	\
+	comfieldfloat(puzzle_slot,"Nonzero on a private map entity: only this player slot can touch, trace or ride it.")\
+	comfieldfloat(puzzle_view,"Optional spectator snapshot slot. Never changes the viewer's physical slot.")\
 	HALFLIFEMODEL_FIELDS
 
 #ifdef HEXEN2
@@ -365,6 +375,8 @@ and the extension fields are added on the end and can have extra vm-specific stu
 	comfieldfloat(bonecontrol3,"Halflife model format bone controller. On player models, this typically affects the spine's yaw.")	/*FTE_CSQC_HALFLIFE_MODELS*/\
 	comfieldfloat(bonecontrol4,"Halflife model format bone controller. On player models, this typically affects the spine's yaw.")	/*FTE_CSQC_HALFLIFE_MODELS*/\
 	comfieldfloat(bonecontrol5,"Halflife model format bone controller. This typically affects the mouth.")	/*FTE_CSQC_HALFLIFE_MODELS*/\
+	comfieldfloat(body,"Halflife model format bodygroup selector. Chooses between the alternative submodels of each bodypart - a barney's holstered/drawn/absent pistol, an hgrunt's head and weapon variants.")	/*FTE_CSQC_HALFLIFE_MODELS*/\
+	comfieldfloat(animrate,"Halflife pev->framerate: a multiplier on the playback speed of the sequence named by .frame. 0 (the default, and every entity that never sets it) means 1.0 - normal speed. NEGATIVE plays the sequence BACKWARDS from its end, which is what a node-graph transition walked in reverse needs. Named animrate rather than framerate because framerate is a widely used mapper key in GoldSrc maps and binding it to an engine field would silently animate every cycler_sprite and env_sprite at its own key value.")	/*FTE_CSQC_HALFLIFE_MODELS*/\
 	comfieldfloat(subblendfrac,"Weird animation value specific to halflife models. On player models, this typically affects the spine's pitch, or yaw, or...")	/*FTE_CSQC_HALFLIFE_MODELS*/\
 	comfieldfloat(subblend2frac,"Weird animation value specific to halflife models. I've no idea what this does, probably nothing for most models.")	/*FTE_CSQC_HALFLIFE_MODELS*/\
 	comfieldfloat(basesubblendfrac,"See basebone")	/*FTE_CSQC_HALFLIFE_MODELS+FTE_CSQC_BASEFRAME*/\

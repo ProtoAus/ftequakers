@@ -321,7 +321,7 @@ skipwhite:
 	{
 		while (data[1] && (data[0] != '*' || data[1] != '/'))
 			data++;
-		data+=2;
+		data += data[1]?2:1;	//FTESurf: an unclosed comment stops at the end, never past it
 		goto skipwhite;
 	}
 
@@ -329,6 +329,7 @@ skipwhite:
 // handle quoted strings specially
 	if (c == '\"')
 	{
+		int lastc = 0;	//FTESurf: the last char read, stored or not (past the cap qcc_token[len-1] is not it)
 		data++;
 		do
 		{
@@ -361,7 +362,7 @@ skipwhite:
 			{
 //				printf("ERROR: Unterminated string\n");
 				qcc_token[len] = 0;
-				return (char*)data;
+				return (char*)data-1;	//FTESurf: at the end, so the next call sees it (it used to start past the end)
 			}
 			else if (c=='\n' || c=='\r')
 			{	//new lines are awkward.
@@ -369,18 +370,16 @@ skipwhite:
 				//terminating the string on a new line thus has compatbility issues.
 				//while "wad" "c:\foo\" does happen in the TF community (fucked tools)
 				//so \r\n terminates the string if the last char was an escaped quote, but not otherwise.
-				if (len > 0 && qcc_token[len-1] == '\"')
+				if (lastc == '\"')
 				{
 //					printf("ERROR: new line in string\n");
 					qcc_token[len] = 0;
 					return (char*)data;
 				}
 			}
-			if (len >= sizeof(qcc_token)-1)
-				;
-			else
-				qcc_token[len] = c;
-			len++;
+			if (len < sizeof(qcc_token)-1)	//FTESurf: len never passes the buffer, so every terminator above stays inside it
+				qcc_token[len++] = c;
+			lastc = c;
 		} while (1);
 	}
 

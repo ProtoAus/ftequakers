@@ -29,6 +29,7 @@ The engine has a few builtins.
 
 #ifdef PSET_SCRIPT
 
+#include "p_texanim.h"
 
 #ifdef FTE_TARGET_WEB
 #define rand myrand	//emscripten's libc is doing a terrible job of this.
@@ -89,6 +90,7 @@ static float psintable[256];
 
 static qboolean P_LoadParticleSet(char *name, qboolean implicit, qboolean showwarning);
 static void R_Particles_KillAllEffects(void);
+static int pscript_census_last;	//FTESurf Patch 272: see PScript_LoadedCensus; reset by PScript_Shutdown
 
 static void buildsintable(void)
 {
@@ -103,6 +105,7 @@ typedef struct particle_s
 {
 	struct particle_s	*next;
 	float		die;
+	float		birthtime, lifetime;
 
 // driver-usable fields
 	vec3_t		org;
@@ -119,6 +122,8 @@ typedef struct particle_s
 	} state;
 // drivers never touch the following fields
 	float		rotationspeed;
+	vec3_t		orbitorg;	//FTESurf Patch 1017: what an orbit type turns about (its effect's origin)
+	vec3_t		udnorm;		//FTESurf P2304: an orientdir udecal's plane normal (its spawn dir)
 } particle_t;
 
 typedef struct clippeddecal_s
@@ -201,6 +206,7 @@ typedef struct {
 	float stretch;
 	float minstretch;	//limits the particle's length to a multiple of its width.
 	int premul;	//0: direct rgba. 1: rgb*a,a (blend). 2: rgb*a,0 (add).
+	int orientdir;	//FTESurf P2304: a udecal lies across its spawn dir (Source orientation_type 2 on a control point)
 } plooks_t;
 
 //these could be deltas or absolutes depending on ramping mode.
@@ -272,6 +278,10 @@ typedef struct part_type_s {
 	float s1, t1, s2, t2;	//texture coords
 	float texsstride;	//addition for s for each random slot.
 	int randsmax;	//max times the stride can be added
+	int numtexframes;
+	particle_texframe_t *texframes;
+	particle_texanim_t texanim;
+	float texanimrate;
 
 	plooks_t *slooks;	//shared looks, so state switches don't apply between particles so much.
 	plooks_t looks;		//
@@ -281,6 +291,9 @@ typedef struct part_type_s {
 
 	float rotationstartmin, rotationstartrand;
 	float rotationmin, rotationrand;
+	float orbitrate;	//FTESurf Patch 1017: radians/sec about orbitaxis through the effect's origin
+	vec3_t orbitaxis;
+	vec3_t shellbias;	//FTESurf Patch 1017: SM_SHELL's direction scale, world x y z
 
 	float scaledelta;
 	float countextra;
@@ -321,6 +334,7 @@ typedef struct part_type_s {
 		SM_FIELD, //field = synced field (brightfield, etc)
 		SM_DISTBALL, // uneven distributed ball
 		SM_MESHSURFACE, //distributed roughly evenly over the surface of the mesh
+		SM_SHELL,	//FTESurf Patch 1017: Source's sphere shell, world-aligned: radius spawnparam1..2, bias shellbias
 		SM_FIXMEWARNING,	//for people to use to mark placeholder effects.
 	} spawnmode;
 
@@ -372,6 +386,23 @@ typedef struct part_type_s {
 	unsigned int state;
 #define PS_INRUNLIST 0x1 // particle type is currently in execution list
 } part_type_t;
+
+/* UVs remain per-particle driver fields, so every animation frame still
+ * shares the original texture/material batch. Legacy effects take no lookup. */
+static void P_UpdateParticleTexAnim(part_type_t *type, particle_t *p, double age)
+{
+	if (type->numtexframes)
+	{
+		int index = P_TexAnimFrame(type->texframes, type->numtexframes,
+			type->texanim, age, p->lifetime, type->texanimrate);
+		if (index >= 0)
+		{
+			const particle_texframe_t *f = &type->texframes[index];
+			p->s1 = f->s1; p->t1 = f->t1;
+			p->s2 = f->s2; p->t2 = f->t2;
+		}
+	}
+}
 
 typedef struct pcfg_s
 {
@@ -434,6 +465,7 @@ static void FinishParticleType(part_type_t *ptype);
 static void QDECL R_ParticleDesc_Callback(struct cvar_s *var, char *oldvalue);
 
 extern cvar_t r_particledesc;
+extern cvar_t r_part_keepuser;	//FTESurf Patch 272
 extern cvar_t r_part_rain_quantity;
 extern cvar_t r_particle_tracelimit;
 extern cvar_t r_part_splashlimit;
@@ -588,6 +620,12 @@ static void PScript_RetintEffect(part_type_t *to, part_type_t *from, const char 
 	{
 		to->ramp = BZ_Malloc(to->rampindexes * sizeof(*to->ramp));
 		memcpy(to->ramp, from->ramp, to->rampindexes * sizeof(*to->ramp));
+	}
+
+	if (to->texframes)
+	{
+		to->texframes = BZ_Malloc(to->numtexframes * sizeof(*to->texframes));
+		memcpy(to->texframes, from->texframes, to->numtexframes * sizeof(*to->texframes));
 	}
 
 	//'from' might still have some links so we need to clear those out.
@@ -757,6 +795,10 @@ static void P_LoadTexture(part_type_t *ptype, qboolean warn)
 	if (!ptype->looks.shader)
 	{
 		/*okay, so no shader, generate a shader that matches the legacy/shaderless mode*/
+		//FTESurf Patch 658: the `sort unlitdecal` ones ask for defaultsprite#TWICE or #TWICEC. The GL
+		//renderer drew that bucket twice a frame until 658 (gl_backend.c, GLBE_DrawWorld) and every effect
+		//written against it was tuned over the double blend; the permutation writes the same result in
+		//one. BM_BLENDCOLOUR has no single-blend equivalent and is drawn once at what it says.
 		switch(ptype->looks.blendmode)
 		{
 		case BM_BLEND:
@@ -764,7 +806,7 @@ static void P_LoadTexture(part_type_t *ptype, qboolean warn)
 			namepostfix = "_blend";
 			defaultshader =
 				"{\n"
-					"program defaultsprite\n"
+					"program defaultsprite#TWICE\n"
 					"nomipmaps\n"
 					"sort unlitdecal\n"
 					"{\n"
@@ -864,7 +906,7 @@ static void P_LoadTexture(part_type_t *ptype, qboolean warn)
 			namepostfix = "_invmoda";
 			defaultshader =
 				"{\n"
-					"program defaultsprite\n"
+					"program defaultsprite#TWICE\n"
 					"nomipmaps\n"
 					"sort unlitdecal\n"
 					"{\n"
@@ -884,7 +926,7 @@ static void P_LoadTexture(part_type_t *ptype, qboolean warn)
 			namepostfix = "_invmodc";
 			defaultshader =
 				"{\n"
-					"program defaultsprite\n"
+					"program defaultsprite#TWICEC\n"
 					"nomipmaps\n"
 					"sort unlitdecal\n"
 					"{\n"
@@ -904,7 +946,7 @@ static void P_LoadTexture(part_type_t *ptype, qboolean warn)
 			namepostfix = "_sub";
 			defaultshader =
 				"{\n"
-					"program defaultsprite\n"
+					"program defaultsprite#TWICEC\n"
 					"nomipmaps\n"
 					"sort unlitdecal\n"
 					"{\n"
@@ -943,6 +985,21 @@ static void P_LoadTexture(part_type_t *ptype, qboolean warn)
 					"}\n"
 				"}\n";
 			break;
+		}
+
+		//FTESurf Patch 658: beams and fans go through the render queue, not the unlitdecal bucket, and
+		//were drawn once all along: the plain program for them, under a name of its own.
+		if (ptype->looks.type == PT_BEAM || ptype->looks.type == PT_VBEAM || ptype->looks.type == PT_SPARKFAN)
+		{
+			static char plain[1024], plainname[32];
+			char *perm = strstr(defaultshader, "#TWICE");
+			if (perm)
+			{
+				Q_snprintfz(plain, sizeof(plain), "%.*s%s", (int)(perm-defaultshader), defaultshader, perm+((perm[6]=='C')?7:6));
+				Q_snprintfz(plainname, sizeof(plainname), "%s1", namepostfix);
+				defaultshader = plain;
+				namepostfix = plainname;
+			}
 		}
 
 		memset(&tn, 0, sizeof(tn));
@@ -1059,6 +1116,8 @@ static void P_ResetToDefaults(part_type_t *ptype)
 		BZ_Free(ptype->models);
 	if (ptype->sounds)
 		BZ_Free(ptype->sounds);
+	if (ptype->texframes)
+		BZ_Free(ptype->texframes);
 
 	//reset everything we're too lazy to specifically set
 	memset(ptype, 0, sizeof(*ptype));
@@ -1093,6 +1152,7 @@ static void P_ResetToDefaults(part_type_t *ptype)
 	VectorSet(ptype->dl_scales, 0, 1, 1);
 	ptype->looks.stretch = 0.05;
 
+	ptype->texanimrate = 1;
 	ptype->randsmax = 1;
 	ptype->s2 = 1;
 	ptype->t2 = 1;
@@ -1100,9 +1160,114 @@ static void P_ResetToDefaults(part_type_t *ptype)
 
 void Cmd_if_f(void);
 
+/*
+FTESurf P1972: a particle set's file is particle data. P_LoadParticleSet keeps its
+text here and queues only "r_partfile <id>", so sets still load in order with the
+built-in ones; r_partfile parses the text itself. While it does, the block parser
+takes its lines from the file (split as Cbuf_GetNext splits them), so none of the
+file's text reaches the command buffer. A typed or exec'd r_part reads the buffer.
+*/
+typedef struct partfile_s
+{
+	struct partfile_s *next;
+	unsigned int id;
+	qboolean weak;
+	size_t size;	//counted in part_filebytes
+	char *text;
+	char name[1];
+} partfile_t;
+static partfile_t *part_files;		//waiting for their r_partfile, oldest first
+static size_t part_filebytes;		//held by part_files and part_filecur; see PART_MAXWAITING
+static partfile_t *part_filecur;	//being parsed (still set at a command's start only if an error jumped out of the parse)
+static unsigned int part_fileseq;
+static const char *part_filetext;	//the rest of part_filecur's text while it is parsed, else NULL
+static const char *part_fileline;	//the start of the line P_GetLine last returned from it
+
+static char *P_GetLine(qboolean ignoresemicolon)
+{
+	static char line[1024];	//Cbuf_GetNext's limit
+	const char *start, *s;
+	char *text;
+	int quotes;
+	qboolean comment;
+
+	if (!part_filetext)
+		return Cbuf_GetNext(Cmd_ExecLevel, ignoresemicolon);
+
+	do
+	{
+		start = part_fileline = part_filetext;
+		quotes = 0;
+		comment = false;
+		for (s = start; *s && *s != '\n'; s++)
+		{
+			if (*s == '"')
+				quotes++;
+			if (!(quotes&1) && !comment && s[0] == '/' && s[1] == '/')
+				comment = true;
+			if (!(quotes&1) && !comment && *s == ';' && !ignoresemicolon)
+				break;
+		}
+		if (s - start >= sizeof(line)-1)
+		{	//that physical line is skipped; the rest of the file is still read
+			Con_Printf("Statement too long\n");
+			s = strchr(start, '\n');
+			part_filetext = s?s+1:start + strlen(start);
+			text = "";
+			continue;
+		}
+		memcpy(line, start, s - start);
+		line[s - start] = 0;
+		part_filetext = *s?s+1:s;
+
+		text = line;
+		while (*text == ' ' || *text == '\t')
+			text++;
+	} while (!*text && *part_filetext);
+	return text;
+}
+static void P_PutLineBack(char *line)
+{
+	if (part_filetext)
+		part_filetext = part_fileline;
+	else
+		Cbuf_InsertText(line, Cmd_ExecLevel, true);
+}
+static void P_FreeParticleFile(partfile_t *pf)
+{
+	part_filebytes -= pf->size;
+	BZ_Free(pf->text);
+	Z_Free(pf);
+}
+static void P_DropWaitingFiles(qboolean keepown)
+{	//their sets were forgotten with the effects; the queued r_partfile lines find nothing
+	//Patch 3055: keepown: but not text of no set, which r_part_keepuser spares once it is loaded
+	partfile_t *pf, **link = &part_files;
+	while ((pf = *link))
+	{
+		if (keepown && !*pf->name && !pf->weak)
+		{
+			link = &pf->next;
+			continue;
+		}
+		*link = pf->next;
+		P_FreeParticleFile(pf);
+	}
+}
+static void P_AbandonParticleFile(void)
+{
+	if (!part_filecur)
+		return;
+	P_FreeParticleFile(part_filecur);
+	part_filecur = NULL;
+	part_filetext = part_fileline = NULL;
+	*part_parsenamespace = 0;
+	part_parseweak = false;
+}
+
 //Uses FTE's multiline console stuff.
 //This is the function that loads the effect descriptions (via console).
-void P_ParticleEffect_f(void)
+static void P_ParseEffect(void)
 {
 	char *var, *value;
 	char *buf;
@@ -1127,12 +1292,12 @@ void P_ParticleEffect_f(void)
 		return;
 	}
 
-	buf = Cbuf_GetNext(Cmd_ExecLevel, false);
+	buf = P_GetLine(false);
 	while (*buf && *buf <= ' ')
 		buf++;	//no whitespace please.
 	if (*buf != '{')
 	{
-		Cbuf_InsertText(buf, Cmd_ExecLevel, true);
+		P_PutLineBack(buf);
 		Con_Printf("This is a multiline command and should be used within config files\n");
 		return;
 	}
@@ -1150,9 +1315,14 @@ void P_ParticleEffect_f(void)
 	if (!pe_script_enabled || (part_parseweak && ptype->loaded==2))
 	{
 		int depth = 1;
+		//FTESurf Patch 272: this silence cost three shipped builds -- a config
+		//exec'd from default.cfg lands here before Renderer_Start and nothing
+		//says so.  Still silent at developer 0, by design (r_part.c: "suck up
+		//stray r_part commands"), but not at developer 1.
+		Con_DPrintf("r_part %s: discarded (%s)\n", var, pe_script_enabled?"weak parse, a user-loaded effect of that name exists":"the scripted particle system is not running yet");
 		while(1)
 		{
-			buf = Cbuf_GetNext(Cmd_ExecLevel, false);
+			buf = P_GetLine(false);
 			if (!*buf)
 				return;
 
@@ -1226,7 +1396,7 @@ void P_ParticleEffect_f(void)
 
 	while(1)
 	{
-		buf = Cbuf_GetNext(Cmd_ExecLevel, false);
+		buf = P_GetLine(false);
 		if (!*buf)
 		{
 			Con_Printf("Unexpected end of buffer with effect %s\n", ptype->name);
@@ -1238,7 +1408,7 @@ void P_ParticleEffect_f(void)
 		if (*buf == '}')
 			break;
 
-		Cmd_TokenizeString(buf, true, true);
+		Cmd_TokenizeString(buf, !part_filetext, true);	//P1972: no $ expansion in a file's text
 		var = Cmd_Argv(0);
 		value = Cmd_Argv(1);
 
@@ -1246,7 +1416,10 @@ void P_ParticleEffect_f(void)
 		if (!strcmp(var, "if"))
 		{
 			//cheesy way to handle if statements inside particle configs.
-			Cmd_if_f();
+			if (part_filetext)	//P1972: its branches would be commands
+				Con_Printf(CON_WARNING "%s.%s: \"if\" is ignored in a particle file\n", ptype->config, ptype->name);
+			else
+				Cmd_if_f();
 		}
 		else if (!strcmp(var, "shader"))
 		{
@@ -1254,7 +1427,7 @@ void P_ParticleEffect_f(void)
 				Q_strncpyz(ptype->texname, value, sizeof(ptype->texname));
 			else
 				Q_strncpyz(ptype->texname, ptype->name, sizeof(ptype->texname));
-			buf = Cbuf_GetNext(Cmd_ExecLevel, true);
+			buf = P_GetLine(true);
 			while (*buf && *buf <= ' ')
 				buf++;	//no leading whitespace please.
 			if (*buf == '{')
@@ -1267,7 +1440,7 @@ void P_ParticleEffect_f(void)
 				str[2] = 0;
 				while(nest)
 				{
-					buf = Cbuf_GetNext(Cmd_ExecLevel, true);
+					buf = P_GetLine(true);
 					if (!*buf)
 					{
 						Con_Printf("Unexpected end of buffer with effect %s\n", ptype->name);
@@ -1289,7 +1462,7 @@ void P_ParticleEffect_f(void)
 				BZ_Free(str);
 			}
 			else
-				Cbuf_InsertText(buf, Cmd_ExecLevel, true);
+				P_PutLineBack(buf);
 		}
 		else if (!strcmp(var, "texture") || !strcmp(var, "linear_texture") || !strcmp(var, "nearest_texture") || !strcmp(var, "nearesttexture"))
 		{
@@ -1317,6 +1490,55 @@ void P_ParticleEffect_f(void)
 
 			if (ptype->randsmax < 1 || ptype->texsstride == 0)
 				ptype->randsmax = 1;
+		}
+		else if (!strcmp(var, "texframe"))
+		{
+			particle_texframe_t frame;
+			float duration;
+			char *end;
+			int i;
+			qboolean valid = Cmd_Argc() == 6 && ptype->numtexframes < PARTICLE_TEXFRAME_MAX;
+			duration = strtod(value, &end);
+			valid = valid && *value && !*end && isfinite(duration) && duration > 0;
+			frame.end = duration + (ptype->numtexframes ? ptype->texframes[ptype->numtexframes-1].end : 0);
+			valid = valid && isfinite(frame.end) && frame.end <= 1000000 &&
+				(!ptype->numtexframes || frame.end > ptype->texframes[ptype->numtexframes-1].end);
+			for (i = 0; i < 4; i++)
+			{
+				float coord = strtod(Cmd_Argv(i+2), &end);
+				valid = valid && *Cmd_Argv(i+2) && !*end && isfinite(coord) && coord >= 0 && coord <= 1;
+				if (i == 0) frame.s1 = coord;
+				if (i == 1) frame.t1 = coord;
+				if (i == 2) frame.s2 = coord;
+				if (i == 3) frame.t2 = coord;
+			}
+			valid = valid && frame.s1 != frame.s2 && frame.t1 != frame.t2;
+			if (!valid)
+				Con_Printf("%s.%s: invalid/oversized texframe (duration s1 t1 s2 t2)\n", ptype->config, ptype->name);
+			else
+			{
+				ptype->texframes = BZ_Realloc(ptype->texframes, (ptype->numtexframes+1) * sizeof(*ptype->texframes));
+				ptype->texframes[ptype->numtexframes++] = frame;
+			}
+		}
+		else if (!strcmp(var, "texanim"))
+		{
+			particle_texanim_t mode;
+			char *end;
+			float rate = Cmd_Argc() == 3 ? strtod(Cmd_Argv(2), &end) : 1;
+			qboolean valid = Cmd_Argc() == 2 || (Cmd_Argc() == 3 && *Cmd_Argv(2) && !*end);
+			if (!strcmp(value, "static")) mode = PTEX_STATIC;
+			else if (!strcmp(value, "lifetime")) mode = PTEX_LIFETIME;
+			else if (!strcmp(value, "loop")) mode = PTEX_LOOP;
+			else if (!strcmp(value, "clamp")) mode = PTEX_CLAMP;
+			else { mode = PTEX_STATIC; valid = false; }
+			if (!valid || !isfinite(rate) || rate < 0 || rate > 1000000)
+				Con_Printf("%s.%s: invalid texanim (static/lifetime/loop/clamp [rate])\n", ptype->config, ptype->name);
+			else
+			{
+				ptype->texanim = mode;
+				ptype->texanimrate = rate;
+			}
 		}
 		else if (!strcmp(var, "atlas"))
 		{	//atlas countineachaxis first [last]
@@ -1370,6 +1592,20 @@ void P_ParticleEffect_f(void)
 				ptype->rotationstartrand = atof(Cmd_Argv(2))*M_PI/180-ptype->rotationstartmin;
 			else
 				ptype->rotationstartrand = 0;
+		}
+		else if (!strcmp(var, "orientdir"))
+			ptype->looks.orientdir = !!atoi(value);	//FTESurf P2304: dir is a udecal's plane normal, not a speed
+		else if (!strcmp(var, "orbit"))
+		{	//FTESurf Patch 1017: orbit <degrees/sec> [axis x y z]: Source's Movement Rotate Particle Around Axis
+			ptype->orbitrate = atof(value)*M_PI/180;
+			VectorSet(ptype->orbitaxis, 0, 0, 1);
+			if (Cmd_Argc() > 4)
+				VectorSet(ptype->orbitaxis, atof(Cmd_Argv(2)), atof(Cmd_Argv(3)), atof(Cmd_Argv(4)));
+			else if (Cmd_Argc() > 2)
+				Con_DPrintf("%s.%s: orbit axis needs x y z; using 0 0 1\n", ptype->config, ptype->name);
+			if (!isfinite(ptype->orbitrate) || !isfinite(ptype->orbitaxis[0]) || !isfinite(ptype->orbitaxis[1]) ||
+				!isfinite(ptype->orbitaxis[2]) || !VectorNormalize(ptype->orbitaxis))
+				ptype->orbitrate = 0;
 		}
 		else if (!strcmp(var, "rotationspeed"))
 		{
@@ -1975,6 +2211,8 @@ parsefluid:
 			}
 			else if (!strcmp(value, "distball"))
 				ptype->spawnmode = SM_DISTBALL;
+			else if (!strcmp(value, "shell"))
+				ptype->spawnmode = SM_SHELL;
 			else if (!strcmp(value, "box"))
 				ptype->spawnmode = SM_BOX;
 			else
@@ -1988,6 +2226,20 @@ parsefluid:
 				if (Cmd_Argc()>3)
 					ptype->spawnparam2 = atof(Cmd_Argv(3));
 				ptype->spawnparam1 = atof(Cmd_Argv(2));
+			}
+			if (ptype->spawnmode == SM_SHELL)
+			{	//FTESurf Patch 1017: spawnmode shell <min> <max> [bias x y z]
+				VectorSet(ptype->shellbias, 1, 1, 1);
+				if (Cmd_Argc() > 6)
+					VectorSet(ptype->shellbias, atof(Cmd_Argv(4)), atof(Cmd_Argv(5)), atof(Cmd_Argv(6)));
+				else if (Cmd_Argc() > 4)
+					Con_DPrintf("%s.%s: shell bias needs x y z; using 1 1 1\n", ptype->config, ptype->name);
+				if (!isfinite(ptype->spawnparam1) || !isfinite(ptype->spawnparam2) || !isfinite(ptype->shellbias[0]) ||
+					!isfinite(ptype->shellbias[1]) || !isfinite(ptype->shellbias[2]))
+				{
+					ptype->spawnparam1 = ptype->spawnparam2 = 0;
+					VectorSet(ptype->shellbias, 1, 1, 1);
+				}
 			}
 		}
 		else if (!strcmp(var, "type"))
@@ -2351,6 +2603,52 @@ parsefluid:
 		ptype->rotationstartmin = 1/128.0;
 }
 
+void P_ParticleEffect_f(void)
+{
+	P_AbandonParticleFile();
+	P_ParseEffect();
+}
+
+//FTESurf P1972: r_partfile <id>, queued by P_LoadParticleSet. Only "r_part <name>" blocks are read.
+void P_ParticleFile_f(void)
+{
+	unsigned int id = strtoul(Cmd_Argv(1), NULL, 10);
+	partfile_t *pf, **link;
+	qboolean warned = false;
+	char *line;
+
+	P_AbandonParticleFile();
+	for (link = &part_files; (pf = *link); link = &pf->next)
+	{
+		if (pf->id == id)
+			break;
+	}
+	if (!pf)
+		return;
+	*link = pf->next;
+
+	part_filecur = pf;
+	Q_strncpyz(part_parsenamespace, pf->name, sizeof(part_parsenamespace));
+	part_parseweak = pf->weak;
+	part_filetext = pf->text;
+	while (*(line = P_GetLine(false)))
+	{
+		Cmd_TokenizeString(line, false, false);
+		if (Cmd_Argc() == 2 && !Q_strcasecmp(Cmd_Argv(0), "r_part"))
+			P_ParseEffect();
+		else if (Cmd_Argc() && !warned)
+		{
+			warned = true;
+			Con_Printf(CON_WARNING "particles/%s.cfg: only \"r_part <name>\" blocks are read; other lines (the first: \"%s\") are ignored\n", pf->name, Cmd_Argv(0));
+		}
+	}
+	part_filecur = NULL;
+	part_filetext = part_fileline = NULL;
+	*part_parsenamespace = 0;
+	part_parseweak = false;
+	P_FreeParticleFile(pf);
+}
+
 qboolean PScript_Query(int typenum, int body, char *outstr, int outstrlen)
 {
 #ifndef QUAKETC
@@ -2477,6 +2775,18 @@ qboolean PScript_Query(int typenum, int body, char *outstr, int outstrlen)
 			Q_strncatz(outstr, va("tcoords %g %g %g %g %g %i %g\n", ptype->s1, ptype->t1, ptype->s2, ptype->t2, 1.0f, ptype->randsmax, ptype->texsstride), outstrlen);
 		}
 
+		if (ptype->numtexframes)
+		{
+			static const char *const modes[] = {"static", "lifetime", "loop", "clamp"};
+			Q_strncatz(outstr, va("texanim %s %.9g\n", modes[ptype->texanim], ptype->texanimrate), outstrlen);
+			for (i = 0; i < ptype->numtexframes; i++)
+			{
+				particle_texframe_t *f = &ptype->texframes[i];
+				Q_strncatz(outstr, va("texframe %.9g %.9g %.9g %.9g %.9g\n",
+					f->end - (i ? ptype->texframes[i-1].end : 0), f->s1, f->t1, f->s2, f->t2), outstrlen);
+			}
+		}
+
 		if (ptype->count || ptype->countrand || ptype->countextra || all)
 			Q_strncatz(outstr, va("count %g %g %g\n", ptype->count, ptype->countrand, ptype->countextra), outstrlen);
 		if (ptype->rainfrequency != 1 || all)
@@ -2564,6 +2874,9 @@ qboolean PScript_Query(int typenum, int body, char *outstr, int outstrlen)
 		case SM_MESHSURFACE:
 			Q_strncatz(outstr, va("spawnmode meshsurface\n"), outstrlen);
 			break;
+		case SM_SHELL:
+			Q_strncatz(outstr, va("spawnmode shell %g %g %g %g %g\n", ptype->spawnparam1, ptype->spawnparam2, ptype->shellbias[0], ptype->shellbias[1], ptype->shellbias[2]), outstrlen);
+			break;
 		case SM_FIXMEWARNING:
 			Q_strncatz(outstr, va("placeholder\n"), outstrlen);
 			break;
@@ -2618,6 +2931,8 @@ qboolean PScript_Query(int typenum, int body, char *outstr, int outstrlen)
 			Q_strncatz(outstr, va("rotationstart %g %g\n", ptype->rotationstartmin*180/M_PI, (ptype->rotationstartmin+ptype->rotationstartrand)*180/M_PI), outstrlen);
 		if (ptype->rotationmin || ptype->rotationrand || all)
 			Q_strncatz(outstr, va("rotationspeed %g %g\n", ptype->rotationmin*180/M_PI, (ptype->rotationmin+ptype->rotationrand)*180/M_PI), outstrlen);
+		if (ptype->orbitrate || all)
+			Q_strncatz(outstr, va("orbit %g %g %g %g\n", ptype->orbitrate*180/M_PI, ptype->orbitaxis[0], ptype->orbitaxis[1], ptype->orbitaxis[2]), outstrlen);
 
 		if (ptype->flags & (PT_TROVERWATER | PT_TRUNDERWATER))
 		{
@@ -2677,10 +2992,15 @@ qboolean PScript_Query(int typenum, int body, char *outstr, int outstrlen)
 #ifdef HAVE_LEGACY
 static void P_ExportAllEffects_f(void)
 {
-	char effect[8192];
+	char effect[65536]; /* includes the bounded arbitrary-UV frame table */
 	int i, assoc, n;
 	vfsfile_t *outf;
 	char fname[64] = "particles/export.cfg";
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
 	FS_CreatePath("particles/", FS_GAMEONLY);
 	outf = FS_OpenVFS(fname, "wb", FS_GAMEONLY);
 	if (!outf)
@@ -2877,6 +3197,19 @@ static void FinishParticleType(part_type_t *ptype)
 	else if (ptype->ramp && !ptype->rampmode)
 	{
 		Con_Printf("%s.%s: Particle has a ramp but no ramp mode\n", ptype->config, ptype->name);
+	}
+	if (ptype->texanim != PTEX_STATIC && !ptype->numtexframes)
+	{
+		Con_Printf("%s.%s: texanim has no texframes\n", ptype->config, ptype->name);
+		ptype->texanim = PTEX_STATIC;
+	}
+	if (ptype->numtexframes && ptype->looks.type != PT_NORMAL)
+	{
+		Con_Printf("%s.%s: texframes require type normal\n", ptype->config, ptype->name);
+		BZ_Free(ptype->texframes);
+		ptype->texframes = NULL;
+		ptype->numtexframes = 0;
+		ptype->texanim = PTEX_STATIC;
 	}
 	r_plooksdirty = true;
 }
@@ -3425,6 +3758,11 @@ static void P_ConvertEffectInfo_f(void)
 	char effect[1024];
 	char fname[64] = "particles/effectinfo.cfg";
 
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
 	R_Particles_KillAllEffects();
 	P_ImportEffectInfo_Name("effectinfo");
 
@@ -3483,6 +3821,12 @@ static qboolean PScript_InitParticles (void)
 {
 	int		i;
 
+	//FTESurf Patch 272: say which case this is.  Only "fresh" reaches the
+	//forced r_particledesc callback below, and it starts from an empty table
+	//(PScript_Shutdown frees part_type and zeroes r_numparticles together);
+	//"already inited" returns before it.  The count is here so a log reader
+	//can see that, rather than have to trust it.
+	Con_DPrintf("^5particles^7 PScript_InitParticles: %s, %i types in the table\n", r_numparticles?"already inited":"fresh", numparticletypes);
 	if (r_numparticles)	//already inited
 		return true;
 
@@ -3553,6 +3897,8 @@ static qboolean PScript_InitParticles (void)
 
 static void PScript_Shutdown (void)
 {
+	//FTESurf Patch 272: frees the whole type table, names included.
+	Con_DPrintf("^5particles^7 PScript_Shutdown: freeing %i types\n", numparticletypes);
 	pe_script_enabled = false;
 
 	if (fallback)
@@ -3578,6 +3924,7 @@ static void PScript_Shutdown (void)
 	pe_size3			= P_INVALID;
 	pe_defaulttrail		= P_INVALID;
 
+	P_DropWaitingFiles(false);	//P1972
 	while(loadedconfigs)
 	{
 		pcfg_t *cfg;
@@ -3595,11 +3942,14 @@ static void PScript_Shutdown (void)
 			BZ_Free(part_type[numparticletypes].sounds);
 		if (part_type[numparticletypes].ramp)
 			BZ_Free(part_type[numparticletypes].ramp);
+		if (part_type[numparticletypes].texframes)
+			BZ_Free(part_type[numparticletypes].texframes);
 	}
 	BZ_Free (part_type);
 	part_type = NULL;
 	part_run_list = NULL;
 	fallback = NULL;
+	pscript_census_last = 0;	//FTESurf Patch 272: the census counts from an empty table again.
 
 	BZ_Free (particles);
 	BZ_Free (beams);
@@ -3615,6 +3965,9 @@ static void PScript_Shutdown (void)
 P_ClearParticles
 ===============
 */
+//FTESurf Patch 1701: set by the void overview's edge clear (pr_csqc.c, P1345): drop live particles, keep each type's
+//shader and models. Reloading them all cost ~375 ms on ahop_coast's first overview frame; only a map change needs it.
+qboolean pscript_clearkeeplooks;
 static void PScript_ClearParticles (void)
 {
 	int		i;
@@ -3643,7 +3996,7 @@ static void PScript_ClearParticles (void)
 
 	particletime = cl.time;
 
-	for (i = 0; i < numparticletypes; i++)
+	for (i = 0; i < numparticletypes && !pscript_clearkeeplooks; i++)
 	{
 		P_LoadTexture(&part_type[i], false);
 	}
@@ -3663,6 +4016,11 @@ static void P_ExportBuiltinSet_f(void)
 	char *file = NULL;
 	int i;
 
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
 	if (!*efname)
 	{
 		Con_Printf("Please name the built in effect (faithful, spikeset, tsshaft, minimal or highfps)\n");
@@ -3689,21 +4047,103 @@ static void P_ExportBuiltinSet_f(void)
 }
 #endif
 
+/*FTESurf P1972: set names come from servers, csqc, models, maps and a saved r_particledesc,
+  so one may not name a path: particles/<name>.cfg is the only file a set can read.*/
+static qboolean P_SetNameSafe(const char *name)
+{
+	size_t i;
+	if (*name == '.' || strstr(name, ".."))
+		return false;
+	for (i = 0; name[i]; i++)
+	{
+		char c = name[i];
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
+			return false;
+	}
+	return i > 0 && i < MAX_QPATH-16;	//room for particles/ and .cfg
+}
+#define PART_MAXFILE (1024*1024)
+#define PART_MAXWAITING (4*1024*1024)	//all queued files together, until their r_partfile lines run (the largest World of Surf file is 145 KB)
+static qboolean P_QueueParticleText(const char *name, const char *text, size_t len, qboolean implicit, int level)
+{	//len is without the zero, and no more than PART_MAXFILE
+	partfile_t *pf, **link;
+	pf = Z_Malloc(sizeof(*pf) + strlen(name));
+	pf->text = BZ_Malloc(len+1);
+	memcpy(pf->text, text, len);
+	pf->text[len] = 0;
+	pf->id = ++part_fileseq;
+	pf->weak = implicit;
+	pf->size = len + strlen(name);
+	part_filebytes += pf->size;
+	strcpy(pf->name, name);
+	for (link = &part_files; *link; link = &(*link)->next)
+		;
+	*link = pf;
+	if (!Cbuf_AddText(va("\nr_partfile %u\n", pf->id), level))
+	{	//the buffer is full: nothing would ever parse it
+		*link = NULL;
+		P_FreeParticleFile(pf);
+		return false;
+	}
+	return true;
+}
+qboolean PScript_QueueText(const char *text, size_t len, int level)
+{	//in no set and not weak, like the blocks of an exec'd config
+	if (len > PART_MAXFILE || len > PART_MAXWAITING - part_filebytes || memchr(text, 0, len))
+		return false;
+	return P_QueueParticleText("", text, len, false, level);
+}
+static qboolean P_QueueParticleFile(const char *name, qboolean implicit, int level)
+{
+	char path[MAX_QPATH];
+	char *file, *text;
+	size_t len;
+	qofs_t size;
+
+	Q_snprintfz(path, sizeof(path), "particles/%s.cfg", name);
+	size = FS_LoadFile(path, (void**)&file);
+	if (!file)
+		return false;
+	text = file;
+	if (size >= 3 && !memcmp(text, "\xef\xbb\xbf", 3))
+		text += 3;	//as exec
+	len = strlen(text);	//to the first zero, as the buffer took it
+	if (len > PART_MAXFILE)
+	{
+		Con_Printf(CON_WARNING "%s is too big to load as particles (%u bytes, %u at most)\n", path, (unsigned)len, PART_MAXFILE);
+		FS_FreeFile(file);
+		return true;	//found: no fallback set
+	}
+	if (len + strlen(name) > PART_MAXWAITING - part_filebytes)
+	{	//as the command buffer refused text past its limit, the set stays unloaded until the next map
+		Con_Printf(CON_WARNING "%s not loaded: %u bytes of particle sets are already waiting to load\n", path, (unsigned)part_filebytes);
+		FS_FreeFile(file);
+		return true;
+	}
+	P_QueueParticleText(name, text, len, implicit, level);
+	FS_FreeFile(file);
+	return true;
+}
+
 static qboolean P_LoadParticleSet(char *name, qboolean implicit, qboolean showwarning)
 {
-	char *file;
 	int i;
 	int restrictlevel = Cmd_FromGamecode() ? RESTRICT_SERVER : RESTRICT_LOCAL;
 	pcfg_t *cfg;
 
 	if (!*name)
 		return false;
+	if (!P_SetNameSafe(name))
+	{
+		Con_DPrintf("particle set name refused: only letters, digits, _ - and . (%.32s)\n", name);
+		return false;
+	}
 
 	//protect against configs being loaded multiple times. this can easily happen with namespaces (especially if an effect is missing).
 	for (cfg = loadedconfigs; cfg; cfg = cfg->next)
 	{
 		//already loaded?
-		if (!strcmp(cfg->name, name))
+		if (!Q_strcasecmp(cfg->name, name))	//FTESurf: as the file system finds the file
 			return false;
 	}
 	cfg = Z_Malloc(sizeof(*cfg) + strlen(name));
@@ -3742,20 +4182,7 @@ static qboolean P_LoadParticleSet(char *name, qboolean implicit, qboolean showwa
 		}
 	}
 
-	if (!strncmp(name, "./", 2))
-		FS_LoadFile(va("%s.cfg", name+2), (void**)&file);
-	else
-		FS_LoadFile(va("particles/%s.cfg", name), (void**)&file);
-	if (!file && strchr(name, '/'))
-		FS_LoadFile(va("%s.cfg", name), (void**)&file);
-	if (file)
-	{
-		Cbuf_AddText(va("\nr_part namespace %s %i\n", name, implicit), restrictlevel);
-		Cbuf_AddText(file, restrictlevel);
-		Cbuf_AddText("\nr_part namespace \"\" 0\n", restrictlevel);
-		FS_FreeFile(file);
-	}
-	else
+	if (!P_QueueParticleFile(name, implicit, restrictlevel))	//P1972: never the buffer itself
 	{
 #ifdef HAVE_LEGACY
 		if (!strcmp(name, "effectinfo"))
@@ -3773,25 +4200,113 @@ static qboolean P_LoadParticleSet(char *name, qboolean implicit, qboolean showwa
 	return true;
 }
 
+/*
+  FTESurf Patch 272: WHO UNLOADED THE EFFECTS.
+
+  Build 51b's effect set (particles/ftesurf.cfg, 35 types) parsed at
+  CSQC_WorldLoaded and was dead by the first active frame: r_exportalleffects
+  dumped all 35 with their names intact and EMPTY bodies, which is loaded == 0
+  (PScript_Query, above).  Names intact rules out PScript_Shutdown.  Every
+  writer of the flag was read and none can run in that window on paper, and a
+  settled-state run (ftesurf/cfg/testrun/b51e.cfg) cleared, one trigger at a
+  time, the serverinfo burst (Cvar_ForceCheatVars re-sets r_particledesc to
+  its own value, and an unchanged set never reaches the callback), a full
+  shader rescan+reload, a respawn, and an unchanged r_particledesc set.
+
+  So count instead of arguing.  This runs once per frame and from the
+  connect-sequence chokepoints (P_LoadedCensus in r_part.c) and prints only
+  when the number of loaded types CHANGES, so the log line above it is the
+  culprit.  developer 2; one integer compare per frame otherwise.
+*/
+//pscript_census_last is declared at the top of the file and reset by PScript_Shutdown, so a
+//vid_restart is blamed on its own "freeing" line and not on the next frame.
+void PScript_LoadedCensus(const char *where)
+{
+	int i, n = 0;
+	if (developer.ival < 2)
+		return;
+	for (i = 0; i < numparticletypes; i++)
+		if (part_type[i].loaded)
+			n++;
+	if (n != pscript_census_last)
+	{
+		Con_Printf("^5particles^7 loaded types %i -> %i of %i, at %s\n", pscript_census_last, n, numparticletypes, where);
+		pscript_census_last = n;
+	}
+}
+
 static void R_Particles_KillAllEffects(void)
 {
-	int i;
+	int i, kept = 0, unloaded = 0;
 	pcfg_t *cfg;
+
+	//FTESurf Patch 272: the only writer that zeroes loaded on every type and
+	//keeps the names.  Say so when it runs; the log line above names the caller.
+	//The verdict line comes AFTER the loop, so that a pass which keeps every
+	//type never reads like a kill to someone grepping for "unloaded".
+	Con_DPrintf("^5particles^7 R_Particles_KillAllEffects: %i types in the table (cls.state %i, r_particledesc \"%s\")\n", numparticletypes, cls.state, r_particledesc.string);
 
 	for (i = 0; i < numparticletypes; i++)
 	{
+		/*
+		  FTESurf Patch 272: an effect defined by an explicit `r_part` -- from
+		  the console, an exec, or a CSQC localcmd exec (config "", loaded 2)
+		  -- belongs to no set that r_particledesc names, so a change of set
+		  does not unload it.
+
+		  Without this, the four cl_parse.c sites that force this callback on
+		  every map load to pick up per-map sets (all four by the cvar's ALIAS,
+		  r_particlesdesc, which no grep for r_particledesc finds) unloaded
+		  the 35 effects the CSQC had just exec'd at CSQC_WorldLoaded, a few
+		  milliseconds earlier in CL_RequestNextDownload.  ftesurf/logs/b51e.log:
+		      loaded types 0 -> 35 of 35, at frame
+		      r_particledesc callback: "classic" -> "classic" (cls.state 3)
+		      R_Particles_KillAllEffects: unloading 35 types
+		      Sending stringcmd prespawn 1 0 0
+		      loaded types 35 -> 0 of 35, at frame
+		  Three shipped builds drew no particles because of it, and it is why
+		  the per-map psys configs read 0 particles too.  Sets (config != "")
+		  and implicitly-loaded effects (loaded 1) are reset exactly as before.
+		  r_part_keepuser 0 is the old engine.
+		*/
+		if (r_part_keepuser.ival && part_type[i].loaded == 2 && !*part_type[i].config)
+		{
+			kept++;
+			continue;
+		}
+		if (part_type[i].loaded)
+			unloaded++;	//only what was actually alive; a table that was already dead reads "unloaded 0"
 		*part_type[i].texname = '\0';
 		part_type[i].scale = 0;
 		part_type[i].loaded = 0;
-		if (part_type->ramp)
-			BZ_Free(part_type->ramp);
-		part_type->ramp = NULL;
+		if (part_type[i].ramp)	//FTESurf Patch 272: was part_type->ramp -- element 0, every iteration.
+			BZ_Free(part_type[i].ramp);
+		part_type[i].ramp = NULL;
+		//FTESurf Patch 272: a killed type can still have particles in flight,
+		//and the update loop ramps them through type->ramp with no loaded
+		//gate -- so the mode goes with the table, or the free above is a NULL
+		//dereference waiting for a ramped set to be swapped mid-map.
+		part_type[i].rampmode = RAMP_NONE;
+		part_type[i].rampindexes = 0;
+		if (part_type[i].texframes)
+			BZ_Free(part_type[i].texframes);
+		part_type[i].texframes = NULL;
+		part_type[i].numtexframes = 0;
+		part_type[i].texanim = PTEX_STATIC;
 	}
+	Con_DPrintf("^5particles^7 R_Particles_KillAllEffects: unloaded %i, kept %i (r_part_keepuser %i)\n", unloaded, kept, r_part_keepuser.ival);
 //	numparticletypes = 0;
 //	BZ_Free(part_type);
 //	part_type = NULL;
 
-	f_modified_particles = false;
+	if (!kept)	//FTESurf Patch 272: a surviving console-loaded effect is still a modification.
+		f_modified_particles = false;
+
+	//FTESurf Patch 272: texnames changed, so the shared-looks aliasing at the
+	//top of PScript_DrawParticleTypes must be redone -- and that loop now skips
+	//unloaded types, so a kept type never draws through a dead one's looks
+	//after the next map's P_LoadTexture pass hands the dead one a default shader.
+	r_plooksdirty = true;
 
 	if (fallback)
 	{
@@ -3799,6 +4314,7 @@ static void R_Particles_KillAllEffects(void)
 		fallback = NULL;
 	}
 
+	P_DropWaitingFiles(r_part_keepuser.ival);	//P1972
 	while(loadedconfigs)
 	{
 		cfg = loadedconfigs;
@@ -3817,6 +4333,10 @@ static void QDECL R_ParticleDesc_Callback(struct cvar_s *var, char *oldvalue)
 
 	if (qrenderer == QR_NONE)
 		return; // don't bother parsing early
+
+	//FTESurf Patch 272: this callback fires only on a CHANGED value (Cvar_SetCore)
+	//or a forced callback (PScript_InitParticles, textedit).  Name the transition.
+	Con_DPrintf("^5particles^7 r_particledesc callback: \"%s\" -> \"%s\" (cls.state %i)\n", oldvalue?oldvalue:"", var->string, cls.state);
 
 	R_Particles_KillAllEffects();
 
@@ -3870,8 +4390,13 @@ static void P_ReadPointFile_f (void)
 	int pt_pointfile;
 	unsigned int spawned = 0, total = 0;
 
+	if (!cl.worldmodel)
+	{
+		Con_Printf("No world loaded\n");
+		return;
+	}
 	COM_StripExtension(cl.worldmodel->name, name, sizeof(name));
-	strcat(name, ".pts");
+	Q_strncatz(name, ".pts", sizeof(name));
 
 	f = FS_OpenVFS(name, "rb", FS_GAME);
 	if (!f)
@@ -4265,6 +4790,49 @@ static vec2_t	avelocities[NUMVERTEXNORMALS];
 
 
 
+//FTESurf Patch 1017: a uniform direction scaled by shellbias at radius spawnparam1..spawnparam2,
+//world-aligned like Source's Position Within Sphere Random, written into the effect's frame so the
+//axis-relative apply after the switch puts it back in world space. ofsvec (spawnvel's multiplier) is
+//box mode's random cube, so spawnvel keeps its spread meaning.
+static void PScript_ShellOffset(part_type_t *ptype, vec3_t axis[3], vec3_t ofsvec, vec3_t arsvec)
+{
+	vec3_t u;
+	float r;
+	int n;
+	for (n = 0; n < 16; n++)
+	{
+		u[0] = crandom();
+		u[1] = crandom();
+		u[2] = crandom();
+		r = DotProduct(u, u);
+		if (r <= 1 && r > 0.0025)
+			break;
+	}
+	u[0] *= ptype->shellbias[0];
+	u[1] *= ptype->shellbias[1];
+	u[2] *= ptype->shellbias[2];
+	if (!VectorNormalize(u))
+		VectorSet(u, 1, 0, 0);
+	r = ptype->spawnparam1 + frandom()*(ptype->spawnparam2 - ptype->spawnparam1);
+	arsvec[0] = DotProduct(u, axis[0])*r;
+	arsvec[1] = DotProduct(u, axis[1])*r;
+	arsvec[2] = DotProduct(u, axis[2])*r;
+	ofsvec[0] = crandom();
+	ofsvec[1] = crandom();
+	ofsvec[2] = crandom();
+}
+
+//FTESurf Patch 1017: v turned about the unit axis k by the angle whose cosine and sine are c and s.
+static void PScript_OrbitTurn(vec3_t v, const vec3_t k, float c, float s)
+{
+	vec3_t kxv;
+	float kv = DotProduct(k, v);
+	CrossProduct(k, v, kxv);
+	v[0] = v[0]*c + kxv[0]*s + k[0]*kv*(1-c);
+	v[1] = v[1]*c + kxv[1]*s + k[1]*kv*(1-c);
+	v[2] = v[2]*c + kxv[2]*s + k[2]*kv*(1-c);
+}
+
 static void PScript_ApplyOrgVel(vec3_t oorg, vec3_t ovel, vec3_t eforg, vec3_t axis[3], int pno, int pmax, part_type_t *ptype)
 {
 	vec3_t ofsvec, arsvec;
@@ -4447,6 +5015,9 @@ static void PScript_ApplyOrgVel(vec3_t oorg, vec3_t ovel, vec3_t eforg, vec3_t a
 			arsvec[1] = ofsvec[1]*ptype->areaspread;
 			arsvec[2] = ofsvec[2]*ptype->areaspreadvert;
 		}
+		break;
+	case SM_SHELL:
+		PScript_ShellOffset(ptype, axis, ofsvec, arsvec);
 		break;
 	default: // SM_BALL, SM_CIRCLE
 		ofsvec[0] = hrandom();
@@ -4666,9 +5237,11 @@ static void PScript_AddDecals(void *vctx, vec3_t *fte_restrict points, size_t nu
 		vec[0] = vec[2]*ptype->rgbrandsync[0] + frandom()*(1-ptype->rgbrandsync[0]);
 		vec[1] = vec[2]*ptype->rgbrandsync[1] + frandom()*(1-ptype->rgbrandsync[1]);
 		vec[2] = vec[2]*ptype->rgbrandsync[2] + frandom()*(1-ptype->rgbrandsync[2]);
-		d->rgba[0] += vec[0]*ptype->rgbrand[0] + ptype->rgbchange[0]*d->die;
-		d->rgba[1] += vec[1]*ptype->rgbrand[1] + ptype->rgbchange[1]*d->die;
-		d->rgba[2] += vec[2]*ptype->rgbrand[2] + ptype->rgbchange[2]*d->die;
+		//FTESurf Patch 1012: pre-ageing (die = randdie*frandom) stops at rgbchangetime like the per-frame
+		//update; uncapped, a particle born past the window kept a colour beyond its target forever.
+		d->rgba[0] += vec[0]*ptype->rgbrand[0] + ptype->rgbchange[0]*min(d->die, ptype->rgbchangetime);
+		d->rgba[1] += vec[1]*ptype->rgbrand[1] + ptype->rgbchange[1]*min(d->die, ptype->rgbchangetime);
+		d->rgba[2] += vec[2]*ptype->rgbrand[2] + ptype->rgbchange[2]*min(d->die, ptype->rgbchangetime);
 
 		d->die = particletime + ptype->die - d->die;
 
@@ -5061,9 +5634,9 @@ static int PScript_RunParticleEffectState (vec3_t org, vec3_t dir, float count, 
 				p->org[1] = p->org[2]*ptype->rgbrandsync[1] + frandom()*(1-ptype->rgbrandsync[1]);
 				p->org[2] = p->org[2]*ptype->rgbrandsync[2] + frandom()*(1-ptype->rgbrandsync[2]);
 
-				p->rgba[0] += p->org[0]*ptype->rgbrand[0] + ptype->rgbchange[0]*p->die;
-				p->rgba[1] += p->org[1]*ptype->rgbrand[1] + ptype->rgbchange[1]*p->die;
-				p->rgba[2] += p->org[2]*ptype->rgbrand[2] + ptype->rgbchange[2]*p->die;
+				p->rgba[0] += p->org[0]*ptype->rgbrand[0] + ptype->rgbchange[0]*min(p->die, ptype->rgbchangetime);
+				p->rgba[1] += p->org[1]*ptype->rgbrand[1] + ptype->rgbchange[1]*min(p->die, ptype->rgbchangetime);
+				p->rgba[2] += p->org[2]*ptype->rgbrand[2] + ptype->rgbchange[2]*min(p->die, ptype->rgbchangetime);
 
 #if 0
 				PScript_ApplyOrgVel(p->org, p->vel, org, axis, i, pcount, ptype);
@@ -5204,6 +5777,9 @@ static int PScript_RunParticleEffectState (vec3_t org, vec3_t dir, float count, 
 						arsvec[2] = ofsvec[2]*ptype->areaspreadvert;
 					}
 					break;
+				case SM_SHELL:
+					PScript_ShellOffset(ptype, axis, ofsvec, arsvec);
+					break;
 				default: // SM_BALL, SM_CIRCLE
 					{
 						ofsvec[0] = hrandom();
@@ -5228,7 +5804,10 @@ static int PScript_RunParticleEffectState (vec3_t org, vec3_t dir, float count, 
 				orgadd = ptype->orgadd + frandom()*ptype->randomorgadd;
 				veladd = ptype->veladd + frandom()*ptype->randomveladd;
 #if 1
-				if (dir)
+				VectorClear(p->udnorm);
+				if (ptype->looks.orientdir && dir && VectorNormalize2(dir, p->udnorm) > 0)
+					veladd = 0;	//FTESurf P2304: the dir was the plane, not a speed
+				else if (dir)
 					veladd *= VectorLength(dir);
 				VectorMA(p->vel, ofsvec[0]*ptype->spawnvel, axis[0], p->vel);
 				VectorMA(p->vel, ofsvec[1]*ptype->spawnvel, axis[1], p->vel);
@@ -5280,8 +5859,12 @@ static int PScript_RunParticleEffectState (vec3_t org, vec3_t dir, float count, 
 #endif
 
 				p->die = particletime + ptype->die - p->die;
+				p->birthtime = particletime;
+				p->lifetime = p->die - particletime;
+				P_UpdateParticleTexAnim(ptype, p, 0);
 
 				VectorCopy(p->org, p->oldorg);
+				VectorCopy(org, p->orbitorg);
 			}
 		}
 
@@ -5839,6 +6422,7 @@ static void P_ParticleTrailSpawn (vec3_t startpos, vec3_t end, part_type_t *ptyp
 		free_particles = p->next;
 		p->next = ptype->particles;
 		ptype->particles = p;
+		VectorClear(p->udnorm);	//FTESurf P2304: a trail drop lies flat (no spawn dir)
 
 		p->die = ptype->randdie*frandom();
 		p->scale = ptype->scale+ptype->scalerand*frandom();
@@ -5879,9 +6463,9 @@ static void P_ParticleTrailSpawn (vec3_t startpos, vec3_t end, part_type_t *ptyp
 		p->org[1] = p->org[2]*ptype->rgbrandsync[1] + frandom()*(1-ptype->rgbrandsync[1]);
 		p->org[2] = p->org[2]*ptype->rgbrandsync[2] + frandom()*(1-ptype->rgbrandsync[2]);
 
-		p->rgba[0] += p->org[0]*ptype->rgbrand[0] + ptype->rgbchange[0]*p->die;
-		p->rgba[1] += p->org[1]*ptype->rgbrand[1] + ptype->rgbchange[1]*p->die;
-		p->rgba[2] += p->org[2]*ptype->rgbrand[2] + ptype->rgbchange[2]*p->die;
+		p->rgba[0] += p->org[0]*ptype->rgbrand[0] + ptype->rgbchange[0]*min(p->die, ptype->rgbchangetime);
+		p->rgba[1] += p->org[1]*ptype->rgbrand[1] + ptype->rgbchange[1]*min(p->die, ptype->rgbchangetime);
+		p->rgba[2] += p->org[2]*ptype->rgbrand[2] + ptype->rgbchange[2]*min(p->die, ptype->rgbchangetime);
 
 		VectorClear (p->vel);
 		if (ptype->emittime < 0)
@@ -6083,6 +6667,10 @@ static void P_ParticleTrailSpawn (vec3_t startpos, vec3_t end, part_type_t *ptyp
 		}
 
 		p->die = particletime + ptype->die - p->die;
+		p->birthtime = particletime;
+		p->lifetime = p->die - particletime;
+		VectorCopy(p->org, p->orbitorg);	//FTESurf Patch 1017: a trail particle turns about its own spawn point
+		P_UpdateParticleTexAnim(ptype, p, 0);
 		VectorCopy(p->org, p->oldorg);
 	}
 
@@ -6211,6 +6799,10 @@ static void GL_DrawTexturedParticle(int count, particle_t **plist, plooks_t *typ
 	while (count--)
 	{
 		p = *plist++;
+
+		// AddA uses SRC_ALPHA, ONE. A fade past zero subtracts light on a float target.
+		if (p->rgba[3] <= 0 && type->blendmode == BM_ADDA)
+			continue;
 
 		if (pscriptmesh.numvertexes >= BUFFERVERTS-4)
 		{
@@ -6824,7 +7416,16 @@ static void R_AddUnclippedDecal(scenetris_t *t, particle_t *p, plooks_t *type)
 	Vector2Set(cl_strisvertt[cl_numstrisvert+2], p->s2, p->t2);
 	Vector2Set(cl_strisvertt[cl_numstrisvert+3], p->s2, p->t1);
 
-//	if (p->vel[1] == 1)
+	if (type->orientdir && DotProduct(p->udnorm, p->udnorm) > 0.5)
+	{	//FTESurf P2304: across the spawn dir, its front to the eye (a Source material may cull its back)
+		vec3_t fn, eye;
+		VectorVectors(p->udnorm, sdir, tdir);
+		CrossProduct(sdir, tdir, fn);
+		VectorSubtract(r_refdef.vieworg, p->org, eye);
+		if (DotProduct(fn, eye) < 0)
+			VectorNegate(tdir, tdir);
+	}
+	else
 	{
 		VectorSet(sdir, 1, 0, 0);
 		VectorSet(tdir, 0, 1, 0);
@@ -6877,6 +7478,10 @@ static void R_AddUnclippedDecal(scenetris_t *t, particle_t *p, plooks_t *type)
 static void R_AddTexturedParticle(scenetris_t *t, particle_t *p, plooks_t *type)
 {
 	float scale, x, y;
+
+	// Same guard as the sorted path: leave the simulated fade and lifetime alone.
+	if (p->rgba[3] <= 0 && type->blendmode == BM_ADDA)
+		return;
 
 	if (cl_numstrisvert+4 > cl_maxstrisvert)
 		cl_stris_ExpandVerts(cl_maxstrisvert+64*4);
@@ -6983,7 +7588,7 @@ static void PScript_DrawParticleTypes (void)
 	particle_t		*p, *kill;
 	clippeddecal_t *d, *dkill;
 	ramp_t *ramp;
-	float grav;
+	float grav, orbitc, orbits;
 	vec3_t friction;
 	scenetris_t *scenetri;
 	float dist;
@@ -7027,7 +7632,7 @@ static void PScript_DrawParticleTypes (void)
 			part_type[i].slooks = &part_type[i].looks;
 			for (j = i-1; j-- > 0;)
 			{
-				if (!memcmp(&part_type[i].looks, &part_type[j].looks, sizeof(plooks_t)))
+				if (part_type[j].loaded && !memcmp(&part_type[i].looks, &part_type[j].looks, sizeof(plooks_t)))	//FTESurf Patch 272: never alias a live type to a dead one's looks
 				{
 					part_type[i].slooks = part_type[j].slooks;
 					break;
@@ -7094,7 +7699,7 @@ static void PScript_DrawParticleTypes (void)
 	{
 		if (type->clippeddecals)
 		{
-			if (cl_numstris && cl_stris[cl_numstris-1].shader == type->looks.shader && cl_stris[cl_numstris-1].flags == 0)
+			if (cl_numstris && cl_stris[cl_numstris-1].shader == type->looks.shader && cl_stris[cl_numstris-1].flags == BEF_PARTICLE)
 				scenetri = &cl_stris[cl_numstris-1];
 			else
 			{
@@ -7105,7 +7710,7 @@ static void PScript_DrawParticleTypes (void)
 				}
 				scenetri = &cl_stris[cl_numstris++];
 				scenetri->shader = type->looks.shader;
-				scenetri->flags = 0;
+				scenetri->flags = BEF_PARTICLE;	//FTESurf Patch 2325: a tag for r_wireframe_particles
 				scenetri->firstidx = cl_numstrisidx;
 				scenetri->firstvert = cl_numstrisvert;
 				scenetri->numvert = 0;
@@ -7202,7 +7807,7 @@ static void PScript_DrawParticleTypes (void)
 		bdraw = NULL;
 		pdraw = NULL;
 		tdraw = NULL;
-		batchflags = 0;
+		batchflags = BEF_PARTICLE;	//FTESurf Patch 2325: a tag for r_wireframe_particles
 
 		// set drawing methods by type and cvars and hope branch
 		// prediction takes care of the rest
@@ -7227,7 +7832,7 @@ static void PScript_DrawParticleTypes (void)
 			break;
 		case PT_SPARK:
 			tdraw = R_AddLineSparkParticle;
-			batchflags = BEF_LINES;
+			batchflags = BEF_LINES|BEF_PARTICLE;
 			break;
 		case PT_SPARKFAN:
 			pdraw = sparkfanparticles;
@@ -7400,6 +8005,9 @@ static void PScript_DrawParticleTypes (void)
 		}
 
 		grav = type->gravity*pframetime;
+		//FTESurf Patch 1017: sinf/cosf -- this file's sin/cos are 256-step table macros, which truncate a frame's turn to 0
+		orbitc = cosf(type->orbitrate*pframetime);
+		orbits = sinf(type->orbitrate*pframetime);
 		friction[0] = 1 - type->friction[0]*pframetime;
 		friction[1] = 1 - type->friction[1]*pframetime;
 		friction[2] = 1 - type->friction[2]*pframetime;
@@ -7471,7 +8079,17 @@ static void PScript_DrawParticleTypes (void)
 				VectorInterpolate(p->vel, type->viewspacefrac, tmp, p->vel);
 			}
 
+			if (type->orbitrate)
+			{	//FTESurf Patch 1017: about the effect's origin, the velocity with it (Source turns the previous position too)
+				vec3_t d;
+				VectorSubtract(p->org, p->orbitorg, d);
+				PScript_OrbitTurn(d, type->orbitaxis, orbitc, orbits);
+				VectorAdd(p->orbitorg, d, p->org);
+				PScript_OrbitTurn(p->vel, type->orbitaxis, orbitc, orbits);
+			}
+
 			p->angle += p->rotationspeed*pframetime;
+			P_UpdateParticleTexAnim(type, p, particletime - p->birthtime);
 
 			switch (type->rampmode)
 			{

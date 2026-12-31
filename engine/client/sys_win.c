@@ -643,10 +643,25 @@ LONG CALLBACK nettest_CrashAddrLogger(PEXCEPTION_POINTERS ei)
 		buf[0] = 0;
 		snprintf(buf, sizeof(buf), "code=0x%08lx addr=%p base=%p rva=0x%llx\r\n",
 			(unsigned long)code, (void*)addr, (void*)base, (unsigned long long)(addr - base));
-		//was C:\FTEQuake\nettest\crashaddr.txt -- that gamedir was renamed to quakers, so every
-		//crash address was being written into a folder that no longer exists (CreateFileA does not
-		//create missing directories), silently losing the diagnostics this whole handler exists for.
-		HANDLE h = CreateFileA("C:\\FTEQuake\\quakers\\crashaddr.txt", FILE_APPEND_DATA,
+		//NEXT TO THE RUNNING EXE, derived at crash time.  This was a hard-coded
+		//C:\FTEQuake\quakers\crashaddr.txt (and before that ...\nettest\, a folder that had been
+		//renamed).  One tree builds two games and deploys to two installs, so every FTESurf crash
+		//was appending into the OTHER game's gamedir -- which is exactly where nobody looked, and
+		//is why the map-switch crash was believed to produce no diagnostics at all for a whole
+		//build.  It had been recording a full symbolisable backtrace the entire time.
+		//GetModuleFileNameA + a manual truncation, because a crash handler must not allocate.
+		char path[MAX_OSPATH];
+		DWORD pn = GetModuleFileNameA(NULL, path, sizeof(path)-24);
+		HANDLE h;
+		if (pn && pn < sizeof(path)-24)
+		{
+			while (pn && path[pn-1] != '\\' && path[pn-1] != '/')
+				pn--;
+			memcpy(path+pn, "crashaddr.txt", 14);
+		}
+		else
+			memcpy(path, "crashaddr.txt", 14);
+		h = CreateFileA(path, FILE_APPEND_DATA,
 			FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 		if (h != INVALID_HANDLE_VALUE)
 		{
@@ -670,6 +685,66 @@ LONG CALLBACK nettest_CrashAddrLogger(PEXCEPTION_POINTERS ei)
 	}
 	return EXCEPTION_CONTINUE_SEARCH;
 }
+
+#ifndef CATCHCRASH
+//FTESurf Patch 2976: a crash no handler took leaves data/crash/error.txt, which the next start turns into a report the
+//player can send. The logger above sees every first chance, also the faults a driver catches itself. The exe and the DLLs
+//by name only: a path holds the player's name.
+static LPTOP_LEVEL_EXCEPTION_FILTER sys_crashnext;
+static const char *Sys_CrashWhere(void *addr, char *out, size_t outlen)
+{
+	MEMORY_BASIC_INFORMATION mbi;
+	char mod[MAX_PATH], *c, *file = mod;
+	if (!VirtualQuery(addr, &mbi, sizeof(mbi)) || !mbi.AllocationBase || !GetModuleFileNameA((HMODULE)mbi.AllocationBase, mod, sizeof(mod)))
+		Q_snprintfz(out, outlen, "%p", addr);
+	else
+	{
+		mod[sizeof(mod)-1] = 0;
+		for (c = mod; *c; c++)
+			if (*c == '\\' || *c == '/')
+				file = c+1;
+		Q_snprintfz(out, outlen, "%.60s +0x%llx", file, (unsigned long long)((char*)addr - (char*)mbi.AllocationBase));
+	}
+	return out;
+}
+static void Sys_CrashWrite(const char *what, const char *stack)
+{
+	static WCHAR wide[MAX_OSPATH];
+	const char *path, *rec = Log_Crash(what, stack, &path);
+	HANDLE h;
+	DWORD wrote;
+	if (!rec || !MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, sizeof(wide)/sizeof(wide[0])))
+		return;
+	h = CreateFileW(wide, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (h == INVALID_HANDLE_VALUE)
+		return;
+	WriteFile(h, rec, (DWORD)strlen(rec), &wrote, NULL);
+	CloseHandle(h);
+}
+static LONG WINAPI Sys_CrashReport(PEXCEPTION_POINTERS ei)
+{
+	static LONG busy;
+	static char stack[48*96], what[256];
+	static void *frames[40];
+	char where[96], *o = stack;
+	USHORT n, i;
+	if (!InterlockedExchange(&busy, 1))
+	{
+		Q_snprintfz(what, sizeof(what), "0x%08lx at %s, %s thread", (unsigned long)ei->ExceptionRecord->ExceptionCode,
+			Sys_CrashWhere(ei->ExceptionRecord->ExceptionAddress, where, sizeof(where)), Sys_IsMainThread() ? "main" : "another");
+		Sys_CrashWrite(what, "== no stack: walking it crashed too\n");
+		Q_snprintfz(o, sizeof(stack), "== the stack\n");
+		n = CaptureStackBackTrace(0, sizeof(frames)/sizeof(frames[0]), frames, NULL);
+		for (i = 0; i < n; i++)
+		{
+			o += strlen(o);
+			Q_snprintfz(o, stack+sizeof(stack)-o, "%s\n", Sys_CrashWhere(frames[i], where, sizeof(where)));
+		}
+		Sys_CrashWrite(what, stack);
+	}
+	return sys_crashnext ? sys_crashnext(ei) : EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
 
 #ifdef CATCHCRASH
 #include "dbghelp.h"
@@ -1083,6 +1158,7 @@ LRESULT CALLBACK LowLevelKeyboardProc (INT nCode, WPARAM wParam, LPARAM lParam)
 		//Trap the Left Windowskey
 			if (pkbhs->vkCode == VK_SNAPSHOT)
 			{
+				INS_HookKeySource(pkbhs->flags);	//FTESurf Patch 1576/2289: counted, never dropped
 				IN_KeyEvent (0, !(pkbhs->flags & LLKHF_UP), K_PRINTSCREEN, 0);
 				return 1;
 			}
@@ -1090,18 +1166,21 @@ LRESULT CALLBACK LowLevelKeyboardProc (INT nCode, WPARAM wParam, LPARAM lParam)
 			{
 				if (pkbhs->vkCode == VK_LWIN)
 				{
+					INS_HookKeySource(pkbhs->flags);
 					IN_KeyEvent (0, !(pkbhs->flags & LLKHF_UP), K_LWIN, 0);
 					return 1;
 				}
 			//Trap the Right Windowskey
 				if (pkbhs->vkCode == VK_RWIN)
 				{
+					INS_HookKeySource(pkbhs->flags);
 					IN_KeyEvent(0, !(pkbhs->flags & LLKHF_UP), K_RWIN, 0);
 					return 1;
 				}
 			//Trap the Application Key (what a pointless key)
 				if (pkbhs->vkCode == VK_APPS)
 				{
+					INS_HookKeySource(pkbhs->flags);
 					IN_KeyEvent (0, !(pkbhs->flags & LLKHF_UP), K_APP, 0);
 					return 1;
 				}
@@ -1567,6 +1646,8 @@ void Sys_MakeCodeWriteable (void *startaddr, unsigned long length)
 void Sys_DoFileAssociations(int elevated, const char *scheme);
 void Sys_Register_File_Associations_f(void)
 {
+	if (Cmd_IsInsecure())
+		return;
 	if (!Q_strcasecmp(Cmd_Argv(1), "quiet"))
 		Sys_DoFileAssociations(2, fs_manifest->schemes);	//current user only.
 	else
@@ -1597,18 +1678,22 @@ static cvar_t sys_priority = CVARFCD("sys_highpriority", "0", CVAR_NOTFROMSERVER
 static cvar_t sys_clocktype = CVARFCD("sys_clocktype", "", CVAR_NOTFROMSERVER, Sys_ClockType_Changed, "Controls which system clock to base timings from.\n0: auto\n1: timeGetTime (low precision).\n2: QueryPerformanceCounter (may drift, desync between cpu cores, or run fast with longer uptimes depending on cpu(s) and windows version).\n3: QueryPerformanceCounter-with-force-affinity (shouldn't drift, but may result in less cpu time available).");
 static cvar_t sys_clockprecision = CVARFCD("sys_clockprecision", "1", CVAR_NOTFROMSERVER, Sys_ClockPrecision_Changed, "Attempts to control windows' interrupt interval, in milliseconds. This can cause windows to give better clock precision and shorter waits, but also more overhead from process rescheduling.");
 static void Sys_FramePacing_Changed(cvar_t *var, char *oldval);
-static cvar_t sys_framepacing = CVARFCD("sys_framepacing", "2", CVAR_NOTFROMSERVER, Sys_FramePacing_Changed,
-	"High-precision frame pacing for cl_maxfps.  The engine's own limiter still decides WHEN each frame is due (it already carries sub-frame remainder, so it stays drift-free); this makes the wait HIT that target accurately, via a high-res waitable timer plus a short spin, instead of a coarse Sleep().  Default 2 — uses the DXGI frame-latency wait on D3D11 and falls back to the timer+spin path on OpenGL/Vulkan.  Set to 0 for the vanilla Sleep() path.\n0: vanilla Sleep(). 1: NtSetTimerResolution + high-res waitable timer + spin. 2: (1) + DXGI frame-latency waitable object sync (D3D11 only; identical to 1 elsewhere). 3: (2) + absolute-grid anchor — pins each frame START to a fixed base+N/fps grid to shed the limiter's residual drift; works on every renderer. 4: present-pacing (SpecialK-style) — render frames ASAP and HOLD the buffer swap to the grid, so the PRESENT cadence is flat on a VRR display (absorbs render-time variance) at the cost of ~one frame of latency; OpenGL only — on D3D11/Vulkan it cleanly falls back to mode 3 (frame-START anchor). Use sys_framepacing_stats to compare the present-cadence jitter between modes.");
+static cvar_t sys_framepacing = CVARFCD("sys_framepacing", "5", CVAR_NOTFROMSERVER, Sys_FramePacing_Changed, "Smoother frame timing when you cap your FPS. 0 off, 1-3 more precise timing, 4-5 also hold frames for an even rhythm (5 keeps latency low; on Vulkan 4 acts as 3).");
 //nettest: how deep the sys_framepacing 4 GPU drain reaches back.  The original behaviour was
 //"fence this frame, then immediately wait on it", which forbids frame N's GPU work from
 //overlapping frame N+1's CPU work.  Measured on fy_killzone that cost 623us/frame -- 22% of the
 //whole frame, 361->481 fps -- while the GPU still had headroom (r_renderscale 2 vs 1 was 14.7us
 //with the drain off).  Waiting on the PREVIOUS frame's fence bounds queue depth just as well,
 //so the paced flip is still the real present, but the pipeline keeps its overlap.
+static cvar_t sys_framepacing_quantile = CVARFD("sys_framepacing_quantile", "100", CVAR_NOTFROMSERVER, "Mode 5 pacing: how cautiously to start each frame, as a percent of recent frame times. 100 is safest; lower means less delay but more late frames.");
 static cvar_t sys_framepacing_drain = CVARFD("sys_framepacing_drain", "2", CVAR_NOTFROMSERVER,
-	"How far back sys_framepacing 4's GPU drain waits before the paced flip. 0: no drain (fastest, but the swap can sit behind a deep GPU queue and the cadence sawtooths). 1: drain THIS frame -- the original behaviour; flattest cadence, but it serialises CPU and GPU and costs ~a fifth of the frame. 2: drain the PREVIOUS frame (default) -- caps queue depth at one frame while keeping CPU/GPU overlap. 3: drain two frames back -- looser still, more latency, least stall. Only used when sys_framepacing is 4 on OpenGL.");
+	"How far back the GPU drain of sys_framepacing 4 and 5 waits before the paced flip. 0: no drain (fastest, but the swap can sit behind a deep GPU queue and the cadence sawtooths). 1: drain THIS frame -- the original behaviour; flattest cadence, but it serialises CPU and GPU and costs ~a fifth of the frame. 2: drain the PREVIOUS frame (default) -- caps queue depth at one frame while keeping CPU/GPU overlap. 3: drain two frames back -- looser still, more latency, least stall. Only used by sys_framepacing 4, and 5 while capped, on OpenGL.");
+//FTESurf Patch 2234: uncapped (cl_maxfps 0) nothing bounded the GPU queue, so frames piled up 30-90 ms deep (Patch 2218's
+//surf_fairy stall): input lag, and the desktop compositor waited behind them ("the whole system lags", Lex)
+static cvar_t sys_framepacing_uncapped = CVARFD("sys_framepacing_uncapped", "1", CVAR_NOTFROMSERVER, "With no FPS cap, stop frames piling up behind the graphics card. 1 on (less input lag), 0 off.");
 void Sys_FramePacedWait(double seconds);
 static void Sys_FramePacing_Stats_f(void);
+static void Sys_FrameTimes_f(void);
 static void Sys_FramePacing_Init(void);
 /*
 ================
@@ -1628,8 +1713,12 @@ void Sys_Init (void)
 	Cvar_Register(&sys_clockprecision, "System vars");
 	Cvar_Register(&sys_framepacing, "System vars");
 	Cvar_Register(&sys_framepacing_drain, "System vars");
+	Cvar_Register(&sys_framepacing_uncapped, "System vars");	//FTESurf Patch 2234
+	Cvar_Register(&sys_framepacing_quantile, "System vars");	//FTESurf Patch 1413
 	Cmd_AddCommandD("sys_framepacing_stats", Sys_FramePacing_Stats_f,
 		"Reports what sys_framepacing is actually doing: current mode, acquired timer resolution, waitable-timer tier, DXGI handle availability, and wait-accuracy stats over the last 128 frames. Use this to verify non-zero modes have any effect.");
+	Cmd_AddCommandD("frametimes", Sys_FrameTimes_f,
+		"Frame pacing since the last time you ran it: average fps, 1% low, percentiles of the present-to-present interval, and when the slow frames were. Run it once, play, run it again. OpenGL on Windows.");
 #ifndef SERVERONLY
 	Cvar_Register(&sys_disableWinKeys, "System vars");
 	Cvar_Register(&sys_disableTaskSwitch, "System vars");
@@ -1725,6 +1814,7 @@ void VARGS Sys_Error (const char *error, ...)
 	vsnprintf (text, sizeof(text), error, argptr);
 	va_end (argptr);
 
+	Log_Fatal(text);	//FTESurf Patch 1417
 	COM_WorkerAbort(text);
 
 #ifndef SERVERONLY
@@ -1862,6 +1952,8 @@ static void Sys_ClockPrecision_Changed(cvar_t *var, char *oldval)
           a fixed grid via Sys_FramePacePresent() (hooked before the renderer's
           buffer swap), so the present cadence is flat -- at ~one frame more
           latency than mode 3.  OpenGL only for now (hook is in gl_screen.c).
+ Mode 5 = predictive present pacing (FTESurf Patch 1413): see the block over
+          Sys_FramePacePredictActive.
 
  Cvar live-toggleable.  All Windows APIs resolved via GetProcAddress
  so the binary still loads on pre-Win10-1803.
@@ -1919,7 +2011,16 @@ static int    g_pace_last_path   = 0;  /* 0=sleep, 1=timer+spin, 2=spin-only */
 static double g_present_ring[PACE_ERR_RING];
 static int    g_present_head   = 0;
 static int    g_present_count  = 0;
-static double g_last_present_t = 0;
+static double g_last_present_t = 0, g_prev_present_t = 0;
+
+// FTESurf Patch 758: every present interval since the last `frametimes`, so a 1% low
+// covers a whole run (the ring above holds 128 swaps). 2^18 frames is ~9 min at 500 fps.
+#define FT_MAX (1<<18)
+static float  g_ft_ms[FT_MAX];
+static float  g_ft_at[FT_MAX];	// seconds since the window opened
+static int    g_ft_count;
+static int    g_ft_lost;	// frames after the window filled
+static double g_ft_start;
 
 static void Sys_FramePacing_Init(void)
 {
@@ -2164,16 +2265,155 @@ qboolean Sys_FramePacePresentActive(void)
 	return sys_framepacing.ival == 4 && qrenderer == QR_OPENGL;
 }
 
-/* Called from the renderer immediately before the buffer swap.  Blocks until the
- * next present-grid slot using the same high-res timer+spin wait as the other
- * modes, so consecutive flips are evenly spaced.  A long render just drops to the
- * next slot rather than bursting to catch up. */
-void Sys_FramePacePresent(void)
+/*FTESurf Patch 1413: mode 5, predictive present pacing. Mode 4 renders as soon as the last flip is done and
+  holds the swap to the grid: a flat cadence, but input is read about a frame early and a frame that misses its
+  slot waits a whole one (bhop_ceaseless save 35, cl_maxfps 100: p99.9 19.7 ms). Mode 5 starts each frame its
+  predicted render time before its slot -- sys_framepacing_quantile of the last 64 render times plus 0.5 ms --
+  and holds the swap to that slot only: an early frame waits, a late one presents at once. Render time is frame
+  start to just before the hold, after the drain (so it includes the GPU's backlog). An on-time frame's successor
+  aims one slot on; a late one's aims at the slot after its present. With vid_vsync on, or while the swap itself
+  blocks (driver-forced vsync: median of the last 32 over SWAP_BLOCKS), mode 5 stands aside for the mode-2 limiter:
+  holding to a grid vsync does not share drops frames in runs (simulated: 25 at 30 fps, cap 60 on 59.94 Hz). The
+  swap test is not demonstrated: windowed on the PC's rig, vid_vsync 1 did not block the swap (p50 0.25 ms).*/
+#define PRED_RING 64
+#define SWAP_RING 32
+#define SWAP_BLOCKS 0.001
+static double g_pred_ring[PRED_RING];
+static int g_pred_head, g_pred_count;
+static double g_pred_start, g_pred_target;	/* the frame in flight: its start and the slot it aims at (0: none) */
+static double g_pred_laststart;				/* the last frame mode 5 started */
+static double g_pred_ontime;				/* the slot the last frame presented on time for (0: it was late) */
+static qboolean g_pred_stale;				/* a frame mode 5 started never reached the swap hook (loading) */
+static double g_swap_ring[SWAP_RING];
+static int g_swap_head, g_swap_count;
+static qboolean g_swap_blocks;
+#ifdef VKQUAKE
+extern qboolean VK_FramePaceable(void);	//FTESurf Patch 2853: vk_init.c
+#endif
+/* cl_main.c's limiter: mode 5 plans this frame's start */
+qboolean Sys_FramePacePredictActive(void)
 {
-	double fps = cl_maxfps.value;
-	double now, slot, target, delay;
+	extern cvar_t vid_vsync;
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)	//FTESurf Patch 2853
+		return sys_framepacing.ival == 5 && !vid_vsync.value && !g_swap_blocks && VK_FramePaceable();
+#endif
+	return sys_framepacing.ival == 5 && qrenderer == QR_OPENGL && !vid_vsync.value && !g_swap_blocks;
+}
+/* gl_screen.c's drain gate: mode 4, or a frame mode 5 started */
+qboolean Sys_FramePaceDrainActive(void)
+{
+	extern qboolean cl_frameuncapped;
+	if (qrenderer == QR_VULKAN && !cl_frameuncapped && g_pred_laststart > 0 && Sys_FramePacePredictActive())
+		return true;	//FTESurf Patch 2853: its wait comes after the present is planned, so no start is pending
+	return Sys_FramePacePresentActive() || (sys_framepacing.ival == 5 && qrenderer == QR_OPENGL && g_pred_start > 0) ||
+		(sys_framepacing_uncapped.ival && cl_frameuncapped && (qrenderer == QR_OPENGL || qrenderer == QR_VULKAN));	//FTESurf Patch 2234; Vulkan: Patch 2656
+}
+//FTESurf Patch 2197: r_pipelinehud's pacing column (sys_linux.c and sys_win.c alike)
+const char *Sys_FramePacing_Describe(void)
+{
+	static char out[96];
+	const char *state = "";
+	if (sys_framepacing.ival == 5)
+		state = g_swap_blocks ? " (aside: the swap waits)" : Sys_FramePacePredictActive() ? " (planning starts)" : " (idle)";
+	if (Sys_FramePaceDrainActive() && Sys_FramePaceDrainDepth() > 0)	//drain 1 waits for this frame, 2 the one before, ...
+		Q_snprintfz(out, sizeof(out), "%i%s, gpu queue <= %i", sys_framepacing.ival, state, Sys_FramePaceDrainDepth() - 1);
+	else if (g_swap_blocks)
+		Q_snprintfz(out, sizeof(out), "%i%s", sys_framepacing.ival, state);	//the swap itself waits for the GPU: no queue to bound
+	else
+		Q_snprintfz(out, sizeof(out), "%i%s, gpu queue not bounded", sys_framepacing.ival, state);
+	return out;
+}
+static int QDECL Sys_FramePace_CmpD(const void *a, const void *b)
+{
+	double x = *(const double *)a, y = *(const double *)b;
+	return (x > y) - (x < y);
+}
+static double Sys_FramePace_Quantile(const double *ring, int count, double q)
+{
+	double s[PRED_RING];
+	int k;
+	if (count <= 0)
+		return 0;
+	count = min(count, PRED_RING);
+	memcpy(s, ring, sizeof(*s) * count);
+	qsort(s, count, sizeof(*s), Sys_FramePace_CmpD);
+	k = (int)(count * q);
+	return s[bound(0, k, count - 1)];
+}
+static double Sys_FramePacePredicted(void)
+{
+	return Sys_FramePace_Quantile(g_pred_ring, g_pred_count, bound(0, sys_framepacing_quantile.value, 100) / 100.0);
+}
+/* How long the limiter should still wait (seconds) before this frame starts; 0 = start now. */
+double Sys_FramePacePredictDelay(double fps)
+{
+	double now = Sys_DoubleTime(), interval, target, start;
+	if (fps <= 0)
+	{	/* cl_main.c: the old limiter starts this frame; a mode-5 start that never presented is dropped */
+		g_pred_start = 0;
+		return 0;
+	}
+	interval = 1.0 / fps;
+	if (interval != g_present_interval || g_present_base <= 0 || (now - g_present_base) > 600.0)
+	{
+		g_present_base     = now;
+		g_present_interval = interval;
+		g_pred_ontime      = 0;
+	}
+	if (g_pred_start > 0)
+	{	/* the frame started last never reached the swap hook; plain starts until one does */
+		g_pred_start  = 0;
+		g_pred_stale  = true;
+		g_pred_ontime = 0;
+	}
+	if (g_pred_stale || g_last_present_t <= g_present_base || now - g_last_present_t > 0.25)
+	{	/* nothing to plan from (loading, just switched on, a re-base, minimised): plain interval starts aimed at
+		 * the next slot, so the plan never chases a slot that moves with the clock */
+		if (g_pred_laststart > 0 && now >= g_pred_laststart && now - g_pred_laststart < interval)
+			return interval - (now - g_pred_laststart);
+		target = g_present_base + (floor((now - g_present_base) / interval) + 1.0) * interval;
+	}
+	else
+	{
+		if (g_pred_ontime > 0)
+			target = g_pred_ontime + interval;
+		else	/* +0.05: a present a hair before its slot (the wait's precision) is not taken for the slot before */
+			target = g_present_base + (floor((g_last_present_t - g_present_base) / interval + 0.05) + 1.0) * interval;
+		start = target - Sys_FramePacePredicted() - 0.0005;
+		if (start > now)
+			return start - now;
+	}
+	g_pred_start = g_pred_laststart = now;
+	g_pred_target = target;
+	return 0;
+}
+
+/* P2368: GL owns the hold, so the late composite can finish on this deadline. */
+double Sys_FramePacePresentTarget(void)
+{
+	double fps = CL_MaxFPSFloor(cl_maxfps.value);	//FTESurf Patch 1472: Host_Frame's cap
+	double now, slot, target = 0;
+	if (sys_framepacing.ival == 5)
+	{	/* FTESurf Patch 1413: record the render time of a frame mode 5 started, then hold it to its slot if early */
+		g_pred_stale = false;
+		g_pred_ontime = 0;
+		if (g_pred_start > 0)
+		{
+			now = Sys_DoubleTime();
+			g_pred_ring[g_pred_head] = min(now - g_pred_start, g_present_interval);	/* longer cannot be planned for */
+			g_pred_head = (g_pred_head + 1) % PRED_RING;
+			if (g_pred_count < PRED_RING)
+				g_pred_count++;
+			target = g_pred_target;
+			if (target >= now)
+				g_pred_ontime = target;
+			g_pred_start = 0;
+		}
+		return target;
+	}
 	if (sys_framepacing.ival != 4 || fps <= 0)
-		return;	/* not in present mode, or uncapped -> swap immediately */
+		return 0;	/* not in present mode, or uncapped -> swap immediately */
 	now = Sys_DoubleTime();
 	if ((1.0 / fps) != g_present_interval || g_present_base <= 0 || (now - g_present_base) > 600.0)
 	{
@@ -2181,25 +2421,100 @@ void Sys_FramePacePresent(void)
 		g_present_interval = 1.0 / fps;
 	}
 	slot   = floor((now - g_present_base) / g_present_interval) + 1.0;	/* next slot after now */
-	target = g_present_base + slot * g_present_interval;
-	delay  = target - now;
-	if (delay > 0)
-		Sys_FramePacedWait(delay);	/* reuse the high-res timer+spin wait (+stats) */
+	return g_present_base + slot * g_present_interval;
 }
 
 /* Called once per frame from the renderer right after the buffer swap, to sample the
  * actual present-to-present interval for sys_framepacing_stats — the real VRR-cadence
  * metric (independent of which pacing mode is active).  Renderer-agnostic timing. */
-void Sys_FramePace_RecordPresent(void)
+void Sys_FramePace_Planned(double when)	//FTESurf Patch 2853: Vulkan presents on another thread. When this frame's is due, for the next plan
 {
-	double now = Sys_DoubleTime();
-	if (g_last_present_t > 0)
+	g_last_present_t = when;
+}
+void Sys_FramePace_RecordPresent(double swapstart, double now)
+{
+	if (g_prev_present_t > 0)
 	{
-		g_present_ring[g_present_head] = now - g_last_present_t;
+		g_present_ring[g_present_head] = now - g_prev_present_t;
 		g_present_head = (g_present_head + 1) % PACE_ERR_RING;
 		if (g_present_count < PACE_ERR_RING) g_present_count++;
+		if (!g_ft_start)
+			g_ft_start = g_prev_present_t;
+		if (g_ft_count < FT_MAX)
+		{
+			g_ft_ms[g_ft_count] = (now - g_prev_present_t) * 1000;
+			g_ft_at[g_ft_count] = now - g_ft_start;
+			g_ft_count++;
+		}
+		else
+			g_ft_lost++;
 	}
-	g_last_present_t = now;
+	g_prev_present_t = now;
+	if (qrenderer != QR_VULKAN)
+		g_last_present_t = now;
+	if (swapstart > 0 && now >= swapstart)
+	{	/* FTESurf Patch 1413: how long the swap itself blocked; mode 5 stands aside while it does */
+		g_swap_ring[g_swap_head] = now - swapstart;
+		g_swap_head = (g_swap_head + 1) % SWAP_RING;
+		if (g_swap_count < SWAP_RING)
+			g_swap_count++;
+		if (sys_framepacing.ival == 5)
+			g_swap_blocks = g_swap_count >= SWAP_RING / 2 && Sys_FramePace_Quantile(g_swap_ring, g_swap_count, 0.5) > SWAP_BLOCKS;
+	}
+}
+
+static int QDECL Sys_FrameTimes_Cmp(const void *a, const void *b)
+{
+	float x = *(const float *)a, y = *(const float *)b;
+	return (x > y) - (x < y);
+}
+
+// Prints the window since the last call, then opens a new one.
+static void Sys_FrameTimes_f(void)
+{
+	int n = g_ft_count, lost = g_ft_lost, i, k, spikes = 0, shown = 0;
+	float *s, med, lim;
+	double sum = 0, worst = 0;
+	char line[1024];
+
+	g_ft_count = 0;
+	g_ft_lost = 0;
+	g_ft_start = 0;
+	if (n < 100)
+	{
+		Con_Printf("frametimes: new window open (%i frames in the last); play, then run it again\n", n);
+		return;
+	}
+	s = BZ_Malloc(n * sizeof(*s));
+	memcpy(s, g_ft_ms, n * sizeof(*s));
+	qsort(s, n, sizeof(*s), Sys_FrameTimes_Cmp);
+	for (i = 0; i < n; i++)
+		sum += s[i];
+	k = max(1, n / 100);
+	for (i = n - k; i < n; i++)
+		worst += s[i];
+	med = s[n / 2];
+	Con_Printf("frametimes: %i frames in %.1f s, avg %.0f fps, 1%% low %.0f fps\n", n, sum / 1000, n * 1000 / sum, k * 1000 / worst);
+	Con_Printf("  ms: p50 %.2f  p99 %.2f  p99.9 %.2f  max %.2f\n", med, s[min(n - 1, (int)(n * 0.99))], s[min(n - 1, (int)(n * 0.999))], s[n - 1]);
+	if (lost)
+		Con_Printf("  the window filled at %i frames; the %i after it are not counted\n", n, lost);
+	BZ_Free(s);
+
+	// Spikes in time order, so a period shows.
+	lim = max(med * 2, med + 2);
+	*line = 0;
+	for (i = 0; i < n; i++)
+	{
+		if (g_ft_ms[i] < lim)
+			continue;
+		spikes++;
+		if (shown < 40)
+		{
+			Q_strncatz(line, va(" %.2f(%.1f)", g_ft_at[i], g_ft_ms[i]), sizeof(line));
+			shown++;
+		}
+	}
+	Con_Printf("  %i frames over %.1f ms; at s(ms):%s%s\n", spikes, lim, line, spikes > shown ? " ..." : "");
 }
 
 /* Called when sys_framepacing changes.  Force-init the subsystem so the
@@ -2214,9 +2529,13 @@ static void Sys_FramePacing_Changed(cvar_t *var, char *oldval)
 	for (i = 0; i < PACE_ERR_RING; i++) g_pace_err_ring[i] = 0;
 	g_present_head = 0;	/* restart present-cadence sampling so stats reflect the new mode */
 	g_present_count = 0;
-	g_last_present_t = 0;
+	g_last_present_t = g_prev_present_t = 0;
 	g_anchor_base = 0;	/* re-establish the mode-3 grid on next use */
 	g_anchor_tpf  = 0;
+	g_pred_count = g_pred_head = 0;	/* FTESurf Patch 1413: mode 5 relearns its render time */
+	g_pred_start = g_pred_target = g_pred_laststart = g_pred_ontime = 0;
+	g_pred_stale = g_swap_blocks = false;
+	g_swap_count = g_swap_head = 0;
 	if (mode > 0)
 	{
 		Sys_FramePacing_Init();   /* idempotent */
@@ -2257,6 +2576,15 @@ static void Sys_FramePacing_Stats_f(void)
 	Con_Printf("  2 = (1) + DXGI frame-latency waitable (D3D11 only)\n");
 	Con_Printf("  3 = (2) + absolute-grid anchor on frame START (all renderers)\n");
 	Con_Printf("  4 = present-pacing: hold the SWAP to the grid (flat VRR cadence, GL only; falls back to mode 3 off-GL)\n");
+	Con_Printf("  5 = predictive: start each frame its recent render time before the slot, hold the swap to it (GL only)\n");
+	if (mode == 5)
+		Con_Printf("  mode 5 render time  : %.3f ms predicted (sys_framepacing_quantile of the last %i frames), frames start %.3f ms before their slot\n",
+			Sys_FramePacePredicted() * 1000, g_pred_count, (Sys_FramePacePredicted() + 0.0005) * 1000);
+	if (g_swap_count)
+		Con_Printf("  swap blocked        : p50 %.3f  p90 %.3f  max %.3f ms (last %i)%s\n",
+			Sys_FramePace_Quantile(g_swap_ring, g_swap_count, 0.5) * 1000, Sys_FramePace_Quantile(g_swap_ring, g_swap_count, 0.9) * 1000,
+			Sys_FramePace_Quantile(g_swap_ring, g_swap_count, 1.0) * 1000, g_swap_count,
+			mode != 5 ? "" : !Sys_FramePacePredictActive() ? " -- mode 5 stands aside (vid_vsync, or the swap blocks)" : " -- mode 5 pacing");
 	Con_Printf("\n");
 	Con_Printf("Subsystem state:\n");
 	Con_Printf("  initialised        : %s\n", g_pace_inited ? "yes" : "no (lazy init on first wait)");
@@ -2265,8 +2593,8 @@ static void Sys_FramePacing_Stats_f(void)
 	Con_Printf("  waitable timer tier : %s\n", g_pace_timer ? (g_pace_timer_highres ? "HIGH_RESOLUTION (Win10 1803+)" : "standard (Win7/Vista)") : "none");
 	Con_Printf("  DXGI waitable handle: %s\n", hdxgi ? "present (D3D11 renderer active)" : "absent (GL/Vk/non-D3D11 renderer, or not created yet)");
 	{	//sys_framepacing 4 GPU-drain path — confirms the ARB_sync fence is live vs the glFinish fallback
-		const char *drain = "n/a (only mode 4 drains the GPU before the paced swap)";
-		if (mode == 4)
+		const char *drain = "n/a (only modes 4 and 5 drain the GPU before the paced swap)";
+		if (mode == 4 || mode == 5)
 		{
 #ifdef GLQUAKE
 			if (qrenderer == QR_OPENGL)
@@ -2281,12 +2609,12 @@ static void Sys_FramePacing_Stats_f(void)
 			}
 			else
 #endif
-				drain = "n/a (off-GL: mode 4 falls back to the mode-3 frame-START anchor)";
+				drain = "n/a (off-GL: mode 4 falls back to the mode-3 anchor, mode 5 to mode 2)";
 		}
-		Con_Printf("  mode-4 GPU drain    : %s\n", drain);
+		Con_Printf("  GPU drain (4/5)     : %s\n", drain);
 	}
 
-	if (mode >= 3)
+	if (mode == 3 || mode == 4)
 	{
 		Con_Printf("\nAbsolute-grid anchor:\n");
 		Con_Printf("  grid fps           : %.2f\n", g_anchor_tpf > 0 ? 1.0 / g_anchor_tpf : 0.0);
@@ -2383,6 +2711,8 @@ static quint64_t Sys_GetClock(quint64_t *freq)
 	{
 		static DWORD last;
 		DWORD cur = timeGetTime();
+		if (last > cur && last - cur < 0x80000000u)
+			cur = last;	//FTESurf Patch 2719: another thread read it a moment later. not a wrap, which is a jump back of nearly 2^32
 		if (last > cur)
 		{
 			timer_basetime -= (quint64_t)1 << 32;	//if it wrapped then try to compensate with the 64bit var that we do use so that Sys_DoubleTime won't suddenly go backwards
@@ -2951,10 +3281,23 @@ void Sys_CloseTerminal (void)
 //
 ////////////////////////////
 
+//FTESurf Patch 1442: for one long frame (CL_MakeActive's warm-up). Windows ghosts a window that has not checked its
+//queue for 5 s; PM_NOREMOVE leaves input for the next frame's Sys_SendKeyEvents (only sent messages are dispatched).
+void Sys_KeepAlive (void)
+{
+	MSG msg;
+	if (!isDedicated)
+		PeekMessage(&msg, NULL, 0, 0, PM_NOREMOVE);
+}
+
 qboolean QCExternalDebuggerCommand(char *text);
+extern qboolean r_spikes_on;	//cl_screen.c: r_spikes is sampling
+double r_spikes_pipeus, r_spikes_pumpus, r_spikes_msgus;
+unsigned int r_spikes_msgs, r_spikes_msgid;
 void Sys_SendKeyEvents (void)
 {
     MSG        msg;
+	double t0 = r_spikes_on ? Sys_DoubleTime() : 0, t1;
 
 	if (isPlugin)
 	{
@@ -2986,6 +3329,7 @@ void Sys_SendKeyEvents (void)
 			if (nl)
 			{
 				*nl++ = 0;
+				in_extcommands++;	//FTESurf Patch 1576: every line another program sends is a guard lapse
 				if (qrenderer <= QR_NONE && !strncmp(text, "vid_recenter ", 13))
 				{
 					Cmd_TokenizeString(text, false, false);
@@ -2997,7 +3341,10 @@ void Sys_SendKeyEvents (void)
 				}
 #if !defined(CLIENTONLY) || defined(CSQC_DAT) || defined(MENU_DAT)
 				else if (QCExternalDebuggerCommand(text))
-					/*handled elsewhere*/;
+				{	//FTESurf Patch 1576: the debugger can write QC globals, so the guards cannot vouch for this session
+					if (strncmp(text, "debuggerwnd ", 12))
+						in_qcdebugged = 1;
+				}
 #endif
 				else
 				{
@@ -3011,6 +3358,8 @@ void Sys_SendKeyEvents (void)
 				break;
 		}
 	}
+	if (r_spikes_on)
+		r_spikes_pipeus += (Sys_DoubleTime() - t0) * 1000000;
 	if (isDedicated)
 	{
 #ifndef CLIENTONLY
@@ -3029,6 +3378,23 @@ void Sys_SendKeyEvents (void)
 		}
 	}
 
+	if (r_spikes_on)
+	{
+		t1 = Sys_DoubleTime();
+		for (;;)
+		{
+			double m0 = Sys_DoubleTime(), us;
+			if (!PeekMessage (&msg, NULL, 0, 0, PM_REMOVE))
+				break;
+			DispatchMessage (&msg);
+			us = (Sys_DoubleTime() - m0) * 1000000;
+			r_spikes_msgs++;
+			if (us > r_spikes_msgus)
+				r_spikes_msgus = us, r_spikes_msgid = msg.message;
+		}
+		r_spikes_pumpus += (Sys_DoubleTime() - t1) * 1000000;
+		return;
+	}
 	while (PeekMessage (&msg, NULL, 0, 0, PM_REMOVE))
 	{
 	// we always update if there are any event, even if we're paused
@@ -4620,6 +4986,13 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 		if (Sys_LoadLibrary("kernel32.dll", ffsfuncs))
 			pSetDllDirectoryW(L"");	//disables it (null for 'use working directory')
 	}
+	{	//FTESurf Patch 1454: a long single-call load (surf_quarantine's first: ~5 s in the hl2 plugin's BSP loader after
+		//the CS:GO mount) must not turn the window into Windows' "Not Responding" ghost; Sys_KeepAlive covers the warm-up only
+		void (WINAPI *pDisableProcessWindowsGhosting)(void);
+		dllfunction_t ghostfuncs[] = {{(void*)&pDisableProcessWindowsGhosting, "DisableProcessWindowsGhosting"}, {NULL,NULL}};
+		if (Sys_LoadLibrary("user32.dll", ghostfuncs))
+			pDisableProcessWindowsGhosting();
+	}
 
 	Win7_Init();
 
@@ -4663,6 +5036,16 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 		if (Sys_LoadLibrary("kernel32.dll", avehlogfuncs) && pAVEHlog)
 			pAVEHlog(1, nettest_CrashAddrLogger);
 	}
+#ifndef CATCHCRASH
+	{	//FTESurf Patch 2976, with some stack kept back so that running out of it is reported as well
+		BOOL (WINAPI *pSetThreadStackGuarantee)(PULONG);
+		ULONG keep = 64*1024;
+		dllfunction_t guar[] = {{(void*)&pSetThreadStackGuarantee, "SetThreadStackGuarantee"}, {NULL,NULL}};
+		if (Sys_LoadLibrary("kernel32.dll", guar) && pSetThreadStackGuarantee)
+			pSetThreadStackGuarantee(&keep);
+		sys_crashnext = SetUnhandledExceptionFilter(Sys_CrashReport);
+	}
+#endif
 #ifdef CATCHCRASH
 	LoadLibraryU ("DBGHELP");	//heap corruption can prevent loadlibrary from working properly, so do this in advance.
 #ifdef MSVC_SEH
@@ -4828,7 +5211,7 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 					if (old)
 					{
 						COPYDATASTRUCT cds;
-						cds.dwData = 0xdeadf11eu;
+						cds.dwData = FS_COPYDATA_OWN;
 						cds.cbData = strlen(qtvfile);
 						cds.lpData = (void*)qtvfile;
 						if (SendMessage(old, WM_COPYDATA, (WPARAM)GetDesktopWindow(), (LPARAM)&cds))

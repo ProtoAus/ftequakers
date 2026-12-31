@@ -99,9 +99,17 @@ void Cbuf_Waited(void);
 void Cbuf_Init (void);
 // allocates an initial text buffer that will grow as needed
 
-void Cbuf_AddText (const char *text, int level);
+qboolean Cbuf_AddText (const char *text, int level);	//false if refused (bad level, or the buffer is full)
 // as new commands are generated from the console or keybindings,
 // the text is added to the end of the command buffer.
+
+//FTESurf P1971: for text from a server, a player, a list, a link or a file (cmd.c)
+qboolean Cmd_OutsideTextSafe (const char *text, qboolean ispath);
+qboolean Cbuf_AddOutsideArg (const char *command, const char *text, qboolean ispath, int level);
+qboolean Cbuf_AddOutsideText (const char *command, const char *text, int level);
+//FTESurf: "\code\<code>" for the engine's own \type\ and / links, or "" if a part couldn't be one argument
+const char *Cmd_LinkCode(void);
+const char *Cmd_LinkTag(const char *part1, const char *part2);
 
 void Cbuf_InsertText (const char *text, int level, qboolean addnl);
 // when a command wants to issue other commands immediately, the text is
@@ -117,6 +125,15 @@ void Cbuf_Execute (void);
 // Do not call inside a command function!
 
 extern qboolean cmd_blockwait;
+
+//nettest Patch 140.  Cmd_Wait_f's "waits without server frames" diagnostic sets
+//this and NOTHING in the tree ever cleared it, so once two waits had run with a
+//server up the warning fired on every wait for the rest of the session.  It is
+//meant to say "waits are piling up INSIDE one frame"; SV_Frame clears it so it
+//can mean that again.  Declared here rather than left file-static in cmd.c so
+//the server can reach it.
+extern qboolean cmd_didwait;
+
 void Cbuf_ExecuteLevel(int level);
 //executes only a single cbuf level. can be used to restrict cbuf execution to some 'safe' set of commands, so there are no surprise 'map' commands.
 //will not magically make all commands safe to exec, but will prevent user commands slipping in too.
@@ -158,6 +175,7 @@ qboolean	Cmd_AddCommandAD (const char *cmd_name, xcommand_t function, xcommandar
 // as a clc_stringcmd instead of executed locally
 
 qboolean Cmd_Exists (const char *cmd_name);
+qboolean Cmd_SetGameDescription (const char *cmd_name, const char *desc);	//FTESurf Patch 2302
 qboolean Cmd_IsKnownName (const char *name);	//nettest: command|alias|cvar lookup that matches the executor. Use instead of the tab-completion list, which truncates at 50 matches.
 char *Cmd_AliasExist(const char *name, int restrictionlevel);
 // used by the cvar code to check for cvar / command name overlap
@@ -176,7 +194,26 @@ typedef struct
 		const char *text;
 		const char *repl;	//used for sole matches
 		const char *desc;
-	} completions[50];
+	/*
+	FTESurf Patch 211: 50 -> 256.
+
+	50 was already too small and this tree has the scar: keys.c:446 records
+	`r_shadows` reading as UNREGISTERED, because 53 r_shadows* cvars pushed the
+	exact match off the end of this array -- so cl_chatmode 2 broadcast a cvar set
+	to the server as a chat message.  That was worked around by having
+	Cmd_IsCommand ask Cmd_IsKnownName instead; the cap itself stayed.
+
+	The console dropdown makes it visible again for a different reason: `cl_` has
+	well over 50 matches, and a list you are meant to scroll that silently stops
+	at 50 is a list that lies about what exists.  res->extra still counts the
+	overflow and the dropdown still prints "N MORE", so 256 is a bigger honest
+	number rather than a claim of completeness.
+
+	Cost is one static: Cmd_Complete caches a single cmd_completion_t (cmd.c),
+	so this is ~5KB of .bss, not per-call.  Since P1219 each rebuild (a changed
+	partial) also copies the matched names and descriptions.
+	*/
+	} completions[256];
 } cmd_completion_t;
 cmd_completion_t *Cmd_Complete(const char *partial, qboolean caseinsens);	//calculates and caches info.
 
@@ -206,6 +243,7 @@ int Cmd_CheckParm (const char *parm);
 // where the given parameter apears, or 0 if not present
 
 char *Cmd_AliasExist(const char *name, int restrictionlevel);
+int Cmd_AliasExecLevel(const char *name, int restrictionlevel);	//the level an alias's BODY must run at; 0 = the caller's own. Every site that executes a body must ask, or a server-created alias runs with the user's privileges.
 void Alias_WipeStuffedAliases(void);
 
 void Cmd_AddMacro(char *s, char *(*f)(void), int disputableintentions);

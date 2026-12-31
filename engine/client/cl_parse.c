@@ -20,9 +20,13 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 // cl_parse.c  -- parse a message received from the server
 
 #include "quakedef.h"
+#include "../common/anglecause.h"
 #include "cl_ignore.h"
 #include "shader.h"
 #include "fs.h"
+
+// The active reader may be a decompressed submessage, not net_message.
+extern sizebuf_t *msg_readmsg;
 
 void CL_GetNumberedEntityInfo (int num, float *org, float *ang);
 void CLDP_ParseDarkPlaces5Entities(void);
@@ -177,7 +181,7 @@ static const char *svc_qwstrings[] =
 	"svcfte_csqcentities_sized",	//92
 	"NEW PROTOCOL(93)",
 	"NEW PROTOCOL(94)",
-	"NEW PROTOCOL(95)",
+	"svcfte_sourcephase",			//95, FTESurf Patch 1942
 	"NEW PROTOCOL(96)",
 	"NEW PROTOCOL(97)",
 	"NEW PROTOCOL(98)",
@@ -301,6 +305,7 @@ static const char *svc_nqstrings[] =
 #endif
 
 extern cvar_t requiredownloads, mod_precache, snd_precache, cl_standardchat, msg_filter, msg_filter_frags, msg_filter_pickups, cl_countpendingpl, cl_download_mapsrc;
+extern cvar_t cl_download_threaded;
 int	oldparsecountmod;
 int	parsecountmod;
 double	parsecounttime;
@@ -545,14 +550,205 @@ int CL_IsDownloading(const char *localname)
 	return 0;
 }
 
+//FTESurf Patch 1670: a map download queued or running would land under a local server loading that map (and the model
+//cache it shares with us), so SV_Map_f refuses the map meanwhile. Not once the running web transfer has been silent
+//for 60 s (as the menu's PJ_STALL; its Play holds 62, DL_HOLD_STALL): nothing can cancel one, and a dead one would
+//block that map for the session.
+qboolean CL_MapDownloadHolds(const char *level)
+{
+	char base[MAX_QPATH], bsp[MAX_QPATH+16], gsp[MAX_QPATH+16];
+	char *c;
+	downloadlist_t *dl;
+	qboolean found = false;
+	if (!strncmp(level, "maps/", 5))
+		level += 5;
+	Q_strncpyz(base, level, sizeof(base));
+	if ((c = strchr(base, '#')))
+		*c = 0;
+	c = base + strlen(base);
+	if (c - base > 4 && !Q_strcasecmp(c - 4, ".bsp"))
+		c[-4] = 0;
+	Q_snprintfz(bsp, sizeof(bsp), "maps/%s.bsp", base);
+	Q_snprintfz(gsp, sizeof(gsp), "goldsrc/%s.pk3", base);
+	for (dl = cl.downloadlist; dl && !found; dl = dl->next)	//any case: a join fetches the server's spelling
+		found = !Q_strcasecmp(dl->localname, bsp) || !Q_strcasecmp(dl->localname, gsp);
+	if (!found && cls.download)
+		found = !Q_strcasecmp(cls.download->localname, bsp) || !Q_strcasecmp(cls.download->localname, gsp);
+	if (!found)
+		return false;
+	if (cls.download && cls.download->method == DL_HTTP && cls.download->progresstime &&
+		Sys_DoubleTime() - cls.download->progresstime > 60)
+		return false;
+	return true;
+}
+
 //note: this will overwrite existing files.
 //returns true if the download is going to be downloaded after the call.
+#ifdef CSQC_DAT
+qboolean QC_DataPath(const char *name);	//ftesurf (P1102), pr_bgcmd.c
+#endif
+//FTESurf Patch 1656: GoldSrc map packages (FS_GoldSrc_Row). A listed map is fetched as
+//<CL_GOLDSRC_URL>/<sha256 of the .xz>.xz and kept as downloads/goldsrc/<map>.pk3, never as a bare maps/<map>.bsp.
+#define CL_GOLDSRC_URL "https://maps.proto.bar/objects/goldsrc"
+static qboolean CL_GoldSrc_MapOf(const char *name, const char *dir, const char *ext, char *id, size_t idsize)
+{	//"<dir><id><ext>" with nothing else in it
+	size_t dl = strlen(dir), l = strlen(name), el = strlen(ext);
+	if (l <= dl + el || l - dl - el >= idsize || Q_strncasecmp(name, dir, dl) || Q_strcasecmp(name + l - el, ext))
+		return false;
+	memcpy(id, name + dl, l - dl - el);
+	id[l - dl - el] = 0;
+	return !strchr(id, '/') && !strchr(id, '\\');
+}
+//Does any segment of the path name the goldsrc folder, as a file system would read it (any case; Windows drops
+//trailing dots and spaces)? Catches package/<gamedir>/downloads/goldsrc/..., goldsrc//x and goldsrc./x alike.
+static qboolean CL_GoldSrc_InDir(const char *path)
+{
+	const char *seg, *e, *t;
+	for (seg = path; seg && *seg; seg = *e ? e + 1 : e)
+	{
+		for (e = seg; *e && *e != '/' && *e != '\\'; e++)
+			;
+		for (t = e; t > seg && (t[-1] == '.' || t[-1] == ' '); t--)
+			;
+		if (t - seg == 7 && !Q_strncasecmp(seg, "goldsrc", 7))
+			return true;
+	}
+	return false;
+}
+//The only download that may write there: goldsrc/<id>.pk3, lower case, from the address its catalogue row names.
+static qboolean CL_GoldSrc_Canonical(const char *filename, const char *localname)
+{
+	char id[64], url[160];
+	const char *c;
+	goldsrcrow_t row;
+	if (!localname || !CL_GoldSrc_MapOf(localname, "goldsrc/", ".pk3", id, sizeof(id)) || !FS_GoldSrc_Row(id, &row))
+		return false;
+	for (c = localname; *c; c++)
+		if (*c >= 'A' && *c <= 'Z')
+			return false;
+	Q_snprintfz(url, sizeof(url), CL_GOLDSRC_URL"/%s.xz", row.xzsha);
+	return !strcmp(filename, url);
+}
+
+#ifdef WEBCLIENT
+static qboolean CL_WebDownloadToGamedir(const char *localname);
+#endif
+static qboolean CL_DownloadExtIs(const char *ext, const char *end, const char *const *list)
+{	//ext..end as COM_GetFileExtension gives it (".bsp", or "" for none)
+	size_t len;
+	if (*ext++ != '.')
+		return false;
+	len = end - ext;
+	for (; *list; list++)
+		if (strlen(*list) == len && !Q_strncasecmp(ext, *list, len))
+			return true;
+	return false;
+}
+//FTESurf Patch 1974: what a download a server (or its csprogs) can start may be saved as: data the engine reads, in
+//the download area. No programs, scripts or configs (anything exec'd or loaded as code); packages only into this
+//install's own download cache, where they mount untrusted; nothing written over outside the download area. Not
+//applied to the player's own `download` or the menu's map download (DLLF_USEREXPLICIT).
+static qboolean CL_DownloadAllowed(const char *localname, unsigned int flags)
+{
+	static const char *const data[] = {
+		"bsp", "lit", "lux", "ent", "rtlights", "vis", "loc", "nav", "aas", "hms",	//worlds and their data
+		"mdl", "md2", "md3", "md5mesh", "md5anim", "iqm", "psk", "psa", "dpm", "zym", "spr", "sp2", "spr32", "obj",
+		"vvd", "vtx", "phy", "ani", "skin",											//models (Source: vvd vtx phy ani)
+		"pcx", "tga", "png", "jpg", "jpeg", "bmp", "lmp", "wal", "dds", "ktx", "ktx2", "vtf", "vmt", "shader", "wad",
+		"wav", "ogg", "mp3", "flac", "opus",
+		"mvd", "qwd", "dem",														//mvdsv's `download demos/<name>.mvd`
+		NULL};
+	static const char *const packages[] = {"pak", "pk3", "pk4", "pkz", "pkx", "iwd", "kpf", NULL};
+	static const char *const demos[] = {"mvd", "qwd", "dem", NULL};
+	static const char *const gz[] = {"gz", NULL};
+	const char *extend = localname + strlen(localname);
+	const char *ext = COM_GetFileExtension(localname, extend);
+
+	if (flags & DLLF_USEREXPLICIT)
+		return true;
+
+	if (!Q_strncasecmp(localname, "package/", 8))
+	{	//package/<this install's base>/dlcache/<name>.<package>[.<hash>] (FS_GenCachedPakName): not a gamedir's
+		//own packages, which mount trusted, nor a folder the server names
+		const char *dir = localname+8, *rest = strchr(dir, '/'), *name, *h;
+		char dirname[64];
+		if (!rest || Q_strncasecmp(rest, "/dlcache/", 9) || (size_t)(rest - dir) >= sizeof(dirname))
+			return false;
+		Q_strncpyz(dirname, dir, rest - dir + 1);
+		if (FS_GamedirIdentityInstall() && !FS_GamedirAlias(dirname))
+			return false;
+		if (flags & DLLF_OVERWRITE)
+			return false;
+		name = rest + 9;
+		ext = COM_GetFileExtension(name, extend);
+		if (*ext && !CL_DownloadExtIs(ext, extend, packages))
+		{	//a hash after the package's own extension
+			for (h = ext+1; (*h >= '0' && *h <= '9') || (*h >= 'a' && *h <= 'f'); h++)
+				;
+			if (h == extend && h > ext+1)
+			{
+				extend = ext;
+				ext = COM_GetFileExtension(name, extend);
+			}
+		}
+		return CL_DownloadExtIs(ext, extend, packages);
+	}
+
+	if (CL_DownloadExtIs(ext, extend, gz))
+	{	//only a compressed demo
+		extend = ext;
+		ext = COM_GetFileExtension(localname, extend);
+		if (!CL_DownloadExtIs(ext, extend, demos))
+			return false;
+	}
+	if (CL_DownloadExtIs(ext, extend, packages))
+		return CL_GoldSrc_InDir(localname);	//only the catalogue's (CL_EnqueDownload checked); loose ones elsewhere are not mounted anyway
+	if (!Q_strcasecmp(ext, ".dat"))
+	{	//client gamecode only as csprogsvers/<crc>.dat, which loads only when its checksum is the server's
+		const char *h;
+		if (Q_strncasecmp(localname, "csprogsvers/", 12))
+			return false;
+		for (h = localname+12; (*h >= '0' && *h <= '9') || (*h >= 'a' && *h <= 'f') || (*h >= 'A' && *h <= 'F'); h++)
+			;
+		if (h == localname+12 || h != ext)
+			return false;
+	}
+	else if (!CL_DownloadExtIs(ext, extend, data))
+		return false;
+
+	if (flags & DLLF_OVERWRITE)
+	{	//only inside the download area: skins/ is the basegame's folder (DL_Begun), a web map lands in the gamedir
+		if (!Q_strncasecmp(localname, "skins/", 6))
+			return false;
+#ifdef WEBCLIENT
+		if ((flags & DLLF_TRYWEB) && CL_WebDownloadToGamedir(localname))
+			return false;
+#endif
+	}
+	return true;
+}
+
 qboolean CL_EnqueDownload(const char *filename, const char *localname, unsigned int flags)
 {
 	extern cvar_t cl_downloads;
 	downloadlist_t *dl;
 	qboolean webdl = false;
 	char ext[8];
+	//FTESurf: before any check, a name that does not fit its queue entry is refused: the entry's cut copy is what
+	//would be fetched (rname) and written, renamed and placed (localname)
+	if (strlen(filename) >= sizeof(dl->rname) || (localname && strlen(localname) >= sizeof(dl->localname)))
+	{
+		CL_DownloadFailed(filename, NULL, DLFAIL_UNTRIED);
+		Con_Printf("Denying download of \"%.64s\"... (name too long)\n", filename);
+		return false;
+	}
+	//FTESurf Patch 1656: downloads/goldsrc/ holds only packages checked against the catalogue; nothing else may write
+	//there (a server-named file, a package/ local name, the download command). Every enqueue comes through here.
+	if (CL_GoldSrc_InDir(localname ? localname : filename) && !CL_GoldSrc_Canonical(filename, localname))
+	{
+		Con_Printf(CON_WARNING"Refusing download to \"%s\" (only verified map packages go there)\n", localname ? localname : filename);
+		return false;
+	}
 	if ((flags & DLLF_TRYWEB) || !strncmp(filename, "http://", 7) || !strncmp(filename, "https://", 8))
 	{
 		flags |= DLLF_TRYWEB;
@@ -572,7 +768,12 @@ qboolean CL_EnqueDownload(const char *filename, const char *localname, unsigned 
 			return false;
 	}
 	COM_FileExtension(localname, ext, sizeof(ext));
-	if (!stricmp(ext, "dll") || !stricmp(ext, "so") || strchr(localname, '\\') || strchr(localname, ':') || strstr(localname, ".."))
+	if (!stricmp(ext, "dll") || !stricmp(ext, "so") || strchr(localname, '\\') || strchr(localname, ':') || strstr(localname, "..")
+#ifdef CSQC_DAT
+	    || QC_DataPath(localname)	//ftesurf (P1099, P1102): nothing downloaded goes in data/
+#endif
+	    || !CL_DownloadAllowed(localname, flags)	//FTESurf Patch 1974
+	    )
 	{
 		CL_DownloadFailed(filename, NULL, DLFAIL_UNTRIED);
 		Con_Printf("Denying download of \"%s\"\n", filename);
@@ -712,14 +913,165 @@ static void CL_DisenqueDownload(char *filename)
 }
 
 #ifdef WEBCLIENT
+//FTESurf Patch 1633: true for the one shape a web download keeps writing into the gamedir, a top-level
+//maps/<name>.bsp: downloadmap's forced re-get must shadow a wrong build in a lower mount (pr_menu.c,
+//PF_m_downloadmap), and $gamedir/downloads/ is mounted below everything (fs.c). The rest -- a GoldSrc
+//map's wads, sounds and models -- goes to downloads/, as DL_Begun sends netchan downloads.
+static qboolean CL_WebDownloadToGamedir(const char *localname)
+{
+	if (Q_strncasecmp(localname, "maps/", 5) || strchr(localname+5, '/') || strchr(localname+5, '\\'))
+		return false;
+	return !Q_strcasecmp(COM_GetFileExtension(localname+5, NULL), ".bsp");
+}
+
+#ifdef AVAIL_XZDEC
+//The decoder's output: counted, hashed, and refused past the catalogue's size (a hostile stream cannot fill the disk).
+typedef struct
+{
+	vfsfile_t pub;
+	vfsfile_t *out;
+	qofs_t written, limit;
+	void *ctx;
+	qboolean over;
+} gsbounded_t;
+static int QDECL CL_GoldSrc_BoundedWrite(vfsfile_t *f, const void *buffer, int len)
+{
+	gsbounded_t *b = (gsbounded_t*)f;
+	if (len < 0 || b->over || b->written + len > b->limit)
+	{
+		b->over = true;
+		return -1;
+	}
+	hash_sha2_256.process(b->ctx, buffer, len);
+	b->written += len;
+	return VFS_WRITE(b->out, buffer, len);
+}
+static qboolean QDECL CL_GoldSrc_BoundedClose(vfsfile_t *f)
+{	//the struct is the caller's; only the file it writes to closes here
+	gsbounded_t *b = (gsbounded_t*)f;
+	qboolean ok = b->out ? VFS_CLOSE(b->out) : false;
+	b->out = NULL;
+	return ok;
+}
+static qboolean CL_GoldSrc_HashFile(const char *name, enum fs_relative root, char *hex, size_t hexsize, qofs_t *size)
+{
+	qbyte buf[16384], digest[DIGEST_MAXSIZE];
+	vfsfile_t *f = FS_OpenVFS(name, "rb", root);
+	void *ctx;
+	int n;
+	if (!f)
+		return false;
+	ctx = alloca(hash_sha2_256.contextsize);
+	hash_sha2_256.init(ctx);
+	for (*size = 0; (n = VFS_READ(f, buf, sizeof(buf))) > 0; *size += n)
+		hash_sha2_256.process(ctx, buf, n);
+	VFS_CLOSE(f);
+	hash_sha2_256.terminate(digest, ctx);
+	hex[Base16_EncodeBlock((const char*)digest, hash_sha2_256.digestsize, (qbyte*)hex, hexsize-1)] = 0;
+	return true;
+}
+#endif
+//The .tmp holds the .xz as fetched: it must be the catalogue's .xz, and decode to the catalogue's package. On
+//success the package sits under the .tmp name for the caller's rename.
+static qboolean CL_GoldSrc_Unpack(struct dl_download *dl)
+{
+#ifdef AVAIL_XZDEC
+	char id[64], got[72], part[MAX_QPATH];
+	goldsrcrow_t row;
+	qbyte buf[16384], digest[DIGEST_MAXSIZE];
+	vfsfile_t *in, *xz;
+	gsbounded_t lim;
+	qofs_t size = 0;
+	int n;
+	qboolean ok;
+
+	if (!CL_GoldSrc_MapOf(dl->qdownload.localname, "goldsrc/", ".pk3", id, sizeof(id)) ||
+		!FS_GoldSrc_Row(id, &row))
+		return false;
+	Q_snprintfz(part, sizeof(part), "goldsrc/%s.part", id);
+	ok = CL_GoldSrc_HashFile(dl->qdownload.tempname, dl->fsroot, got, sizeof(got), &size) &&
+		 size == row.xzbytes && !Q_strcasecmp(got, row.xzsha);
+	if (ok)
+	{
+		memset(&lim, 0, sizeof(lim));
+		lim.pub.WriteBytes = CL_GoldSrc_BoundedWrite;
+		lim.pub.Close = CL_GoldSrc_BoundedClose;
+		lim.pub.seekstyle = SS_UNSEEKABLE;
+		lim.limit = row.pk3bytes;
+		lim.ctx = alloca(hash_sha2_256.contextsize);
+		hash_sha2_256.init(lim.ctx);
+		in = FS_OpenVFS(dl->qdownload.tempname, "rb", dl->fsroot);
+		lim.out = in ? FS_OpenVFS(part, "wb", dl->fsroot) : NULL;
+		xz = lim.out ? FS_XZ_DecompressWriteFilter(&lim.pub) : NULL;
+		if (!xz)
+		{
+			if (lim.out)
+				VFS_CLOSE(lim.out);
+			if (in)
+				VFS_CLOSE(in);
+			ok = false;
+		}
+		else
+		{
+			while (ok && (n = VFS_READ(in, buf, sizeof(buf))) > 0)
+				ok = (VFS_WRITE(xz, buf, n) == n);
+			VFS_CLOSE(in);
+			VFS_CLOSE(xz);	//flushes the decoder into lim, which closes .part
+			hash_sha2_256.terminate(digest, lim.ctx);
+			got[Base16_EncodeBlock((const char*)digest, hash_sha2_256.digestsize, (qbyte*)got, sizeof(got)-1)] = 0;
+			ok = ok && !lim.over && lim.written == row.pk3bytes && !Q_strcasecmp(got, row.sha);
+		}
+	}
+	if (ok)
+	{
+		FS_Remove(dl->qdownload.tempname, dl->fsroot);
+		ok = FS_Rename(part, dl->qdownload.tempname, dl->fsroot);
+	}
+	if (!ok)
+	{
+		FS_Remove(part, dl->fsroot);
+		Con_Printf(CON_ERROR"%s: not the catalogue's package (size or sha256), discarded\n", dl->qdownload.localname);
+	}
+	return ok;
+#else
+	return false;
+#endif
+}
+
 static void CL_WebDownloadFinished(struct dl_download *dl)
 {
+	char gsid[64];
+	qboolean gsbad = false;
+	if (dl->status == DL_FINISHED && CL_GoldSrc_MapOf(dl->qdownload.localname, "goldsrc/", ".pk3", gsid, sizeof(gsid)))
+	{	//P1656: before the rename below can put undecoded or wrong bytes under the package's name
+		if (dl->file)
+			VFS_CLOSE(dl->file);
+		dl->file = NULL;
+		if (!CL_GoldSrc_Unpack(dl))
+		{
+			gsbad = true;
+			dl->status = DL_FAILED;
+		}
+	}
 	if (dl->status == DL_FAILED)
 	{
-		if (dl->replycode == 404)	//regular file-not-found
+		if (gsbad)
+			CL_DownloadFailed(dl->url, &dl->qdownload, DLFAIL_CORRUPTED);
+		else if (dl->replycode == 404)	//regular file-not-found
 			CL_DownloadFailed(dl->url, &dl->qdownload, DLFAIL_SERVERFILE);
 		else	//other stuff is PROBABLY 403forbidden, but lets blame the server's config if its a tls issue etc.
 			CL_DownloadFailed(dl->url, &dl->qdownload, DLFAIL_SERVERCVAR);
+		/*Patch 465: the partial goes, whatever we do next. A .tmp left behind is
+		  harmless where a truncated .bsp is not, but a stale one would also be
+		  resumed-into by a later attempt that assumed it was its own.*/
+		if (dl->file)
+		{
+			VFS_CLOSE(dl->file);
+			dl->file = NULL;
+		}
+		if (*dl->qdownload.tempname)
+			FS_Remove(dl->qdownload.tempname, dl->fsroot);
+
 		if (dl->qdownload.flags & DLLF_ALLOWWEB)	//re-enqueue it if allowed, but this time not from the web server.
 			CL_EnqueDownload(dl->qdownload.localname, dl->qdownload.localname, dl->qdownload.flags & ~(DLLF_ALLOWWEB|DLLF_TRYWEB));
 	}
@@ -728,8 +1080,32 @@ static void CL_WebDownloadFinished(struct dl_download *dl)
 		if (dl->file)
 			VFS_CLOSE(dl->file);
 		dl->file = NULL;
+		/*Patch 465: whole file, so put it where it was asked for. DL_Abort's own
+		  rename is skipped for a web download -- DLLF_BEGUN is never set on one --
+		  so this is the only one, and it must happen before CL_DownloadFinished
+		  goes looking for the model by its real name.*/
+		if (*dl->qdownload.tempname &&
+			Q_strcasecmp(dl->qdownload.tempname, dl->qdownload.localname))
+		{
+			if (dl->qdownload.flags & DLLF_OVERWRITE)
+				FS_Remove(dl->qdownload.localname, dl->fsroot);
+			if (!FS_Rename(dl->qdownload.tempname, dl->qdownload.localname, dl->fsroot))
+				Con_Printf("Couldn't rename %s to %s\n",
+						dl->qdownload.tempname, dl->qdownload.localname);
+		}
 		CL_DownloadFinished(&dl->qdownload);
 	}
+
+	/*FTESurf Patch 465: drain the rest of the queue with no server to do it for us.
+	  CL_DownloadFinished does not chain, and every other caller of
+	  CL_RequestNextDownload sits on a connection path, so a second queued map would
+	  sit there forever after the first finished. Harmless when connected: the call
+	  returns immediately while cls.download is still set.
+	  FTESurf Patch 1114: only after a download that ended. One closed while ACTIVE was
+	  cancelled (HTTP_CL_Terminate at quit) and must not start the next on its way out.*/
+	if (dl->status == DL_FINISHED || dl->status == DL_FAILED)
+	if (cls.state < ca_connected && !cl.sendprespawn)
+		CL_RequestNextDownload();
 }
 #endif
 
@@ -744,22 +1120,63 @@ static void CL_SendDownloadStartRequest(downloadlist_t *pending)
 	//don't download multiple things at once... its leaky if nothing else.
 	if (cls.download)
 		return;
+	SCR_ReleaseLoadingPlaque(localname);	//FTESurf Patch 1258: a gamecode loading screen's plaque drops while this runs
 
 #ifdef WEBCLIENT
 	if (flags & DLLF_TRYWEB)
 	{
-		struct dl_download *wdl = HTTP_CL_Get(filename, localname, CL_WebDownloadFinished);
+		/*FTESurf Patch 465: fetch to a .tmp and put it in place only when whole.
+		  httpclient.c opens its localname directly with "w+b" and never renames
+		  (httpclient.c:639-642), so an http download interrupted by a quit or a
+		  dropped link leaves a TRUNCATED file under the REAL name. For a map that
+		  is the worst shape available: it reads as installed, the download button
+		  stops offering it, and a short bsp is a mapcrc mismatch -- ie a silent
+		  TF_NOMAP on every run played on it. The netchan path below has always
+		  used a tempname for exactly this reason.
+		  The rename is done in CL_WebDownloadFinished rather than by handing
+		  DL_Abort a tempname, because DL_Abort's QDL_COMPLETED arm also does
+		  FS_Remove(dl->dclname) and dclname/prefixbytes are set only on the
+		  netchan path -- a web qdownload carries "" there.*/
+		char webtmp[MAX_OSPATH];	//FTESurf: was MAX_QPATH, which cut a long name's stem before adding ".tmp"
+		COM_StripExtension(localname, webtmp, sizeof(webtmp)-5);
+		Q_strncatz(webtmp, ".tmp", sizeof(webtmp));
+
+		struct dl_download *wdl = HTTP_CL_Get(filename, webtmp, CL_WebDownloadFinished);
 		if (wdl)
 		{
+			/*HTTP_CL_Get copied webtmp into qdownload.localname; put the real name
+			  back, so CL_DownloadFinished reloads the right model and a fallback
+			  re-enqueue asks the game server for the map rather than for a .tmp.*/
+			Q_strncpyz(wdl->qdownload.localname, localname, sizeof(wdl->qdownload.localname));
+			Q_strncpyz(wdl->qdownload.tempname, webtmp, sizeof(wdl->qdownload.tempname));
+
 			if (flags & DLLF_NONGAME)
 			{
 				wdl->fsroot = FS_ROOT;
 				if (!strncmp(localname, "package/", 8))
 					Q_strncpyz(wdl->localname, localname+8, sizeof(wdl->localname));
 			}
+			else if (!CL_WebDownloadToGamedir(localname))
+				wdl->fsroot = FS_GAMEDOWNLOADS;	//FTESurf Patch 1633: the .tmp and its rename too; both read wdl->fsroot
+			{	//P1656: a GoldSrc package's transfer ends at its catalogue size
+				char gsid[64];
+				goldsrcrow_t gsrow;
+				if (CL_GoldSrc_MapOf(localname, "goldsrc/", ".pk3", gsid, sizeof(gsid)) && FS_GoldSrc_Row(gsid, &gsrow))
+					wdl->sizelimit = gsrow.xzbytes;
+			}
 			if (!(flags & DLLF_TEMPORARY))
-				Con_TPrintf ("Downloading %s to %s...\n", wdl->url, wdl->localname);
+			{
+				if (flags & (DLLF_REQUIRED|DLLF_VERBOSE))	//FTESurf Patch 1026: an optional file quietly
+					Con_TPrintf ("Downloading %s to %s...\n", wdl->url, wdl->localname);
+				else
+					Con_DPrintf ("Downloading %s to %s...\n", wdl->url, wdl->localname);
+			}
 			wdl->qdownload.flags = flags;
+			//FTESurf Patch 1114: the transfer on a download thread, once every field it reads is
+			//set: polled per frame, its DNS lookup, connect and TLS handshake stalled frames.
+			//NONGAME (package/) stays polled: it writes its real name, not webtmp.
+			if (cl_download_threaded.ival && !(flags & DLLF_NONGAME))
+				HTTP_CL_Thread(wdl);
 
 			CL_DisenqueDownload(filename);
 
@@ -777,7 +1194,12 @@ static void CL_SendDownloadStartRequest(downloadlist_t *pending)
 	Q_strncpyz(dl->remotename, filename, sizeof(dl->remotename));
 	Q_strncpyz(dl->localname, localname, sizeof(dl->localname));
 	if (!(flags & DLLF_TEMPORARY))
-		Con_TPrintf ("Downloading %s...\n", dl->localname);
+	{
+		if (flags & (DLLF_REQUIRED|DLLF_VERBOSE))	//FTESurf Patch 1026
+			Con_TPrintf ("Downloading %s...\n", dl->localname);
+		else
+			Con_DPrintf ("Downloading %s...\n", dl->localname);
+	}
 
 	// download to a temp name, and only rename
 	// to the real name when done, so if interrupted
@@ -790,12 +1212,14 @@ static void CL_SendDownloadStartRequest(downloadlist_t *pending)
 		CL_SendClientCommand(true, "download %s 0 udp-zlib", filename);
 	else
 #endif
-		CL_SendClientCommand(true, "download %s", filename);
+		//FTESurf P427: quoted, as dlsize is -- unquoted, a name with a space is cut at it, the
+		//server's error names the fragment, CL_DownloadFailed never matches, and the join stalls.
+		CL_SendClientCommand(true, "download \"%s\"", filename);
 
 	dl->method = DL_QWPENDING;
 	dl->percent = 0;
 	dl->sizeunknown = true;
-	dl->flags = flags&DLLF_OVERWRITE;
+	dl->flags = flags&(DLLF_OVERWRITE|DLLF_REQUIRED|DLLF_VERBOSE);	//FTESurf Patch 1026: the failure lines read these
 
 	CL_DisenqueDownload(filename);
 
@@ -803,10 +1227,57 @@ static void CL_SendDownloadStartRequest(downloadlist_t *pending)
 }
 
 //Do any reloading for the file that just reloaded.
+static void CL_AutoMountForConnectedMap(const char *worldname);
+static void CL_AutoMountForget_Map(void);
+/*FTESurf Patch 2787: a server that has its csprogs.dat packed says so in the serverinfo. Its packed copy is asked for once a
+  connection, where nothing is known to be wrong with it: every other pull of the file, a repeated one too, is the plain one.*/
+#define CSPROGS_PACKED "csprogs.dat.gz"
+static const char *CL_CSProgs_Remote(const char *csname)
+{
+	downloadlist_t *dl;
+	if (strcmp(csname, "csprogs.dat") || cls.protocol != CP_QUAKEWORLD || !*InfoBuf_ValueForKey(&cl.serverinfo, "*csprogsgz"))
+		return csname;
+	for (dl = cl.faileddownloads; dl; dl = dl->next)
+		if (!strcmp(dl->rname, CSPROGS_PACKED))
+			return csname;
+	return CSPROGS_PACKED;
+}
+/*...and it is unpacked in the temporary file, before that gets its name: nothing else ever sees the packed bytes. What is not
+  the file the serverinfo advertises is left as it is: it fails that check again where it is loaded, and is pulled plain.*/
+static void CL_CSProgs_Unpack(qdownload_t *dl)
+{
+	unsigned int sum = strtoul(InfoBuf_ValueForKey(&cl.serverinfo, "*csprogs"), NULL, 0);
+	size_t rawlen = strtoul(InfoBuf_ValueForKey(&cl.serverinfo, "*csprogssize"), NULL, 0);
+	size_t len = dl->size;
+	qbyte *buf;
+	vfsfile_t *f;
+	if (strcmp(dl->remotename, CSPROGS_PACKED) || !dl->file || !rawlen || rawlen > 64*1024*1024 || !len || len > rawlen)
+		return;
+	VFS_CLOSE(dl->file);
+	dl->file = NULL;
+	buf = BZ_Malloc(rawlen + len);
+	f = FS_OpenVFS(dl->tempname+dl->prefixbytes, "rb", dl->fsroot);
+	if (f)
+	{
+		qboolean ok = VFS_READ(f, buf + rawlen, len) == len;
+		VFS_CLOSE(f);
+		if (ok && FS_GZ_Unpack(buf + rawlen, len, buf, rawlen) && LittleLong(CalcHashInt(&hash_md4, buf, rawlen)) == sum &&
+			(f = FS_OpenVFS(dl->tempname+dl->prefixbytes, "wb", dl->fsroot)))
+		{
+			VFS_WRITE(f, buf, rawlen);
+			VFS_CLOSE(f);
+		}
+		else
+			Con_Printf("%s: not the file this server advertises\n", dl->remotename);
+	}
+	BZ_Free(buf);
+}
+
 void CL_DownloadFinished(qdownload_t *dl)
 {
 	int i;
 	char ext[8];
+	qboolean localgame;
 
 	char filename[MAX_QPATH];
 	char tempname[MAX_QPATH];
@@ -814,10 +1285,37 @@ void CL_DownloadFinished(qdownload_t *dl)
 	Q_strncpyz(filename, dl->localname, sizeof(filename));
 	Q_strncpyz(tempname, dl->tempname, sizeof(tempname));
 
+	CL_CSProgs_Unpack(dl);
 	DL_Abort(dl, QDL_COMPLETED);
+	localgame = false;
+#ifndef CLIENTONLY
+	localgame = !!sv.state;
+#endif
 
 	FS_FlushFSHashWritten(filename);
 
+	{	//FTESurf Patch 1656: a GoldSrc map package is not an engine package (no fs restart): mount it if it is
+		//this server's map, then go on as if maps/<id>.bsp itself had arrived.
+		char gsid[64], world[MAX_QPATH];
+		if (CL_GoldSrc_MapOf(filename, "goldsrc/", ".pk3", gsid, sizeof(gsid)))
+		{
+			FS_GoldSrc_Reverify();
+#ifndef CLIENTONLY
+			if (localgame && !Q_strcasecmp(gsid, svs.name))
+			{	//FTESurf Patch 1670: the local game's own map: no remount or model purge under its server
+				Con_Printf("%s: the new build is used from the next load of this map\n", gsid);
+				return;
+			}
+#endif
+			if (cls.state >= ca_connected && cl.model_name[1] &&
+				CL_GoldSrc_MapOf(cl.model_name[1], "maps/", ".bsp", world, sizeof(world)) && !Q_strcasecmp(world, gsid))
+			{
+				CL_AutoMountForget_Map();
+				CL_AutoMountForConnectedMap(cl.model_name[1]);
+			}
+			Q_snprintfz(filename, sizeof(filename), "maps/%s.bsp", gsid);
+		}
+	}
 	COM_FileExtension(filename, ext, sizeof(ext));
 
 
@@ -833,10 +1331,21 @@ void CL_DownloadFinished(qdownload_t *dl)
 	}
 	else
 	{
-		CL_CheckModelResources(filename);
+#ifndef CLIENTONLY
+		if (localgame && *sv.modelname && !Q_strcasecmp(filename, sv.modelname))
+		{	//FTESurf Patch 1670: the world this local game's server runs, in the model cache it shares with us:
+			//Mod_FileWritten would purge it under both; SV_SpawnServer's mtime check takes the new file next load
+			Con_Printf("%s: the new build is used from the next load of this map\n", filename);
+			return;
+		}
+#endif
+		if (!localgame)	//P1670: in a local game nothing may fetch what it names, and the scan reads the BSP mid-run
+			CL_CheckModelResources(filename);
 
 		Mod_FileWritten(filename);
 		{
+			extern void SCR_ResumeLoadingPlaque(void);
+			SCR_ResumeLoadingPlaque();	//FTESurf Patch 1258 review: a downloaded world loads below, synchronously (22 s for surf_eternity)
 			for (i = 0; i < MAX_PRECACHE_MODELS; i++)	//go and load this model now.
 			{
 				if (cl.model_name[i] && !strcmp(cl.model_name[i], filename))
@@ -889,6 +1398,37 @@ void CL_DownloadFinished(qdownload_t *dl)
 	}
 }
 
+//FTESurf P1593: the gamedir a server announced, as this client mounts it. On an identity install
+//(base ftesurf/worldofsurf; other games keep stock behaviour) anything but one plain name
+//([A-Za-z0-9_.-], under 64 bytes, no leading dot) is our own base: FS_Manifest_ChangeGameDir splits on
+//';', whitespace, control and high bytes, and `~` reaches a folder by its 8.3 name. Any spelling of either
+//identity is our base too (FS_GamedirAlias): no mount, no config reload, files land in our folder.
+//Only a valid spelling is kept, for web downloads: <dlURL>/<gamedir>/ (surfd/maps.nginx serves /ftesurf/maps/).
+static char cl_servergamedir[MAX_QPATH];
+static const char *CL_ServerGamedir(const char *str)
+{
+	const char *own, *c;
+	*cl_servergamedir = 0;
+	if (!*str || !FS_GamedirIdentityInstall())
+		return str;
+	for (c = str; *c; c++)
+		if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') ||
+			*c == '_' || *c == '-' || *c == '.'))
+			break;
+	if (*c || c - str >= 64 || *str == '.')
+	{
+		Con_DPrintf("Server gamedir \"%s\" is not one plain name: our own base\n", str);
+		return "";
+	}
+	Q_strncpyz(cl_servergamedir, str, sizeof(cl_servergamedir));
+	own = FS_GamedirAlias(str);
+	if (!own)
+		return str;
+	if (strcmp(str, own))
+		Con_DPrintf("Server gamedir \"%s\" is \"%s\" here\n", str, own);
+	return own;
+}
+
 static qboolean CL_CheckFile(const char *filename)
 {
 	if (strstr (filename, ".."))
@@ -933,13 +1473,34 @@ Returns true if the file exists, returns false if it triggered a download.
 
 qboolean	CL_CheckOrEnqueDownloadFile (const char *filename, const char *localname, unsigned int flags)
 {	//returns false if we don't have the file yet.
+	char fname[MAX_OSPATH];	//FTESurf Patch 1015: filename may point here past the web block
 	COM_AssertMainThread("CL_CheckOrEnqueDownloadFile");
 	if (flags & DLLF_NONGAME)
 	{
 		/*pak/pk3 downloads have an explicit leading package/ as an internal/network marker*/
+		//FTESurf P1593: these land under the install root in a folder the server names (//paknames,
+		//redirects; FS_GenCachedPakName applies the same rule). A long one or `~` is refused; either
+		//identity in any spelling is our base: no second identity folder.
+		static char pkglocal[MAX_OSPATH];	//not va(): filename holds one of its two buffers
+		const char *rest = localname?strchr(localname, '/'):NULL, *own = NULL;
+		char dir[64];	//MAX_QPATH is 128 here
 		if (!strchr(filename, ':'))
 			filename = va("package/%s", filename);
-		localname = va("package/%s", localname);
+		if (rest && FS_GamedirIdentityInstall())
+		{
+			if ((size_t)(rest - localname) >= sizeof(dir) || memchr(localname, '~', rest - localname))
+			{
+				Con_DPrintf("Refusing package download to \"%s\"\n", localname);
+				return true;
+			}
+			Q_strncpyz(dir, localname, rest - localname + 1);
+			own = FS_GamedirAlias(dir);
+		}
+		if (own)
+			Q_snprintfz(pkglocal, sizeof(pkglocal), "package/%s%s", own, rest);
+		else
+			Q_snprintfz(pkglocal, sizeof(pkglocal), "package/%s", localname);
+		localname = pkglocal;
 	}
 	/*files with a leading * should not be downloaded (inline models, sexed sounds, etc). also block anyone trying to explicitly download a package/ because our code (wrongly) uses that name internally*/
 	else if (*filename == '*' || !strncmp(filename, "package/", 8))
@@ -950,9 +1511,31 @@ qboolean	CL_CheckOrEnqueDownloadFile (const char *filename, const char *localnam
 
 #ifndef CLIENTONLY
 	/*no downloading if we're the one we'd be downloading from*/
-	if (sv.state)
+	//FTESurf Patch 1670: except a map the menu asked for (PF_m_downloadmap), which comes from the web mirror
+	if (sv.state && !(flags & DLLF_WEBONLY))
 		return true;
 #endif
+
+	{	//FTESurf Patch 1656: a listed GoldSrc map comes as its package from the catalogue's address, web only
+		static char gsurl[160], gslocal[MAX_QPATH];
+		char gsid[64];
+		goldsrcrow_t gsrow;
+		qboolean have;
+		if (!(flags & DLLF_NONGAME) && CL_GoldSrc_MapOf(localname, "maps/", ".bsp", gsid, sizeof(gsid)) &&
+			FS_GoldSrc_Row(gsid, &gsrow) && FS_GoldSrc_Package(gsid, NULL, 0, &have))
+		{
+			if (have && FS_GoldSrc_Ready(gsid) && !(flags & DLLF_OVERWRITE))
+				return true;
+			if (have)
+				flags |= DLLF_OVERWRITE;	//a stale or foreign package: fetch the catalogue's
+			Q_strlwr(gsid);
+			Q_snprintfz(gsurl, sizeof(gsurl), CL_GOLDSRC_URL"/%s.xz", gsrow.xzsha);
+			Q_snprintfz(gslocal, sizeof(gslocal), "goldsrc/%s.pk3", gsid);
+			filename = gsurl;
+			localname = gslocal;
+			flags = (flags & ~DLLF_ALLOWWEB) | DLLF_TRYWEB;
+		}
+	}
 
 	if (!(flags & DLLF_OVERWRITE))
 	{
@@ -966,7 +1549,7 @@ qboolean	CL_CheckOrEnqueDownloadFile (const char *filename, const char *localnam
 		Con_TPrintf ("Unable to download %s in record mode.\n", filename);
 #if defined(MVD_RECORDING) && defined(HAVE_SERVER)
 		if (sv_demoAutoRecord.ival)
-			Con_TPrintf ("Note that ^[%s\\cmd\\%s 0\\^] is enabled.\n", sv_demoAutoRecord.name, sv_demoAutoRecord.name);
+			Con_TPrintf ("Note that ^[%s\\type\\%s 0%s^] is enabled.\n", sv_demoAutoRecord.name, sv_demoAutoRecord.name, Cmd_LinkTag(NULL, NULL));	//FTESurf: a click puts the command on the input line (a cmd link sent it to the server)
 #endif
 		return true;
 	}
@@ -974,11 +1557,21 @@ qboolean	CL_CheckOrEnqueDownloadFile (const char *filename, const char *localnam
 //	if (cls.demoplayback && cls.demoplayback != DPB_EZTV)
 //		return true;
 
-	SCR_EndLoadingPlaque();	//release console.
+	{
+		extern qboolean SCR_GamecodeLoadingActive(void);
+		if (!SCR_GamecodeLoadingActive())	//FTESurf Patch 1258: that screen keeps its plaque until a download starts
+			SCR_EndLoadingPlaque();	//release console.
+	}
 
 	if (flags & DLLF_ALLOWWEB)
 	{
+		//FTESurf Patch 1015: the url is built in weburl from a copy, not with va(): va() has two buffers,
+		//filename and localname already hold both, and a third call wrote over filename while reading it
+		//("https://play.proto.bar/play.proto.bar/less.bsp" for maps/bhop_ceaseless.bsp).
+		static char weburl[MAX_OSPATH*2];
 		const char *dlURL = InfoBuf_ValueForKey(&cl.serverinfo, "sv_dlURL");
+		Q_strncpyz(fname, filename, sizeof(fname));
+		filename = fname;
 		if (!*dlURL)
 			dlURL = cls.downloadurl;
 		if (!*dlURL)
@@ -988,7 +1581,8 @@ qboolean	CL_CheckOrEnqueDownloadFile (const char *filename, const char *localnam
 		flags &= ~(DLLF_TRYWEB|DLLF_ALLOWWEB);
 		if (*dlURL && (flags & DLLF_NONGAME) && !strncmp(filename, "package/", 8))
 		{	//filename is something like: package/GAMEDIR/foo.pk3
-			filename = va("%s%s%s", dlURL, ((dlURL[strlen(dlURL)-1]=='/')?"":"/"), filename+8);
+			Q_snprintfz(weburl, sizeof(weburl), "%s%s%s", dlURL, ((dlURL[strlen(dlURL)-1]=='/')?"":"/"), filename+8);
+			filename = weburl;
 			flags |= DLLF_TRYWEB|DLLF_ALLOWWEB;
 		}
 		else if (*dlURL)
@@ -997,7 +1591,9 @@ qboolean	CL_CheckOrEnqueDownloadFile (const char *filename, const char *localnam
 			if (!strncmp(filename, "pics/../", 8))
 				filename += 8;
 #endif
-			filename = va("%s%s%s/%s", dlURL, ((dlURL[strlen(dlURL)-1]=='/')?"":"/"), FS_GetGamedir(true), filename);
+			Q_snprintfz(weburl, sizeof(weburl), "%s%s%s/%s", dlURL, ((dlURL[strlen(dlURL)-1]=='/')?"":"/"),
+				(cls.state != ca_disconnected && *cl_servergamedir)?cl_servergamedir:FS_GamedirWireName(FS_GetGamedir(true)), filename);
+			filename = weburl;
 			flags |= DLLF_TRYWEB|DLLF_ALLOWWEB;
 		}
 		else if (*cl_download_mapsrc.string &&
@@ -1011,15 +1607,31 @@ qboolean	CL_CheckOrEnqueDownloadFile (const char *filename, const char *localnam
 			if (strncmp(cl_download_mapsrc.string, "http://", 7) && strncmp(cl_download_mapsrc.string, "https://", 8))
 			{
 				Con_Printf("%s: Scheme not specified, assuming https.\n", cl_download_mapsrc.name);
-				filename = va("https://%s/%s", cl_download_mapsrc.string, filename+5);
+				Q_snprintfz(weburl, sizeof(weburl), "https://%s/%s", cl_download_mapsrc.string, filename+5);
 			}
 			else
 #endif
-				filename = va("%s%s", cl_download_mapsrc.string, filename+5);
+				Q_snprintfz(weburl, sizeof(weburl), "%s%s", cl_download_mapsrc.string, filename+5);
+			filename = weburl;
 			flags |= DLLF_TRYWEB|DLLF_ALLOWWEB;
+		}
+		if ((flags & DLLF_TRYWEB) && strlen(filename) >= sizeof(((downloadlist_t*)NULL)->rname))
+		{	//FTESurf: a web address too long for the queue entry (CL_EnqueDownload refuses it): over the game
+			//connection, as a failed web fetch of its cut copy did before
+			filename = fname;
+			flags &= ~(DLLF_TRYWEB|DLLF_ALLOWWEB);
 		}
 	}
 
+	if (flags & DLLF_WEBONLY)
+	{	//FTESurf Patch 1670: never re-queued over the netchan, which here is the server we host
+#ifndef WEBCLIENT
+		return true;	//CL_SendDownloadStartRequest would send even a TRYWEB entry over it
+#endif
+		if (!(flags & DLLF_TRYWEB))
+			return true;
+		flags &= ~DLLF_ALLOWWEB;
+	}
 	if (!CL_EnqueDownload(filename, localname, flags))
 		return true;	/*don't stall waiting for it if it failed*/
 
@@ -1295,6 +1907,160 @@ static void Model_CheckDownloads (void)
 #endif
 }
 
+/*
+=================================================================
+ftesurf (P284): CL_AutoMountForConnectedMap
+=================================================================
+fs_automount reads data/mapdeps.txt and mounts the Steam game whose pack holds a
+given map's materials.  It had exactly ONE call site in the whole engine --
+sv_ccmds.c:1091, inside SV_Map_f -- so it ran when you started a map yourself and
+NEVER when you joined somebody else's server.
+
+FTESurf ships no maps; the library is mounted out of a Momentum Mod install, and
+nine of the eighteen maps in the three lobby rotations additionally need TF2,
+CS:GO or Portal 2 for their textures.  All nine therefore loaded untextured for
+every joining player -- including players who own the game.  The asset was never
+missing.  The mount that finds it simply was not wired to the path a joining
+player takes.
+
+Called from two places, and the name check is what makes that safe: the real one
+is CL_ParseModellist (before the worldmodel is pre-loaded, which is the only
+placement that actually helps), and CL_LoadModels keeps a late call as a net for
+protocols that reach it by another route.  A second call for the same map would
+otherwise run FS_Cache_EndMap twice across one map boundary, closing out a
+harvest that is already closed.
+=================================================================
+*/
+static char cl_automounted_map[MAX_QPATH];
+static double cl_csqc_waitdeadline;	//ftesurf (P285); reset per connection, see CL_AutoMountForget
+static unsigned int cl_csprogs_pulled;	//ftesurf (P362); the csprogs checksum pulled for this map
+static void CL_AutoMountForConnectedMap(const char *worldname)
+{
+	extern cvar_t cl_automount;
+	qboolean localserver = false;
+#ifndef CLIENTONLY
+	localserver = (sv.state != ss_dead);	//SV_Map_f already did all of this
+#endif
+	if (!cl_automount.ival || localserver || !worldname || !*worldname)
+		return;
+	if (cls.demoplayback && !FS_GoldSrc_Involved(worldname))	//FTESurf Patch 1656
+		return;
+	if (!strcmp(cl_automounted_map, worldname))
+		return;								//already mounted for this map
+	Q_strncpyz(cl_automounted_map, worldname, sizeof(cl_automounted_map));
+	FS_AutoMountForMap(worldname);
+	FS_AutoUnmountStale();					//or packs pile up, one per map, forever
+	COM_FlushFSCache(false, true);			//SV_Map_f does this for the same reason:
+											//a searchpath added after the cache was
+											//built is invisible to the next locate
+}
+static void CL_AutoMountForget_Map(void)
+{	//P1656: the map's package arrived after the first mount pass
+	cl_automounted_map[0] = 0;
+}
+void CL_AutoMountForget(void)
+{	//a disconnect may have dropped the packs; do not trust the cached name across one.
+	//P285's wait deadline is reset here too -- it is per connection, and a stale one
+	//from a previous server would make the next connect skip the wait entirely.
+	cl_automounted_map[0] = 0;
+	cl_csqc_waitdeadline = 0;
+	cl_csprogs_pulled = 0;
+}
+
+#ifndef FTE_TARGET_WEB
+// These comment declarations are data, never a command or a CSQC builtin.
+static const struct { const char *name; int min, max, fallback; } cl_maprender[] = {
+	{"r_source_rtlights", 0, 2, 0},
+	{"r_gl_rt_lightgroups", 0, 1, 0},
+	{"r_gl_rt_groupwidth", -1, 32, -1},
+	{"r_gl_rt_groupcap", 1, 512, 512},
+};
+
+static void CL_ReadMapRenderFile(const char *name, int values[countof(cl_maprender)])
+{
+	const unsigned int blocked = SPF_TEMPORARY | SPF_SERVER | SPF_UNTRUSTED | SPF_ADDON;
+	flocation_t loc;
+	vfsfile_t *file;
+	char text[8193], *line, *next;
+	qofs_t len;
+	qboolean ok;
+
+	if (!FS_FLocateFile(name, FSLF_IGNORELINKS | FSLF_IGNOREPURE | FSLF_SECUREONLY | FSLF_DONTREFERENCE, &loc) ||
+		(loc.search->flags & (SPF_ISDIR | blocked)) != SPF_ISDIR)
+		return;
+	file = FS_OpenReadLocationRaw(name, &loc);
+	if (!file)
+		return;
+	len = VFS_GETLEN(file);
+	ok = len > 0 && len < sizeof(text) && VFSOS_IsWithinMount(file, &loc) &&
+		VFS_READ(file, text, (int)len) == (int)len;
+	VFS_CLOSE(file);
+	if (!ok || memchr(text, 0, (size_t)len))
+		return;
+	text[len] = 0;
+	line = text + (!strncmp(text, "\xef\xbb\xbf", 3) ? 3 : 0);
+	for (; line; line = next)
+	{
+		char *p, *end, *key;
+		size_t keylen, i;
+		long value;
+		next = strchr(line, '\n');
+		if (next) *next++ = 0;
+		p = line + strspn(line, " \t\r");
+		if (!*p) continue;
+		if (strncmp(p, "//", 2)) break; // declarations must be in the comment header
+		p += 2;
+		p += strspn(p, " \t");
+		if (strncmp(p, "render_set", 10) || (p[10] != ' ' && p[10] != '\t')) continue;
+		p += 10;
+		key = p + strspn(p, " \t");
+		keylen = strcspn(key, " \t");
+		p = key + keylen;
+		p += strspn(p, " \t");
+		value = strtol(p, &end, 10);
+		if (p == end) continue;
+		end += strspn(end, " \t\r");
+		if (*end && strncmp(end, "//", 2)) continue;
+		for (i = 0; i < countof(cl_maprender); ++i)
+			if (strlen(cl_maprender[i].name) == keylen && !memcmp(key, cl_maprender[i].name, keylen) &&
+				value >= cl_maprender[i].min && value <= cl_maprender[i].max)
+			{
+				values[i] = (int)value;
+				if (developer.ival)
+					Con_Printf("render cfg: %s %d (%s)\n", cl_maprender[i].name, values[i], name);
+				break;
+			}
+	}
+}
+
+static void CL_LoadMapRenderSettings(const model_t *world)
+{
+	int values[countof(cl_maprender)];
+	char map[MAX_QPATH], path[MAX_QPATH], value[16];
+	size_t i;
+
+	for (i = 0; i < countof(cl_maprender); ++i)
+		values[i] = cl_maprender[i].fallback;
+	CL_ReadMapRenderFile("cfg/maps/render_default.cfg", values);
+	if (world)
+	{
+		COM_FileBase(world->name, map, sizeof(map));
+		if (*map && strcmp(map, "default") && map[strspn(map, "abcdefghijklmnopqrstuvwxyz0123456789_-")] == 0 &&
+			!Q_snprintfz(path, sizeof(path), "cfg/maps/render_%s.cfg", map))
+			CL_ReadMapRenderFile(path, values);
+	}
+	for (i = 0; i < countof(cl_maprender); ++i)
+	{
+		cvar_t *var = Cvar_FindVar(cl_maprender[i].name);
+		if (var && !(var->flags & CVAR_USERCREATED))
+		{
+			Q_snprintfz(value, sizeof(value), "%d", values[i]);
+			Cvar_Set(var, value);
+		}
+	}
+}
+#endif
+
 static int CL_LoadModels(int stage, qboolean dontactuallyload)
 {
 	int i;
@@ -1349,7 +2115,7 @@ static int CL_LoadModels(int stage, qboolean dontactuallyload)
 						if (CL_CheckOrEnqueDownloadFile(csname, str, DLLF_REQUIRED|DLLF_OVERWRITE))
 							return -1;	//re-pulling a fresh copy
 					}
-					if (CL_CheckOrEnqueDownloadFile(csname, str, DLLF_REQUIRED))
+					if (CL_CheckOrEnqueDownloadFile(CL_CSProgs_Remote(csname), str, DLLF_REQUIRED))
 						return -1;	//its kinda required
 				}
 				else
@@ -1380,6 +2146,8 @@ static int CL_LoadModels(int stage, qboolean dontactuallyload)
 		unsigned int chksum;
 		size_t progsize;
 		const char *progsname;
+		extern cvar_t csqc_warnfail, cl_download_csprogs_selfheal, cl_nocsqc;	//ftesurf (P282)
+		extern cvar_t cl_csqc_waitforserverinfo;								//ftesurf (P285)
 		anycsqc = atoi(InfoBuf_ValueForKey(&cl.serverinfo, "anycsqc"));
 		if (cls.demoplayback)
 			anycsqc = true;
@@ -1396,8 +2164,123 @@ static int CL_LoadModels(int stage, qboolean dontactuallyload)
 		}
 		progsname = *s?InfoBuf_ValueForKey(&cl.serverinfo, "*csprogsname"):NULL;
 		SCR_SetLoadingFile("csprogs");
+
+		/*
+		  ftesurf (P285): WAIT FOR THE SERVERINFO. THIS IS THE HUD BUG.
+
+		  Measured, against a real dedicated server that was advertising csprogs
+		  perfectly well:
+
+		      at this point       *csprogs = ""            -> CSQC never loads
+		      two seconds later   *csprogs = "0x60a5a738"  -> it was there all along
+
+		  The server publishes the key in its serverinfo, and the client receives
+		  it as a `fullserverinfo` STUFFTEXT (:7262). A stufftext goes through the
+		  command buffer and executes on a later frame -- but this stage runs as
+		  soon as the modellist is complete. So whether CSQC starts is a race
+		  between two unordered halves of the handshake, and nothing ever retries:
+		  CSQC_Init is only re-run on the next serverdata, i.e. the next MAP.
+
+		  That is precisely the reported bug. FTESurf's entire HUD is CSQC, so
+		  losing the race means the player gets the engine's 1996 health-and-armour
+		  bar for the whole map -- and because it is a race it is intermittent, and
+		  because a map change re-rolls it, "it depends on the map" is exactly how
+		  it presents.
+
+		  The fix is to wait, briefly, ONLY when the key is absent -- an empty
+		  *csprogs is indistinguishable from "the server genuinely has no csqc",
+		  so it has to be bounded by time rather than by a signal. A server with no
+		  csqc costs cl_csqc_waitforserverinfo seconds of extra connect time, once,
+		  and then behaves exactly as before. Default 0 = off = today's race.
+
+		  Not fixed by re-initing CSQC when the key later arrives: CSQC_Init has to
+		  run inside this staged load, before the world and the CSQC entity set are
+		  built, and hoisting it out is a far larger change than the bug warrants.
+		*/
+		if (cl_csqc_waitforserverinfo.value > 0 && !*s && !cls.demoplayback && !cl_nocsqc.ival
+#ifndef CLIENTONLY
+			&& sv.state == ss_dead		//a listen server's serverinfo cannot be late
+#endif
+			)
+		{
+			if (!cl_csqc_waitdeadline)
+				cl_csqc_waitdeadline = Sys_DoubleTime() + cl_csqc_waitforserverinfo.value;
+			if (Sys_DoubleTime() < cl_csqc_waitdeadline)
+				return -1;	//re-enter this stage; the stufftext may not have run yet
+			Con_DPrintf("csqc: gave up waiting %.1fs for *csprogs in the serverinfo\n",
+						cl_csqc_waitforserverinfo.value);
+		}
+		cl_csqc_waitdeadline = 0;
+
+		/*
+		  ftesurf (P282): THE SELF-HEAL, FOR QUAKEWORLD.
+
+		  Patch 30 added one of these and put it in the NetQuake arm above, where
+		  a validate step already existed to hang it on.  The QW path has none:
+		  Sound_CheckDownloads enqueues csprogs.dat once, never checks the bytes,
+		  and CL_CheckOrEnqueDownloadFile early-outs on any file that already
+		  exists (:955-959).  So a truncated, corrupt or simply WRONG
+		  csprogsvers/<crc>.dat is permanent for the session -- the client
+		  re-validates the same bad bytes forever, loses CSQC, and falls back to
+		  the engine status bar with (before this patch) no output at all.
+
+		  FTESurf hits this the moment a rebuilt csprogs is deployed to a running
+		  server, which is routine.  Same shape as Patch 30, same actionable
+		  error when a second attempt fails, guarded so NQ does not do it twice.
+		*/
+		if (cl_download_csprogs_selfheal.ival && *s && chksum &&
+			cls.protocol != CP_NETQUAKE && !cls.demoplayback && !cl_nocsqc.ival &&
+			!CSQC_CheckDownload(progsname&&*progsname?progsname:"csprogs.dat", chksum, progsize))
+		{
+			extern cvar_t cl_download_csprogs;
+			if (cl_download_csprogs.ival)
+			{
+				//Patch 362: a local copy, not va().  FS_Remove below restarts the loader threads,
+				//whose names come from va(), and the re-pull was saved as "loadworker_3".
+				char str[MAX_QPATH];
+				const char *csname = progsname&&*progsname?progsname:"csprogs.dat";
+				Q_snprintfz(str, sizeof(str), "csprogsvers/%x.dat", chksum);
+				if (CL_IsDownloading(str))
+					return -1;	//still fetching it; do not advance the stage
+				//Patch 362: one pull per checksum per map, cached copy wrong OR missing (a server
+				//without 362's list-order fix never let Sound_CheckDownloads see the key).  The copy can
+				//be in either root.  FALSE means the download started, so wait; this tested true, and
+				//CSQC_Init ran below before the file came.
+				if (cl_csprogs_pulled != chksum)
+				{
+					cl_csprogs_pulled = chksum;
+					FS_Remove(str, FS_GAMEONLY);
+					FS_Remove(str, FS_GAMEDOWNLOADS);
+					if (!CL_CheckOrEnqueDownloadFile(csname, str, DLLF_REQUIRED|DLLF_OVERWRITE))
+						return -1;
+				}
+				else if (CL_CheckDLFile(str))	//pulled for this map and still wrong
+					Host_EndGame("csprogs checksum mismatch: the server is serving a different csprogs.dat than the client.\nRebuild + RESTART the dedicated server with the current csprogs.dat (a recompiled csprogs needs a server restart), then reconnect.");
+			}
+		}
+
 		if (!CSQC_Init(anycsqc, progsname, chksum, progsize))
 		{
+			/*
+			  ftesurf (P282): say so.  For FTESurf the whole HUD is CSQC, so this
+			  is the difference between "my HUD vanished and I have Quake's
+			  health and armour bar" and a line naming the cause.
+
+			  Printing the ADVERTISED checksum and size beside the reason is what
+			  separates the two failure shapes from the player's console with no
+			  developer build: empty means the server could not read its own
+			  csprogs.dat and published nothing; a value means we have it and
+			  ours does not match.
+			*/
+			if (csqc_warnfail.ival)
+			{
+				const char *cscrc = InfoBuf_ValueForKey(&cl.serverinfo, "*csprogs");
+				const char *cssize = InfoBuf_ValueForKey(&cl.serverinfo, "*csprogssize");
+				Con_Printf(CON_ERROR"csqc: no client game -- %s.\n", CSQC_FailReason());
+				Con_Printf(CON_ERROR"      You will get the engine's status bar, not this game's HUD.\n");
+				Con_Printf(CON_ERROR"      Server advertised *csprogs \"%s\" size \"%s\".\n",
+						   *cscrc?cscrc:"(empty)", *cssize?cssize:"(empty)");
+			}
 			Sbar_Start();	//try and start this before we're actually on the server,
 							//this'll stop the mod from sending so much stuffed data at us, whilst we're frozen while trying to load.
 							//hopefully this'll make it more robust.
@@ -1406,6 +2289,58 @@ static int CL_LoadModels(int stage, qboolean dontactuallyload)
 		endstage();
 	}
 #endif
+
+	/*
+	=================================================================
+	ftesurf (P284): a late safety net; the real call is in CL_ParseModellist
+	=================================================================
+	Kept because CL_LoadModels is the common path for every protocol, and the
+	helper no-ops when the modellist already mounted for this map. It is NOT the
+	load-bearing call: by the time we get here CL_ParseModellist has usually
+	already pre-loaded the worldmodel, which is exactly what needed the mount.
+	Measured: with the mount only here, surf_utopia still reported 8 unresolved
+	materials and the automount line printed AFTER the BSP had loaded.
+	=================================================================
+	FS_AutoMountForMap had exactly ONE call site in the entire engine --
+	sv_ccmds.c:1091, inside SV_Map_f. It is the only thing that reads
+	data/mapdeps.txt and mounts the Steam game a given map's materials actually
+	live in. So it ran when you picked a map in your own menu, and NEVER when
+	you connected to a server.
+
+	For FTESurf that is most of "the public servers look broken". The gamedir
+	ships no maps at all; the library is mounted out of a Momentum Mod install,
+	and 9 of the 18 maps in the three lobby rotations additionally need TF2,
+	CS:GO or Portal 2 for their textures. Those nine loaded UNTEXTURED for every
+	connecting player -- including players who own the game -- while the same map
+	started locally looked perfect. The asset was never missing; the mount that
+	finds it just was not wired to the path a joining player takes.
+
+	WHY NOT SIMPLY PUT THE GAMES IN fs_addons.txt: measured, and written up in
+	ftesurf/fs_addons.default.txt. Mounting CS:GO and TF2 at boot cost 13 seconds
+	of EVERY launch (14 archives / 339,103 files / 12.0s boot, against 6 / 48,537
+	/ 3.0s without). fs_automount exists precisely so that cost is paid per map,
+	by the maps that need it. This restores the design; it does not widen it.
+
+	ONLY WHEN THE SERVER IS SOMEONE ELSE'S. On a listen server SV_Map_f has
+	already done all of this, and calling it again would run FS_Cache_EndMap a
+	second time across one map boundary -- closing out a harvest that is already
+	closed. The bug is remote-only, so the fix is too.
+
+	PLACED HERE, immediately before Surf_PreNewMap and the model loop, because
+	that loop is what loads maps/<name>.bsp at i==1 and everything it drags in.
+	COM_FlushFSCache afterwards for the same reason SV_Map_f does it
+	(sv_ccmds.c:1093): a searchpath added after the cache was built is invisible
+	to the very next locate without it.
+	*/
+	if (atstage())
+	{
+		if (cl.model_name[1] && *cl.model_name[1])
+		{
+			SCR_SetLoadingFile("automount");
+			CL_AutoMountForConnectedMap(cl.model_name[1]);
+		}
+		endstage();
+	}
 
 	if (atstage())
 	{
@@ -1427,6 +2362,7 @@ static int CL_LoadModels(int stage, qboolean dontactuallyload)
 				skipstage();
 			else if (atstage())
 			{
+				SCR_SetLoadingFile(cl.model_name[i]);	//FTESurf Patch 1244: the step, for the loading screen
 #if 0
 				SCR_SetLoadingFile(cl.model_name[i]);
 #ifdef CSQC_DAT
@@ -1458,6 +2394,7 @@ static int CL_LoadModels(int stage, qboolean dontactuallyload)
 				skipstage();
 			else if (atstage())
 			{
+				SCR_SetLoadingFile(cl.model_name_vwep[i]);	//FTESurf Patch 1244: the step, for the loading screen
 #if 0
 				SCR_SetLoadingFile(cl.model_name_vwep[i]);
 #ifdef CSQC_DAT
@@ -1497,10 +2434,11 @@ static int CL_LoadModels(int stage, qboolean dontactuallyload)
 
 	for (i=1 ; i<MAX_CSMODELS ; i++)
 	{
-		if (!cl.model_csqcname[i])
+		if (!cl.model_csqcname[i][0])
 			skipstage();
 		else if (atstage())
 		{
+			SCR_SetLoadingFile(cl.model_csqcname[i]);	//FTESurf Patch 1244: the step, for the loading screen
 #if 0
 			SCR_SetLoadingFile(cl.model_csqcname[i]);
 #ifdef CSQC_DAT
@@ -1559,6 +2497,9 @@ static int CL_LoadModels(int stage, qboolean dontactuallyload)
 
 //		if (!cl.worldmodel || cl.worldmodel->type == mod_dummy)
 //			Host_EndGame("No worldmodel was loaded\n");
+#ifndef FTE_TARGET_WEB
+		CL_LoadMapRenderSettings(cl.worldmodel);
+#endif
 		Surf_NewMap (cl.worldmodel);
 
 		pmove.physents[0].model = cl.worldmodel;
@@ -1604,6 +2545,7 @@ static int CL_LoadSounds(int stage, qboolean dontactuallyload)
 
 		if (atstage())
 		{
+			SCR_SetLoadingFile(cl.sound_name[i]);	//FTESurf Patch 1244: the step, for the loading screen
 #if 0
 			SCR_SetLoadingFile(cl.sound_name[i]);
 #ifdef CSQC_DAT
@@ -1686,8 +2628,21 @@ static void Sound_CheckDownloads (void)
 			}
 			else if (cl_download_csprogs.ival)
 			{
-				char *str = va("csprogsvers/%x.dat", chksum);
-				CL_CheckOrEnqueDownloadFile("csprogs.dat", str, DLLF_REQUIRED);
+				//ftesurf (P282): ask for the name the server actually advertised.
+				//This said "csprogs.dat" unconditionally, so a server using
+				//sv_csqc_progname to serve anything else had its *csprogsname
+				//ignored here and the request went out for a file it does not
+				//have. The NetQuake arm has honoured the key since it was
+				//written (:1320-1325); this is the same two lines.
+				const char *csname = InfoBuf_ValueForKey(&cl.serverinfo, "*csprogsname");
+				char str[MAX_QPATH];
+				Q_snprintfz(str, sizeof(str), "csprogsvers/%x.dat", chksum);
+				if (!*csname)
+					csname = "csprogs.dat";
+				//Patch 362: a matching local csprogs.dat needs no download (and CSQC_CheckDownload
+				//caches it).  Until 362's list-order fix this ran with no serverinfo, so never here.
+				if (!CSQC_CheckDownload(csname, chksum, strtoul(InfoBuf_ValueForKey(&cl.serverinfo, "*csprogssize"), NULL, 0)))
+					CL_CheckOrEnqueDownloadFile(CL_CSProgs_Remote(csname), str, DLLF_REQUIRED);
 			}
 			else
 			{
@@ -1712,13 +2667,45 @@ void CL_RequestNextDownload (void)
 {
 
 	int stage;
+	/*FTESurf Patch 1670: a menu download begun during a local game (DLLF_WEBONLY) is no signon's: while that game
+	  runs, its map changes go on beside it. Not once it is gone: a join's world may be that very file, and the
+	  world model does not wait for its own download*/
+	qboolean aside = false;
+#ifndef CLIENTONLY
+	aside = sv.state && cls.download && !cls.demoplayback && (cls.download->flags & DLLF_WEBONLY);
+#endif
 	/*already downloading*/
-	if (cls.download && !cls.demoplayback)
+	if (cls.download && !cls.demoplayback && !aside)
 		return;
+
+	/*FTESurf Patch 465: an http download needs no server, so don't make it wait for one.
+	  The queue below only drains while connecting or connected, which is right for a
+	  netchan download -- it has nowhere to send the request otherwise. A DLLF_TRYWEB one
+	  does: HTTP_CL_Think is pumped from the top of Host_Frame regardless of connection
+	  state, so the map browser can fetch a missing bsp while the player sits in the menu.
+	  Only TRYWEB entries qualify; everything else still waits, and the ordering rules
+	  below (NONGAME, then REQUIRED) are left untouched for the connected case.*/
+	if (cls.state < ca_connected && !cl.sendprespawn && cl.downloadlist)
+	{
+		downloadlist_t *wdl;
+		if (aside)
+			return;	//P1670: one transfer at a time
+		for (wdl = cl.downloadlist; wdl; wdl = wdl->next)
+		{
+			if (wdl->flags & DLLF_TRYWEB)
+			{
+				CL_SendDownloadStartRequest(wdl);
+				return;
+			}
+		}
+		return;
+	}
 
 	/*request downloads only if we're at the point where we've received a complete list of them*/
 	if (cl.sendprespawn || cls.state == ca_active)
 	{
+		if (cl.downloadlist && aside)
+			return;	//P1670: anything queued (only another menu map in a local game) holds this signon until it ends
 		if (cl.downloadlist)
 		{
 			downloadlist_t *dl;
@@ -1760,7 +2747,7 @@ void CL_RequestNextDownload (void)
 				}
 			}
 		}
-		else if (cls.download && requiredownloads.value)
+		else if (cls.download && !aside && requiredownloads.value)
 			return;
 	}
 
@@ -1797,6 +2784,10 @@ void CL_RequestNextDownload (void)
 			}
 		}
 
+		{
+			extern void SCR_ResumeLoadingPlaque(void);
+			SCR_ResumeLoadingPlaque();	//FTESurf Patch 1258: no download is running past the top of this function
+		}
 		stage = 0;
 		stage = CL_LoadModels(stage, false);
 		current_loading_size = cl.contentstage;
@@ -1893,6 +2884,13 @@ void CL_RequestNextDownload (void)
 			return;
 		}
 
+		//FTESurf Patch 272: this forced pass -- the world is loaded, so per-map
+		//particle sets can be picked up -- opens with R_Particles_KillAllEffects
+		//(p_script.c) and ran a few milliseconds AFTER CSQC_WorldLoaded, which
+		//is where the game execs its own effects.  Every map load unloaded them
+		//again, for three shipped builds.  The fix is in KillAllEffects
+		//(r_part_keepuser); this note is here because the ALIAS name below is
+		//why no grep for r_particledesc ever found this line.
 		Cvar_ForceCallback(Cvar_FindVar("r_particlesdesc"));
 
 #ifdef Q2CLIENT
@@ -2036,6 +3034,7 @@ downloadlist_t *CL_DownloadFailed(const char *name, qdownload_t *qdl, enum dlfai
 	//don't do this if we're just marking the file as unavailable for download.
 	if (qdl && (!stricmp(qdl->remotename, name) || !*name))
 	{
+		failed->flags |= qdl->flags & (DLLF_REQUIRED|DLLF_VERBOSE);	//FTESurf Patch 1026
 		DL_Abort(qdl, QDL_FAILED);
 	}
 
@@ -2369,6 +3368,11 @@ static void CL_ParseChunkedDownload(qdownload_t *dl)
 		if (flag < 0)
 		{
 			enum dlfailreason_e failreason;
+			if (flag == DLERR_REDIRECTFILE && !dl)
+			{
+				Con_DPrintf("ignoring redirect to \"%s\": not downloading\n", svname);	//FTESurf Patch 1026: read dl unchecked
+				return;
+			}
 			if (flag == DLERR_REDIRECTFILE)
 			{
 				failreason = DLFAIL_REDIRECTED;
@@ -2427,7 +3431,10 @@ static void CL_ParseChunkedDownload(qdownload_t *dl)
 			}
 			else //if (flag == DLERR_FILENOTFOUND)
 			{
-				Con_Printf("Couldn't find file \"%s\" on the server\n", svname);
+				if (!dl || stricmp(dl->remotename, svname) || (dl->flags & (DLLF_REQUIRED|DLLF_VERBOSE)))	//FTESurf Patch 1026, as CL_DownloadSize_f
+					Con_Printf("Couldn't find file \"%s\" on the server\n", svname);
+				else
+					Con_DPrintf("Couldn't find file \"%s\" on the server\n", svname);
 				failreason = DLFAIL_SERVERFILE;
 			}
 
@@ -2463,6 +3470,8 @@ static void CL_ParseChunkedDownload(qdownload_t *dl)
 		dl->sizeunknown = false;
 
 		dl->starttime = Sys_DoubleTime();
+		if (chunkrate < 200)	//FTESurf Patch 2787: 200 KB a second to begin with; from 30 it took over 3 seconds to get to 1 MB
+			chunkrate = 200;
 
 		/*
 		strcpy(cls.downloadname, svname);
@@ -2848,6 +3857,13 @@ static void CL_ParseDownload (qboolean zlib)
 			CL_DownloadFailed(dl->remotename, dl, DLFAIL_SERVERFILE);
 		return;
 	}
+	if (size + (zlib?2:0) > (int)net_message.cursize - (int)MSG_GetReadCount())
+	{	//FTESurf: a block longer than the message that holds it (it was written from past the message's end)
+		Con_Printf("Download block of %i bytes in a shorter message\n", size);
+		CL_DownloadFailed(dl->remotename, dl, DLFAIL_CORRUPTED);
+		MSG_ReadSkip(size);
+		return;
+	}
 
 	// open the file if not opened yet
 	if (dl->method == DL_QWPENDING)
@@ -2861,7 +3877,11 @@ static void CL_ParseDownload (qboolean zlib)
 			CL_RequestNextDownload ();
 			return;
 		}
-		SCR_EndLoadingPlaque();
+		{
+			extern qboolean SCR_GamecodeLoadingActive(void);
+			if (!SCR_GamecodeLoadingActive())	//FTESurf Patch 1258: CL_SendDownloadStartRequest released that screen's plaque
+				SCR_EndLoadingPlaque();
+		}
 	}
 
 	if (zlib)
@@ -2883,6 +3903,8 @@ static void CL_ParseDownload (qboolean zlib)
 			s.next_out = cdata;
 			s.avail_out = sizeof(cdata);
 			zerr = inflate(&s, Z_FULL_FLUSH);
+			if (s.total_out > ulen)
+				Host_EndGame ("CL_ParseZDownload: block inflates past its size");	//FTESurf: was unlimited
 			VFS_WRITE (dl->file, cdata, s.total_out - done);
 			done = s.total_out;
 			if (zerr == Z_STREAM_END)
@@ -2994,6 +4016,11 @@ static void CLDP_ParseDownloadData(void)
 		}
 		else if (start+size < dl->completedbytes)
 			;	//already completed this data
+		else if (start+size > dl->size)
+		{	//FTESurf: past the size it began with (that stopped nowhere)
+			CL_DownloadFailed(dl->remotename, dl, DLFAIL_CORRUPTED);
+			return;
+		}
 		else
 		{
 			int offset = dl->completedbytes-start;	//we may already have completed some chunk already
@@ -3017,8 +4044,7 @@ static void CLDP_ParseDownloadData(void)
 static void CLDP_ParseDownloadBegin(char *s)
 {
 	qdownload_t *dl = cls.download;
-	char buffer[8192];
-	qofs_t size, pos, chunk;
+	qofs_t size;
 	char *fname;
 	Cmd_TokenizeString(s, false, false);
 	size = (qofs_t)strtoull(Cmd_Argv(1), NULL, 0);
@@ -3079,6 +4105,12 @@ static void CLDP_ParseDownloadBegin(char *s)
 		return;
 	}
 
+	if (size > 0x7fffffff)
+	{	//FTESurf: the server's word for the size; past 2 GiB is refused
+		Con_Printf("Download of %s refused: %"PRIu64" bytes\n", fname, (quint64_t)size);
+		CL_DownloadFailed(dl->remotename, dl, DLFAIL_SERVERFILE);
+		return;
+	}
 	dl->sizeunknown = false;
 	dl->size = size;
 	if (!DL_Begun(dl))
@@ -3088,17 +4120,8 @@ static void CLDP_ParseDownloadBegin(char *s)
 	}
 
 	CL_SendClientCommand(true, "sv_startdownload");
-
-	//fill the file with 0 bytes, for some reason
-	memset(buffer, 0, sizeof(buffer));
-	for (pos = 0, chunk = 1; chunk; pos += chunk)
-	{
-		chunk = size - pos;
-		if (chunk > sizeof(buffer))
-			chunk = sizeof(buffer);
-		VFS_WRITE(dl->file, buffer, chunk);
-	}
-	VFS_SEEK(dl->file, 0);
+	//FTESurf: no zero-fill of `size` bytes first (on the main thread, write errors ignored): the data comes in order
+	//from the start (CLDP_ParseDownloadData never writes past a gap), and CLDP_ParseDownloadFinished checks what came.
 }
 
 static void CLDP_ParseDownloadFinished(char *s)
@@ -3186,7 +4209,10 @@ void CL_NextUpload(void)
 	else if (upload_file)
 	{
 		r = VFS_READ(upload_file, buffer, r);
-		if (r == 0)
+		/*FTESurf Patch 418: `<= 0`.  A NEGATIVE read reached MSG_WriteShort and
+		  SZ_Write, whose space check is `cursize + length > maxsize` -- which a
+		  negative length passes -- and then memcpy with (size_t)-1.*/
+		if (r <= 0)
 		{
 			CL_StopUpload();
 			return;
@@ -3210,7 +4236,10 @@ Con_DPrintf ("UPLOAD: %6d: %d written\n", upload_pos - r, r);
 	if (upload_pos != upload_size)
 		return;
 
-	Con_TPrintf ("Upload completed\n");
+	if (upload_file)	//FTESurf Patch 2290: CL_StartUploadFile's run evidence: a success is developer output
+		Con_DPrintf ("Upload completed\n");
+	else
+		Con_TPrintf ("Upload completed\n");
 
 	CL_StopUpload();
 }
@@ -3251,35 +4280,54 @@ void CL_StopUpload(void)
 	upload_pos = upload_size = 0;
 }
 
-#if 0	//in case we ever want to add any uploads other than snaps
-static qboolean CL_StartUploadFile(char *filename)
-{
-	if (!COM_CheckParm("-fileul"))
-	{
-		Con_Printf("You must currently use the -fileul commandline parameter in order to use this functionality\n");
-		return false;
-	}
+/*
+FTESurf Patch 418 -- THE FILE UPLOAD, taken off the shelf.
 
+This function has been here since QuakeWorld, behind `#if 0` and a `-fileul`
+commandline gate, with a comment reading "in case we ever want to add any
+uploads other than snaps".  The run evidence is that case: the client's own
+angle sidecar has to reach the server that recorded the run, because today a
+lobby's `.rec` is the only file of the three that exists anywhere but the
+player's disk -- and the receipt (Patch 417) commits to digests of bytes nobody
+else holds.
+
+WHAT CHANGED AND WHY IT IS SAFE ENOUGH TO UNGATE.  The `-fileul` gate existed
+because the server names the file: `snap` uploads whatever `uploadfn` says.  It
+still does -- but the CALLER here is not the server.  cl_receipt.c holds a path
+the GAMECODE armed, checks it through the QC sandbox, requires a `data/` prefix
+and an evidence extension, and refuses a server-issued command outright.  The
+server chooses only WHERE ITS OWN COPY LANDS, which was always its business.
+
+A hostile server owns the client's CSQC, so it can arm any evidence file under
+data/ -- and could already read one outright with QC's own fopen.  This adds no
+reach it did not have; what it adds is a cap and a refusal path.
+*/
+qboolean CL_StartUploadFile(const char *filename, int maxsize)
+{
 	if (cls.state < ca_onserver)
-	{
-		Con_Printf("not connected\n");
-		return false; // gotta be connected
-	}
+		return false;			// gotta be connected
 
 	CL_StopUpload();
 
-	upload_file = FS_OpenVFS(filename, "rb", FS_ROOT);
+	upload_file = FS_OpenVFS(filename, "rb", FS_GAMEONLY);
+	if (!upload_file)
+		return false;
 	upload_size = VFS_GETLEN(upload_file);
 	upload_pos = 0;
-
-	if (upload_file)
+	if (upload_size <= 0 || (maxsize > 0 && upload_size > maxsize))
 	{
-		CL_NextUpload();
-		return true;
+		/*A cap on OUR side as well as the server's, because the cost of an
+		  oversized upload is paid here first: every chunk is a reliable
+		  message, so a file nobody wanted still walks through this client's
+		  netchan a packet at a time.*/
+		Con_DPrintf("upload: %s is %i bytes, cap is %i\n", filename, upload_size, maxsize);
+		CL_StopUpload();
+		return false;
 	}
-	return false;
+
+	CL_NextUpload();
+	return true;
 }
-#endif
 
 /*
 =====================================================================
@@ -3340,6 +4388,7 @@ static void CLQW_ParseServerData (void)
 	}
 
 	Con_DPrintf ("Serverdata packet %s.\n", cls.demoplayback?"read":"received");
+	SCR_LoadTimesBegin("serverdata, old map cleared");	//FTESurf Patch 1022
 //
 // wipe the client_state_t struct
 //
@@ -3431,10 +4480,13 @@ static void CLQW_ParseServerData (void)
 	if (!*str)
 		str = "qw";	//FIXME: query active manifest's basegamedir
 
+	{
+		const char *dir = CL_ServerGamedir(str);
 #ifndef CLIENTONLY
-	if (!sv.state)
+		if (!sv.state)
 #endif
-		COM_Gamedir(str, NULL);
+			COM_Gamedir(dir, NULL);
+	}
 
 	CL_ClearState (true);
 #ifdef QUAKEHUD
@@ -3645,6 +4697,11 @@ static void CLQW_ParseServerData (void)
 
 #ifdef CSQC_DAT
 	CSQC_Shutdown();	//revive it when we get the serverinfo saying the checksum.
+	{	/*FTESurf Patch 625: whose serverdata the next VM is made from (cl_receipt.c)*/
+		void CL_Receipt_ServerData(void);
+		CL_Receipt_ServerData();
+	}
+	CL_AutoMountForget();	//ftesurf (P284/P285): new map, new mount decision and a fresh wait deadline
 #endif
 }
 
@@ -3666,6 +4723,7 @@ static void CLQ2_ParseServerData (void)
 	cls.demohadkeyframe = true;	//assume that it did, so this stuff all gets recorded.
 
 	Con_DPrintf ("Serverdata packet %s.\n", cls.demoplayback?"read":"received");
+	SCR_LoadTimesBegin("serverdata, old map cleared");	//FTESurf Patch 1022
 //
 // wipe the client_state_t struct
 //
@@ -3729,10 +4787,7 @@ static void CLQ2_ParseServerData (void)
 	// game directory
 	str = MSG_ReadString ();
 	// set gamedir
-	if (!*str)
-		COM_Gamedir("baseq2", NULL);
-	else
-		COM_Gamedir(str, NULL);
+	COM_Gamedir(CL_ServerGamedir(*str?str:"baseq2"), NULL);	//FTESurf P1593
 
 	Cvar_Get("timescale", "1", 0, "Q2Admin hacks");	//Q2Admin will kick players who have a timescale set to something other than 1
 													//FTE doesn't actually have a timescale cvar, so create one to 'fool' q2admin.
@@ -3908,7 +4963,7 @@ void CL_ParseEstablished(void)
 			security = localtext("^["S_COLOR_RED"plain-text\\tip\\"CON_WARNING"Do not type passwords as they can potentially be seen by network sniffers^]");
 
 		Con_Printf ("\r");
-		Con_TPrintf ("Connected to ^["S_COLOR_BLUE"%s"S_COLOR_GRAY"%s\\type\\connect %s%s^] (%s).\n", cls.servername, fp, cls.servername, fp, security);
+		Con_TPrintf ("Connected to ^["S_COLOR_BLUE"%s"S_COLOR_GRAY"%s\\type\\connect %s%s%s^] (%s).\n", cls.servername, fp, cls.servername, fp, Cmd_LinkTag(cls.servername, fp), security);
 	}
 }
 
@@ -4085,6 +5140,7 @@ static void CLNQ_ParseServerData(void)		//Doesn't change gamedir - use with caut
 	char	*str = NULL;
 	int gametype;
 	Con_DPrintf ("Serverdata packet %s.\n", cls.demoplayback?"read":"received");
+	SCR_LoadTimesBegin("serverdata, old map cleared");	//FTESurf Patch 1022
 	SCR_SetLoadingStage(LS_CLIENT);
 	CL_ClearState (true);
 #ifdef QUAKEHUD
@@ -4105,18 +5161,21 @@ static void CLNQ_ParseServerData(void)		//Doesn't change gamedir - use with caut
 			str = MSG_ReadString();
 		cl.allocated_client_slots = MSG_ReadPlayer();
 	}
-	if (str)
-	{
-#ifndef CLIENTONLY
-		if (!sv.state)
-#endif
-			COM_Gamedir(str, NULL);
-	}
 	if (cl.allocated_client_slots > MAX_CLIENTS)
-	{
+	{	//before anything (like the game folder change) can loop over cl.players
 		cl.allocated_client_slots = MAX_CLIENTS;
 		Con_Printf ("\nWarning, this server supports more than %i clients, additional clients will do bad things\n", MAX_CLIENTS);
 	}
+	if (str)
+	{
+		const char *dir = CL_ServerGamedir(str);
+#ifndef CLIENTONLY
+		if (!sv.state)
+#endif
+			COM_Gamedir(dir, NULL);
+	}
+	else
+		*cl_servergamedir = 0;
 
 	cl.splitclients = 1;
 
@@ -4280,6 +5339,10 @@ static void CLNQ_ParseServerData(void)		//Doesn't change gamedir - use with caut
 
 #ifdef CSQC_DAT
 	CSQC_Shutdown();
+	{	/*FTESurf Patch 625: as the QW serverdata above*/
+		void CL_Receipt_ServerData(void);
+		CL_Receipt_ServerData();
+	}
 #endif
 }
 static void CLQEX_ParseServerVars(void)
@@ -4355,22 +5418,25 @@ static void CLQEX_ParsePrompt(void)
 }
 static char *CLQEX_ReadStrings(void)
 {
-	unsigned short count = MSG_ReadShort(), a;
+	unsigned short count = MSG_ReadShort(), a, numargs;
 	const char *arg[256];
 	static char formatted[8192];
 	char inputs[65536];
 	size_t ofs = 0;
 	for (a = 0; a < count && a < countof(arg); )
 	{
+		if (sizeof(inputs)-ofs-1 < 2)
+			break;	//MSG_ReadStringBuffer has no limit for size 0 (and writes 2 bytes for 1); the rest are skipped below
 		arg[a++] = MSG_ReadStringBuffer(inputs+ofs, sizeof(inputs)-ofs-1);
 		ofs += strlen(inputs+ofs)+1;
 		if (ofs >= sizeof(inputs))
 			break;
 	}
+	numargs = a;	//arg[0..numargs-1] were read; the rest are not set (and count can pass countof(arg))
 	for (; a < count; a++)
 		MSG_ReadString(); //don't lose space, though we can't buffer it.
 
-	TL_Reformat(com_language, formatted, sizeof(formatted), a, arg);
+	TL_Reformat(com_language, formatted, sizeof(formatted), numargs, arg);
 	return formatted;
 }
 
@@ -4725,6 +5791,26 @@ static void CL_ParseModellist (qboolean lots)
 		if (!strcmp(cl.model_name[nummodels],"progs/gib3.mdl"))
 			cl_gib3index = nummodels;
 
+		/*
+		  ftesurf (P284): MOUNT BEFORE THE FIRST BYTE OF THE MAP IS LOOKED FOR.
+
+		  This is the moment the client first learns the map's name, and the last
+		  moment before anything of the map is located: the async pre-load just
+		  below opens the BSP, and the entire point of the mount is that the
+		  BSP's materials live inside the pack it mounts.
+
+		  The mount was originally only in CL_LoadModels, which is LATER, and the
+		  test said so plainly -- surf_utopia loaded, reported 8 unresolved
+		  materials, and only THEN printed "fs_automount: surf_utopia needs
+		  steam:Team Fortress 2/tf". Right pack, right map, too late to matter.
+
+		  Ahead of the *mappref hint below on purpose: the hint biases which copy
+		  of a same-named map is chosen, and it cannot bias towards a searchpath
+		  that does not exist yet.
+		*/
+		if (nummodels == 1)
+			CL_AutoMountForConnectedMap(cl.model_name[nummodels]);
+
 		//we have the names, we might as well START loading them now.
 		if (COM_HasWorkers(WG_LOADER))
 		{
@@ -4944,10 +6030,10 @@ static void CLQ2_UpdateConfigString (unsigned int i, char *s)
 	else if (i > Q2EXCS_STATUSBAR && i < Q2EXCS_AIRACCEL)
 		; //trailing statusbar
 	else if (i == Q2EXCS_MAXCLIENTS)
-	{
-		i = atoi(s);
-		if (i > 1)
-			cl.allocated_client_slots = i;
+	{	//cl.players has MAX_CLIENTS entries (and i is unsigned)
+		int slots = atoi(s);
+		if (slots > 1)
+			cl.allocated_client_slots = min(slots, MAX_CLIENTS);
 	}
 	else if (i >= Q2EXCS_LIGHTS && i < Q2EXCS_LIGHTS+Q2EXMAX_LIGHTSTYLES)
 	{
@@ -5294,7 +6380,7 @@ static void CL_ParseStaticProt (int baselinetype)
 
 	VectorCopy (es.origin, ent->origin);
 	VectorCopy (es.angles, ent->angles);
-	if (ent->model && ent->model->type == mod_alias)
+	if (ent->model && ent->model->type == mod_alias && !(ent->model->engineflags & MDLF_SOURCEPITCH))	//FTESurf Patch 1027
 		AngleVectorsMesh(es.angles, ent->axis[0], ent->axis[1], ent->axis[2]);
 	else
 		AngleVectors(es.angles, ent->axis[0], ent->axis[1], ent->axis[2]);
@@ -6270,7 +7356,41 @@ static void CL_SetStatString (int pnum, int stat, const char *value)
 		if (cl.playerview[pnum].statsstr[stat])
 			Z_Free(cl.playerview[pnum].statsstr[stat]);
 		cl.playerview[pnum].statsstr[stat] = Z_StrDup(value);
+		if (stat == STAT_FS_SOURCEPHASE)
+			CL_CacheSourcePhase(pnum, cl.playerview[pnum].statsstr[stat]);
 	}
+}
+
+//FTESurf Patch 1942: stat 179 sent binary. Rebuilt as the text it replaces, so caching, demo playback and
+//CL_CacheSourcePhase's checks are the text path's; %.9g reads back as the same float.
+static void CL_ParseSourcePhase(int pnum)
+{
+	char text[96];
+	int flags = MSG_ReadByte();
+	unsigned int owner = MSG_ReadByte();
+	unsigned int tag = (unsigned int)MSG_ReadLong();
+	unsigned int keys = 0;
+	float carry = MSG_ReadFloat(), stamina;
+	if (!msg_badread && (flags & ~7))	//a server only sends the flags *phasebin 1 promised; anything else would misread what follows
+		Host_EndGame("svcfte_sourcephase: unknown flags %#x", flags);
+	if (flags & 1)
+	{
+		stamina = MSG_ReadFloat();
+		Q_snprintfz(text, sizeof(text), "%u:%u:%u:%.9g:%.9g", owner, tag & 0xffff, tag >> 16, carry, stamina);
+	}
+	else
+		Q_snprintfz(text, sizeof(text), "%u:%u:%u:%.9g", owner, tag & 0xffff, tag >> 16, carry);
+	if (flags & 2)	//Patch 3045: the new ahop's keys and legs
+	{
+		keys = MSG_ReadByte() & 0xff;
+		keys |= (MSG_ReadShort() & 0xffff) << 8;
+	}
+	else if (flags & 4)
+		keys = PMKEYS_WIREON;	//it has none now
+	if (keys)
+		Q_strncatz(text, va(":k%u", keys), sizeof(text));
+	if (!msg_badread)
+		CL_SetStatString(pnum, STAT_FS_SOURCEPHASE, text);
 }
 
 /*
@@ -6651,6 +7771,7 @@ void CL_PrintChat(player_info_t *plr, char *msg, int plrflags)
 	extern cvar_t cl_parsewhitetext;
 	qboolean memessage = false;
 	char fullchatmessage[2048];
+	char safename[256];
 
 	fullchatmessage[0] = 0;
 	/*if (plrflags & TPM_FAKED)
@@ -6735,6 +7856,7 @@ void CL_PrintChat(player_info_t *plr, char *msg, int plrflags)
 		TTS_SayChatString(&msg);
 #endif
 
+		name = (char*)Con_LinkSafeName(name, safename, sizeof(safename));	//FTESurf: inside the engine's own link
 		if (plrflags & (TPM_TEAM|TPM_OBSERVEDTEAM)) // for team chat don't highlight the name, just the brackets
 		{
 			Q_strncatz(fullchatmessage, va("(^[^7%s%s^d\\player\\%i^])", name_coloured?"^m":"", name, (int)(plr-cl.players)), sizeof(fullchatmessage));
@@ -6920,7 +8042,8 @@ static void CL_PrintStandardMessage(char *msgtext, int printlevel)
 				c = '0' + CL_PlayerColor(foundp, &coloured);
 
 			// print name
-			Q_strncatz(fullmessage, va("^[%s^%c%s^d\\player\\%i^]", coloured?"^m":"", c, foundp->name, (int)(foundp - cl.players)), sizeof(fullmessage));
+			char safename[256];	//FTESurf: the name inside the engine's own link
+			Q_strncatz(fullmessage, va("^[%s^%c%s^d\\player\\%i^]", coloured?"^m":"", c, Con_LinkSafeName(foundp->name, safename, sizeof(safename)), (int)(foundp - cl.players)), sizeof(fullmessage));
 		}
 		else
 			break; //nope, can't find anyone in there...
@@ -7215,7 +8338,7 @@ static void CL_ParseStuffCmd(char *msg, int destsplit)	//this protects stuffcmds
 			int i;
 			char *mname;
 			Cmd_TokenizeString(stufftext+7, false, false);
-			for (i = 0; i < Cmd_Argc(); i++)
+			for (i = 0; i < Cmd_Argc() && i < MAX_VWEP_MODELS; i++)
 			{
 				mname = Cmd_Argv(i);
 				if (strcmp(mname, "-"))
@@ -7690,6 +8813,7 @@ void CLEZ_ParseHiddenDemoMessage(void)
 CL_ParseServerMessage
 =====================
 */
+
 void CLQW_ParseServerMessage (void)
 {
 	int			cmd;
@@ -7697,12 +8821,15 @@ void CLQW_ParseServerMessage (void)
 	unsigned int u;
 	int			i, j;
 	int			destsplit;
-	vec3_t ang;
+	vec3_t ang, angbefore;
 	float f;
 	qboolean	suggestcsqcdebug = false;
 	inframe_t	*inf;
 	extern vec3_t demoangles;
 	unsigned int cmdstart;
+	anglecause_t anglecause;
+	qboolean ac_pending = false, ac_bound, ac_waspending;
+	unsigned int ac_offset = 0;
 
 	cl.last_servermessage = realtime;
 	CL_ClearProjectiles ();
@@ -7773,6 +8900,11 @@ void CLQW_ParseServerMessage (void)
 
 		cmdstart = MSG_GetReadCount();
 		cmd = MSG_ReadByte ();
+		ac_waspending = ac_pending;
+		ac_bound = ac_pending && cmdstart == ac_offset &&
+			cmd == (AC_IsDelta(anglecause.fmt) ? svcfte_setangledelta : svc_setangle) &&	// P1865
+			AC_Matches(&anglecause, msg_readmsg->data+cmdstart, msg_readmsg->cursize-cmdstart, msg_readmsg->prim.anglesize);
+		ac_pending = false; // any intervening service, duplicate marker or EOM consumes eligibility
 
 		if (cmd == svcfte_choosesplitclient)
 		{
@@ -7850,7 +8982,18 @@ void CLQW_ParseServerMessage (void)
 
 		case svc_stufftext:
 			s = MSG_ReadString ();
-			CL_ParseStuffCmd(s, destsplit);
+			if (!strncmp(s, "//ac1 ", 6))
+			{
+				ac_offset = MSG_GetReadCount();
+				if (!ac_waspending && !cls.demoplayback && !msg_badread && msg_readmsg->packing == SZ_RAWBYTES &&
+					!(msg_readmsg->currentbit & 7) && destsplit == 0 && cl.splitclients == 1 &&
+					cl.defaultnetsplit == 0 && !(cls.ezprotocolextensions1 & EZPEXT1_SETANGLEREASON) &&
+					AC_ParseService(s, &anglecause, msg_readmsg->prim.anglesize, svc_setangle, svcfte_setangledelta) &&
+					ac_offset <= (unsigned)msg_readmsg->cursize &&
+					AC_Matches(&anglecause, msg_readmsg->data+ac_offset, msg_readmsg->cursize-ac_offset, msg_readmsg->prim.anglesize))
+					ac_pending = true;
+			}
+			else CL_ParseStuffCmd(s, destsplit);
 			break;
 
 		case svc_damage:
@@ -7893,12 +9036,38 @@ void CLQW_ParseServerMessage (void)
 			CL_ParseBaseAngle(destsplit);
 			break;
 		case svcfte_setangledelta:
-			for (i=0 ; i<3 ; i++)
-				ang[i] = cl.playerview[destsplit].viewangles[i] + MSG_ReadAngle16 ();
-			if (!CSQC_Parse_SetAngles(destsplit, ang, true))
-				VectorCopy (ang, cl.playerview[destsplit].viewangles);
-			VectorCopy (cl.playerview[destsplit].viewangles, cl.playerview[destsplit].simangles);
-			VectorCopy (cl.playerview[destsplit].viewangles, cl.playerview[destsplit].intermissionangles);
+			{
+				vec3_t wired;	// P1865: the delta as sent, before any local-prediction correction
+				qboolean ac_consumed;
+				char ac_packet[12];
+				const char *ac_disp;
+				for (i=0 ; i<3 ; i++)
+					ang[i] = MSG_ReadAngle16 ();
+				VectorCopy(ang, wired);
+				/*FTESurf Patch 335/396: reconcile with a locally-predicted angle snap,
+				  so the server's delta cannot rotate twice (pr_csqc.c).*/
+				CSQC_PredictAngleCorrect(destsplit, ang);
+				VectorCopy(cl.playerview[destsplit].viewangles, angbefore);
+				{
+					float w[3], c[3];
+					for (i=0 ; i<3 ; i++) { w[i] = wired[i]; c[i] = ang[i]; }
+					ac_disp = AC_DeltaDisposition(0, w, c);	// consumed is decided below
+				}
+				for (i=0 ; i<3 ; i++)
+					ang[i] += cl.playerview[destsplit].viewangles[i];
+				ac_consumed = CSQC_Parse_SetAngles(destsplit, ang, true);
+				if (!ac_consumed)
+					VectorCopy (ang, cl.playerview[destsplit].viewangles);
+				VectorCopy (cl.playerview[destsplit].viewangles, cl.playerview[destsplit].simangles);
+				VectorCopy (cl.playerview[destsplit].viewangles, cl.playerview[destsplit].intermissionangles);
+				CL_AngleHistoryFollow(destsplit, angbefore);	//FTESurf Patch 396
+				if (ac_bound && destsplit == 0 && cl.splitclients == 1 && !msg_badread)
+				{
+					Q_snprintfz(ac_packet, sizeof(ac_packet), "%u", (unsigned int)cls.netchan.incoming_sequence);
+					IN_Journal_AngleOperation(anglecause.nonce, anglecause.op, anglecause.basis, anglecause.fmt, anglecause.hex,
+						ac_consumed ? "consumed" : ac_disp, angbefore, cl.playerview[destsplit].viewangles, ac_packet);
+				}
+			}
 			break;
 		case svc_setangle:
 			if (cls.demoplayback == DPB_MVD)
@@ -7921,23 +9090,36 @@ void CLQW_ParseServerMessage (void)
 			{
 				inframe_t *inf = &cl.inframes[cls.netchan.incoming_sequence&UPDATE_MASK];
 				int fixtype = 2;
+				qboolean ac_direct = false, ac_consumed;
 				if (cls.ezprotocolextensions1 & EZPEXT1_SETANGLEREASON)
 					fixtype = MSG_ReadByte();	//0=unknown, 1=tele, 2=spawn
 				for (i=0 ; i<3 ; i++)
 					ang[i] = MSG_ReadAngle();
+				VectorCopy(cl.playerview[destsplit].viewangles, angbefore);
 				if (fixtype == 1)
 				{	//relative
+					CSQC_PredictAngleCorrect(destsplit, ang);	//FTESurf Patch 335
 					VectorAdd(ang, cl.playerview[destsplit].viewangles, ang);
 					VectorSubtract(ang, cl.outframes[cls.netchan.incoming_sequence&UPDATE_MASK].cmd->angles, ang);
 				}
-				else fixtype = 2;	//snap
-				if (!CSQC_Parse_SetAngles(destsplit, ang, fixtype==1))
+				else
+				{
+					fixtype = 2;	//snap
+					ac_direct = CSQC_PredictAngleAbsolute(destsplit, ang);	//FTESurf Patch 396 (335 flushed here)
+				}
+				ac_consumed = CSQC_Parse_SetAngles(destsplit, ang, fixtype==1);
+				if (!ac_consumed)
 				{
 					inf->packet_entities.fixangles[destsplit] = true;
 					VectorCopy (ang, cl.playerview[destsplit].viewangles);
 					VectorCopy (ang, inf->packet_entities.fixedangles[destsplit]);
 				}
 				VectorCopy (cl.playerview[destsplit].viewangles, cl.playerview[destsplit].intermissionangles);
+				CL_AngleHistoryFollow(destsplit, angbefore);	//FTESurf Patch 396
+				if (ac_bound && destsplit == 0 && cl.splitclients == 1 && !msg_badread)
+					IN_Journal_AngleOperation(anglecause.nonce, anglecause.op, anglecause.basis, anglecause.fmt, anglecause.hex,
+						ac_consumed ? "consumed" : ac_direct ? "direct" : "predicted", angbefore, cl.playerview[destsplit].viewangles,
+						NULL);
 			}
 			break;
 
@@ -8110,6 +9292,9 @@ void CLQW_ParseServerMessage (void)
 			s = MSG_ReadString();
 			CL_SetStatString (destsplit, i, s);
 			break;
+		case svcfte_sourcephase:	//FTESurf Patch 1942
+			CL_ParseSourcePhase (destsplit);
+			break;
 		case svcfte_updatestatfloat:
 			i = MSG_ReadByte();
 			f = MSG_ReadFloat();
@@ -8218,6 +9403,9 @@ void CLQW_ParseServerMessage (void)
 			i = MSG_ReadByte ();
 			for (j=0 ; j<i ; j++)
 				cl.outframes[(cls.netchan.incoming_acknowledged-1-j)&UPDATE_MASK].latency = -2;
+			CL_NetGraph_Choke(i);	//FTESurf Patch 1901
+			if (i > 0)
+				CL_NetCapture_Choke(i);
 			break;
 
 		case svc_modellist:
@@ -8455,8 +9643,8 @@ static char *CLQ2EX_ReformatBinds(int seat, const char *source, char *buffer, si
 
 		rep = va("<%s> %s\n", key, rep);
 
-		if (s+strlen(rep) >= buffer+buffersize)
-			rep = "";	//would overflow, just strip it out instead.
+		if ((size_t)(s-buffer)+strlen(rep)+strlen(e)+1 > buffersize)
+			rep = "";	//would overflow (with the text after it), just strip it out instead.
 		memmove(s+strlen(rep), e, strlen(e)+1);
 		memcpy(s, rep, strlen(rep));
 		s += strlen(rep);
@@ -8470,7 +9658,7 @@ static void CLQ2EX_LocPrint(int targetseat)
 	qbyte level = flags&7;
 	qboolean broadcast = !!(flags & (1<<3));	//meaningful clientside for splitscreen, at least with centerprints.
 	qboolean nonotify = flags & (1<<4);
-	unsigned short count, a;
+	int count, a, numargs;
 	const char *arg[256];
 	static char formatted[8192];
 	char inputs[8192];
@@ -8478,8 +9666,10 @@ static void CLQ2EX_LocPrint(int targetseat)
 	char *s;
 	arg[0] = MSG_ReadString();
 	count = MSG_ReadByte();
-	for (a = 1; a <= count && a < countof(arg); )
+	for (a = 1; a <= count && a < countof(arg) && !msg_badread; )
 	{
+		if (sizeof(inputs)-ofs-1 < 2)
+			break;	//MSG_ReadStringBuffer has no limit for size 0 (and writes 2 bytes for 1); the rest are skipped below
 		arg[a] = MSG_ReadStringBuffer(inputs+ofs, sizeof(inputs)-ofs-1);
 		if (!strncmp(arg[a], "##P", 3))
 		{
@@ -8495,10 +9685,11 @@ static void CLQ2EX_LocPrint(int targetseat)
 		if (ofs >= sizeof(inputs))
 			break;
 	}
-	for (; a <= count; a++)
+	numargs = a;	//arg[0..numargs-1] were read; the rest are not set
+	for (; a <= count && !msg_badread; a++)
 		MSG_ReadString(); //don't lose space, though we can't buffer it.
 
-	TL_Reformat(com_language, formatted, sizeof(formatted), a, arg);
+	TL_Reformat(com_language, formatted, sizeof(formatted), numargs, arg);
 
 	if (level == 4)
 	{	//'typewriter'...
@@ -8536,7 +9727,6 @@ static void CLQ2EX_ParseDamage(int seat)
 		MSG_ReadDir(dir);
 	}
 }
-extern sizebuf_t	*msg_readmsg;
 #ifdef AVAIL_ZLIB
 size_t ZLib_DecompressBuffer(qbyte *in, size_t insize, qbyte *out, size_t maxoutsize);
 #endif
@@ -9462,7 +10652,7 @@ void CLNQ_ParseServerMessage (void)
 	char		*s;
 	unsigned int u;
 	int			i, j;
-	vec3_t		ang;
+	vec3_t		ang, angbefore;
 	unsigned int cmdstart;
 
 //	cl.last_servermessage = realtime;
@@ -9769,7 +10959,7 @@ void CLNQ_ParseServerMessage (void)
 				MSG_ReadString();
 			else
 			{
-				strcpy(cl.players[u].name, MSG_ReadString());
+				Q_strncpyz(cl.players[u].name, MSG_ReadString(), sizeof(cl.players[u].name));
 				if (*cl.players[u].name)
 					cl.players[u].userid = u+1;
 				InfoBuf_SetValueForKey(&cl.players[u].userinfo, "name", cl.players[u].name);
@@ -9884,11 +11074,16 @@ void CLNQ_ParseServerMessage (void)
 			break;
 		case svcfte_setangledelta:
 			for (i=0 ; i<3 ; i++)
-				ang[i] = cl.playerview[destsplit].viewangles[i] + MSG_ReadAngle16 ();
+				ang[i] = MSG_ReadAngle16 ();
+			CSQC_PredictAngleCorrect(destsplit, ang);	//FTESurf Patch 335
+			VectorCopy(cl.playerview[destsplit].viewangles, angbefore);
+			for (i=0 ; i<3 ; i++)
+				ang[i] += cl.playerview[destsplit].viewangles[i];
 			if (!CSQC_Parse_SetAngles(destsplit, ang, true))
 				VectorCopy (ang, cl.playerview[destsplit].viewangles);
 			VectorCopy (cl.playerview[destsplit].viewangles, cl.playerview[destsplit].simangles);
 			VectorCopy (cl.playerview[destsplit].viewangles, cl.playerview[destsplit].intermissionangles);
+			CL_AngleHistoryFollow(destsplit, angbefore);	//FTESurf Patch 396
 			break;
 		case svc_setangle:
 			{
@@ -9897,6 +11092,8 @@ void CLNQ_ParseServerMessage (void)
 					MSG_ReadByte();	//0=unknown, 1=tele, 2=spawn
 				for (i=0 ; i<3 ; i++)
 					ang[i] = MSG_ReadAngle();
+				VectorCopy(cl.playerview[destsplit].viewangles, angbefore);
+				(void)CSQC_PredictAngleAbsolute(destsplit, ang);	//FTESurf Patch 396 (335 flushed here)
 				if (!CSQC_Parse_SetAngles(destsplit, ang, false))
 				{
 					inf->packet_entities.fixangles[destsplit] = true;
@@ -9904,6 +11101,7 @@ void CLNQ_ParseServerMessage (void)
 					VectorCopy (ang, inf->packet_entities.fixedangles[destsplit]);
 				}
 				VectorCopy (cl.playerview[destsplit].viewangles, cl.playerview[destsplit].intermissionangles);
+				CL_AngleHistoryFollow(destsplit, angbefore);	//FTESurf Patch 396
 				VRUI_SnapAngle();
 			}
 			break;
@@ -10072,7 +11270,8 @@ void CLNQ_ParseServerMessage (void)
 				qbyte chatcolour = MSG_ReadByte();
 				char *pcols[] = {S_COLOR_WHITE,S_COLOR_GREEN,S_COLOR_CYAN, S_COLOR_YELLOW};
 				char *ccols[] = {S_COLOR_WHITE,S_COLOR_CYAN};	//say, say_team
-				Con_Printf("^[%s%s"/*"\\player\\%i"*/"^]: ", pcols[plcolour%countof(pcols)], MSG_ReadString());
+				char safename[256];	//FTESurf: the server's text inside the engine's own link
+				Con_Printf("^[%s%s"/*"\\player\\%i"*/"^]: ", pcols[plcolour%countof(pcols)], Con_LinkSafeName(MSG_ReadString(), safename, sizeof(safename)));
 				Con_Printf("%s%s\n", ccols[chatcolour%countof(ccols)], MSG_ReadString());
 				break;
 			}

@@ -111,10 +111,20 @@ Q2E('lan'):
 	FTE does not implement a lobby system - only to a level as required for Q2E compat.
 	
 	Serverside, ensure udp port 5069 is open, and set net_enable_q2e:
-		0: q2e clients will be ignored.
+		0: q2e clients will be ignored. This is the default.
 		1: q2e clients will be able to send requests to the udp port.
 
-	Clientside, use `connectq2e IP:PORT` to connect (assumes port 5069). They will not show in the server browser.
+	Clientside, q2e connections are off by default (FTESurf Patch 2089). Set cl_q2e_enable:
+		0: the default. `connectq2e`, `connect q2e://...`, a server's redirect to a q2e:// address and a reconnect or
+		   cl_transfer to one are refused with "q2e connections are off; set cl_q2e_enable 1 to allow". They are never
+		   tried as a plain udp connect to the same host instead. Ordinary Quake II connects do not send the q2e probe,
+		   and the client does not switch an ordinary connection over to q2e.
+		1: q2e connections work as described here.
+	cl_q2e_enable is saved with your config. Only you can set it: servers, maps and gamecode cannot change it.
+	It is read when a connection starts, so turning it off does not drop a q2e game already running.
+	Builds without q2e support refuse q2e:// addresses in the same way.
+
+	Clientside, with cl_q2e_enable 1, use `connectq2e IP:PORT` to connect (assumes port 5069). They will not show in the server browser.
 
 Q3:
 	Q3 clients are only supported when running Q3 gamecode. Connectivity cvars then use the same cvars for QW.

@@ -20,6 +20,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 // sv_main.c -- server main program
 
 #include "quakedef.h"
+#include "../common/anglecause.h"
 #include "pr_common.h"
 
 #ifndef CLIENTONLY
@@ -575,6 +576,16 @@ void VARGS SV_BroadcastCommand (const char *fmt, ...)
 }
 
 
+//a shared buffer that got more than it holds has lost its start: what is left in it is no message.
+static void SV_DropOverflowed (sizebuf_t *buf, const char *name)
+{
+	if (buf->overflowed)
+	{
+		Con_Printf("WARNING: %s overflowed, not sent\n", name);
+		SZ_Clear (buf);
+	}
+}
+
 /*
 =================
 SV_Multicast
@@ -601,6 +612,11 @@ void SV_MulticastProtExt(vec3_t origin, multicast_t to, int dimension_mask, int 
 	int seat;
 	qboolean	andspecs = false;
 	extern cvar_t sv_nopvs;
+
+	SV_DropOverflowed(&sv.multicast, "Multicast message");
+#ifdef NQPROT
+	SV_DropOverflowed(&sv.nqmulticast, "Multicast message");
+#endif
 
 	if (!sv.multicast.cursize 
 #ifdef NQPROT
@@ -1006,7 +1022,7 @@ void SV_MulticastCB(vec3_t origin, multicast_t to, const char *reliableinfokey, 
 			{
 				if (oneclient != split)
 				{
-					if (andspecs && split->spectator && split->spec_track >= 0 && oneclient == &svs.clients[split->spec_track])
+					if (andspecs && split->spectator && split->spec_track > 0 && oneclient == &svs.clients[split->spec_track - 1])
 						;
 					else
 						continue;
@@ -1524,6 +1540,167 @@ void SV_FindModelNumbers (void)
 	}
 }
 
+
+// The callback writes through the existing recorder; no authority row means no marker.
+// P1865: the operation's exact wire bytes and format are supplied by the caller (ABS or setangledelta).
+// `context` ("" for ABS) is the REC-only tail of a delta row; a 5-argument (pre-P1865) callback takes ABS only.
+static void SV_AngleCauseWire(client_t *client, sizebuf_t *msg, const unsigned char *bytes, size_t size, const char *fmt,
+	const char *context, unsigned int seq)
+{
+	char hex[AC_WIRE_MAX*2+1], op[21], basis[21], marker[AC_MARKER_MAX];
+	const char *nonce;
+	func_t callback;
+	int i, argc, builtin, delta;
+	string_t arg;
+	unsigned char *argsizes;
+	globalvars_t *pr_globals;
+	if (client->protocol != SCP_QUAKEWORLD || client->seat || client->controller || client->controlled ||
+		client->ezprotocolextensions1 & EZPEXT1_SETANGLEREASON || !*fmt ||
+		!svprogfuncs || svprogfuncs->progsversion != PROGSTRUCT_VERSION ||
+		!svprogfuncs->IsRunning || !svprogfuncs->SaveReserved || !svprogfuncs->RestoreReserved ||
+		svprogfuncs->IsRunning(svprogfuncs) || msg->overflowed ||
+		msg->maxsize-msg->cursize < AC_MARKER_MAX+AC_WIRE_MAX+2)
+		return;
+	// P1865: SV_RecAngleOperationCtx (6 args) takes ABS and delta; without it the P1565 5-argument
+	// SV_RecAngleOperation still takes ABS, so engine and progs may be swapped in either order.
+	callback = PR_FindFunction(svprogfuncs, "SV_RecAngleOperationCtx", PR_ANY);
+	if (callback && svprogfuncs->GetFunctionInfo(svprogfuncs, callback, &argc, &argsizes, &builtin, NULL, 0) &&
+		argc == 6 && builtin < 0)
+		;
+	else
+	{
+		callback = PR_FindFunction(svprogfuncs, "SV_RecAngleOperation", PR_ANY);
+		if (AC_IsDelta(fmt) || *context || !callback ||
+			!svprogfuncs->GetFunctionInfo(svprogfuncs, callback, &argc, &argsizes, &builtin, NULL, 0) ||
+			argc != 5 || builtin >= 0) return;
+	}
+	for (i = 0; i < argc; i++) if (argsizes[i] != 1) return;
+	if (!size || size > AC_WIRE_MAX) return;
+	AC_Encode(hex, bytes, size);
+	if (AC_IsDelta(fmt) ? (size != 7 || bytes[0] != svcfte_setangledelta) : !AC_WireHex(hex, msg->prim.anglesize)) return;
+	if (client->anglecause_map != svs.spawncount)
+	{
+		client->anglecause_map = svs.spawncount;
+		client->anglecause_op = 0;
+		memset(client->anglecause_pend, 0, sizeof(client->anglecause_pend));
+	}
+	if (client->anglecause_op == ~(quint64_t)0) return; // exhausted identities stay unavailable
+	// P1865: an ABS operation spends its identity before the callback, exactly as P1565 does; a delta takes the next
+	// identity only once the recorder returns a nonce (it wrote the row). With the delta switch off no delta row is
+	// ever written, so the REC's identities -- and every byte -- are main's.
+	delta = AC_IsDelta(fmt);
+	Q_snprintfz(op, sizeof(op), "%"PRIu64, (uint64_t)(delta ? client->anglecause_op + 1 : ++client->anglecause_op));
+	Q_snprintfz(basis, sizeof(basis), "%u", client->netchan.incoming_acknowledged);
+	if (!svprogfuncs->SaveReserved(svprogfuncs)) return;
+	pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
+	G_INT(OFS_PARM0) = EDICT_TO_PROG(svprogfuncs, client->edict);
+	arg = svprogfuncs->TempString(svprogfuncs, op);
+	pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
+	G_INT(OFS_PARM1) = arg;
+	arg = svprogfuncs->TempString(svprogfuncs, basis);
+	pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
+	G_INT(OFS_PARM2) = arg;
+	arg = svprogfuncs->TempString(svprogfuncs, fmt);
+	pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
+	G_INT(OFS_PARM3) = arg;
+	arg = svprogfuncs->TempString(svprogfuncs, hex);
+	pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
+	G_INT(OFS_PARM4) = arg;
+	if (argc == 6)
+	{
+		arg = svprogfuncs->TempString(svprogfuncs, context);
+		pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
+		G_INT(OFS_PARM5) = arg;
+	}
+	svprogfuncs->callargc = argc;
+	PR_ExecuteProgram(svprogfuncs, callback);
+	pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
+	nonce = PR_GetString(svprogfuncs, G_INT(OFS_RETURN));
+	if (delta && AC_Hex(nonce, 32))
+		client->anglecause_op++;	// the row is written under this identity, sent or not
+	if (AC_Hex(nonce, 32) && !msg->overflowed &&
+		msg->maxsize-msg->cursize >= AC_MARKER_MAX+AC_WIRE_MAX+2)
+	{
+		Q_snprintfz(marker, sizeof(marker), "//ac1 %s %s %s %s %s\n", nonce, op, basis, fmt, hex);
+		MSG_WriteByte(msg, svc_stufftext);
+		MSG_WriteString(msg, marker);
+		if (delta)
+		{	// P1865: the first command acknowledging this packet is recorded (SV_AngleCauseAck) under the nonce and
+			// identity the row was written with; oldest slot replaced
+			int slot = 0;
+			for (i = 1; i < countof(client->anglecause_pend); i++)
+				if (!client->anglecause_pend[i].op || (client->anglecause_pend[slot].op && client->anglecause_pend[i].op < client->anglecause_pend[slot].op))
+					slot = i;
+			client->anglecause_pend[slot].op = client->anglecause_op;
+			client->anglecause_pend[slot].seq = seq;
+			Q_strncpyz(client->anglecause_pend[slot].nonce, nonce, sizeof(client->anglecause_pend[slot].nonce));
+		}
+	}
+	svprogfuncs->RestoreReserved(svprogfuncs);
+}
+
+static void SV_AngleCause(client_t *client, sizebuf_t *msg, const pvec_t *ang, qboolean roll)
+{
+	unsigned char bytes[AC_WIRE_MAX];
+	sizebuf_t wire;
+	int i;
+	if (!*AC_Format(msg->prim.anglesize)) return;
+	memset(&wire, 0, sizeof(wire));
+	wire.data = bytes; wire.maxsize = sizeof(bytes); wire.prim = msg->prim;
+	MSG_WriteByte(&wire, svc_setangle);
+	for (i = 0; i < 3; i++) MSG_WriteAngle(&wire, (i == 2 && !roll)?0:ang[i]);
+	SV_AngleCauseWire(client, msg, bytes, wire.cursize, AC_Format(msg->prim.anglesize), "", 0);
+}
+
+// P1865: called from an idle VM with the newest command of each received packet. A pending delta whose
+// carrying packet this packet acknowledges gets its ack row (that command's sequence and angles), named by the
+// identity and nonce its operation row was written with; no row if the game code refuses (recorder off, paused,
+// switch off, or a different nonce now -- a resumed run), and the operation then stays unbound.
+void SV_AngleCauseAck(client_t *client, const usercmd_t *cmd)
+{
+	func_t callback;
+	int i, j, argc, builtin;
+	unsigned char *argsizes;
+	globalvars_t *pr_globals;
+	char op[21], nonce[33], tail[40];
+	string_t arg;
+	if (client->protocol != SCP_QUAKEWORLD || client->seat || client->controller || client->controlled ||
+		!svprogfuncs || svprogfuncs->progsversion != PROGSTRUCT_VERSION || !svprogfuncs->IsRunning ||
+		!svprogfuncs->SaveReserved || !svprogfuncs->RestoreReserved || svprogfuncs->IsRunning(svprogfuncs) ||
+		client->anglecause_map != svs.spawncount)
+		return;
+	for (i = 0; i < countof(client->anglecause_pend); i++)
+	{
+		if (!client->anglecause_pend[i].op || (int)(client->netchan.incoming_acknowledged - client->anglecause_pend[i].seq) < 0)
+			continue;
+		Q_snprintfz(op, sizeof(op), "%"PRIu64, (uint64_t)client->anglecause_pend[i].op);
+		Q_strncpyz(nonce, client->anglecause_pend[i].nonce, sizeof(nonce));
+		client->anglecause_pend[i].op = 0;
+		if (!AC_Hex(nonce, 32)) continue;
+		callback = PR_FindFunction(svprogfuncs, "SV_RecAngleAck", PR_ANY);
+		if (!callback || !svprogfuncs->GetFunctionInfo(svprogfuncs, callback, &argc, &argsizes, &builtin, NULL, 0) ||
+			argc != 4 || builtin >= 0) continue;
+		for (j = 0; j < 4; j++) if (argsizes[j] != 1) break;
+		if (j < 4) continue;
+		AC_AckContext(tail, sizeof(tail), cmd->sequence, cmd->angles);
+		if (!svprogfuncs->SaveReserved(svprogfuncs)) return;
+		pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
+		G_INT(OFS_PARM0) = EDICT_TO_PROG(svprogfuncs, client->edict);
+		arg = svprogfuncs->TempString(svprogfuncs, op);
+		pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
+		G_INT(OFS_PARM1) = arg;
+		arg = svprogfuncs->TempString(svprogfuncs, nonce);
+		pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
+		G_INT(OFS_PARM2) = arg;
+		arg = svprogfuncs->TempString(svprogfuncs, tail);
+		pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
+		G_INT(OFS_PARM3) = arg;
+		svprogfuncs->callargc = 4;
+		PR_ExecuteProgram(svprogfuncs, callback);
+		svprogfuncs->RestoreReserved(svprogfuncs);
+	}
+}
+
 void SV_SendFixAngle(client_t *client, sizebuf_t *msg, int fixtype, qboolean roll)
 {
 	unsigned i;
@@ -1582,21 +1759,49 @@ void SV_SendFixAngle(client_t *client, sizebuf_t *msg, int fixtype, qboolean rol
 		}
 		if (fixtype == FIXANGLE_DELTA && (controller->fteprotocolextensions2 & PEXT2_SETANGLEDELTA))
 		{
-			MSG_WriteByte (msg, svcfte_setangledelta);
+			// P1865: the delta wire (AC_DeltaWire: newa = target - SHORT2ANGLE(lastcmd), MSG_WriteAngle16's rounding)
+			// is built before the recorder callback, which may relocate QC storage behind `ang`, and these
+			// exact bytes are sent. The REC row also gets the target, lastcmd and outgoing packet sequence.
+			float target[3];
+			short lastcmd[3];
+			unsigned char bytes[7];
+			char context[64];
 			for (i=0 ; i < 3 ; i++)
 			{
-				int newa = ang[i] - SHORT2ANGLE(client->lastcmd.angles[i]);
-				MSG_WriteAngle16 (msg, newa);
-				client->lastcmd.angles[i] = ANGLE2SHORT(ang[i]);
+				target[i] = ang[i];
+				lastcmd[i] = client->lastcmd.angles[i];
 			}
+			if (!AC_DeltaInRange(target))
+			{	// the pre-P1865 path, byte for byte, and no context
+				MSG_WriteByte (msg, svcfte_setangledelta);
+				for (i=0 ; i < 3 ; i++)
+				{
+					MSG_WriteAngle16 (msg, target[i] - SHORT2ANGLE(lastcmd[i]));
+					client->lastcmd.angles[i] = ANGLE2SHORT(target[i]);
+				}
+				goto delta_done;
+			}
+			AC_DeltaWire(bytes, svcfte_setangledelta, target, lastcmd);
+			AC_DeltaContext(context, sizeof(context), target, lastcmd, client->lastcmd.sequence,
+				controller->netchan.outgoing_sequence);
+			SV_AngleCauseWire(client, msg, bytes, sizeof(bytes), AC_DELTA_FORMAT, context, controller->netchan.outgoing_sequence);
+			for (i=0 ; i < 7 ; i++)
+				MSG_WriteByte (msg, bytes[i]);
+			for (i=0 ; i < 3 ; i++)
+				client->lastcmd.angles[i] = ANGLE2SHORT(target[i]);
+delta_done:;
 		}
 		else
 		{
+			pvec_t absolute[3];
+			// Recorder allocation may relocate QC storage; retain the original wire values.
+			VectorCopy(ang, absolute);
+			SV_AngleCause(client, msg, absolute, roll);
 			MSG_WriteByte (msg, svc_setangle);
 			if (client->ezprotocolextensions1 & EZPEXT1_SETANGLEREASON)
 				MSG_WriteByte (msg, (fixtype == FIXANGLE_DELTA)?2:0);	//shitty backwards incompatible protocol extension that breaks from writebytes.
 			for (i=0 ; i < 3 ; i++)
-				MSG_WriteAngle (msg, (i==2&&!roll)?0:ang[i]);
+				MSG_WriteAngle (msg, (i==2&&!roll)?0:absolute[i]);
 		}
 	}
 	ClientReliable_FinishWrite(client);
@@ -2164,6 +2369,29 @@ void SV_UpdateQCStats(edict_t	*ent, int *statsi, char const** statss, float *sta
 	}
 }
 
+//FTESurf P2087: the save root (QC string stat STAT_FS_SAVEROOT) names the player's own save folder, which is theirs
+//alone. A spectator takes the tracked player's stats so its status bar shows them; never this one. It keeps its own
+//(its edict's value), else "". Demos and QTV streams never carry it.
+static void SV_OwnSaveRootStat(edict_t *own, const char **statss)
+{
+	unsigned int i;
+	statss[STAT_FS_SAVEROOT] = "";
+	if (!own)
+		return;
+	for (i = 0; i < numqcstats; i++)
+	{
+		eval_t *eval;
+		const char *s;
+		if (qcstats[i].statnum != STAT_FS_SAVEROOT || qcstats[i].type != ev_string)
+			continue;
+		eval = svprogfuncs->GetEdictFieldValue(svprogfuncs, own, qcstats[i].name, 0, &qcstats[i].eval.c);
+		if (!eval)
+			continue;
+		s = PR_GetString(svprogfuncs, eval->string);
+		statss[STAT_FS_SAVEROOT] = s?s:"";
+	}
+}
+
 /*this function calculates the current stat values for the given client*/
 static unsigned int SV_CalcClientStats(client_t *client, int statsi[MAX_CL_STATS], float statsf[MAX_CL_STATS], const char **statss)
 {
@@ -2220,6 +2448,12 @@ static unsigned int SV_CalcClientStats(client_t *client, int statsi[MAX_CL_STATS
 
 		statsf[STAT_VIEWHEIGHT] = ent->v->view_ofs[2];
 		statsf[STAT_IDEALPITCH] = ent->xv->idealpitch;
+		if (ent == client->edict)
+		{	//FTESurf Patch 882: what this client's own last move was limited by, for its prediction
+			statsf[STAT_MOMLIMIT] = client->momlimit;
+			statsf[STAT_MOMSLIDE] = client->momslide;
+			statsf[STAT_MOMCOOL] = client->momcool;
+		}
 
 		statsf[STAT_PUNCHANGLE_X] = ent->xv->punchangle[0];
 		statsf[STAT_PUNCHANGLE_Y] = ent->xv->punchangle[1];
@@ -2299,6 +2533,8 @@ static unsigned int SV_CalcClientStats(client_t *client, int statsi[MAX_CL_STATS
 #endif
 
 		SV_UpdateQCStats(ent, statsi, statss, statsf);
+		if (ent != client->edict)
+			SV_OwnSaveRootStat(client->edict, statss);
 	}
 	return m;
 }
@@ -2311,6 +2547,214 @@ Performs a delta update of the stats array.  This should only be performed
 when a reliable message can be delivered this frame.
 =======================
 */
+//FTESurf Patch 1942: the QC's phase text, parsed with the grammar CL_CacheSourcePhase reads (owner:lo:hi:carry[:stamina][:k<PMKEYS wire number>]).
+//Anything else stays text, so the client's own checks see it.
+static qboolean SV_PhaseFromText(const char *s, unsigned int *owner, unsigned int *tag, float *carry, float *stamina, qboolean *hasst, unsigned int *keys)
+{
+	unsigned long o, lo, hi;
+	char *end;
+	if (*s < '0' || *s > '9') return false;
+	o = strtoul(s, &end, 10);
+	if (*end != ':' || o < 1 || o > 255) return false;
+	s = end + 1;
+	if (*s < '0' || *s > '9') return false;
+	lo = strtoul(s, &end, 10);
+	if (*end != ':' || lo > 65535) return false;
+	s = end + 1;
+	if (*s < '0' || *s > '9') return false;
+	hi = strtoul(s, &end, 10);
+	if (*end != ':' || hi > 65535) return false;
+	s = end + 1;
+	*carry = strtof(s, &end);
+	if (end == s) return false;
+	*hasst = false;
+	*keys = 0;
+	if (*end == ':' && end[1] != 'k')
+	{
+		s = end + 1;
+		*stamina = strtof(s, &end);
+		if (end == s) return false;
+		*hasst = true;
+	}
+	if (*end == ':' && end[1] == 'k' && end[2] >= '0' && end[2] <= '9')
+	{	//Patch 3045
+		*keys = strtoul(end + 2, &end, 10);
+		if (*keys < PMKEYS_WIREON || *keys >= PMKEYS_WIREON*2) return false;
+	}
+	if (*end) return false;
+	*owner = o;
+	*tag = (unsigned int)(hi << 16) | (unsigned int)lo;
+	return true;
+}
+
+static qboolean SV_WritePendingStringStat(client_t *client, int pnum, sizebuf_t *msg, client_frame_t *frame, unsigned int i)
+{
+	extern cvar_t sv_phasebin;
+	const char *s;
+	unsigned int owner, tag, keys;
+	float carry, stamina = 0;
+	qboolean hasst;
+	if (!(client->pendingstats[(i+MAX_CL_STATS)>>5u] & (1u<<((i+MAX_CL_STATS)&0x1f))))
+		return true;
+	s = client->statss[i];
+	if (!s)
+		s = "";
+	if (i == STAT_FS_SOURCEPHASE && client->phasebin && sv_phasebin.ival && ISQWCLIENT(client) && strlen(s) < 64 &&
+		SV_PhaseFromText(s, &owner, &tag, &carry, &stamina, &hasst, &keys))
+	{	//same pending/resend bookkeeping as the text below; a resend sends the current value. <64: the client's cap.
+		if (msg->cursize + (pnum ? 2 : 0) + (hasst ? 15 : 11) + 3 > msg->maxsize)
+			return false;
+		if (frame->numresendstats >= sizeof(frame->resendstats)/sizeof(frame->resendstats[0]))
+			return false;
+		client->pendingstats[(i+MAX_CL_STATS)>>5u] &= ~(1u<<((i+MAX_CL_STATS)&0x1f));
+		frame->resendstats[frame->numresendstats++] = (i+MAX_CL_STATS) | (pnum<<12);
+		if (pnum)
+		{
+			MSG_WriteByte(msg, svcfte_choosesplitclient);
+			MSG_WriteByte(msg, pnum);
+		}
+		MSG_WriteByte(msg, svcfte_sourcephase);
+		//Patch 3045: 2 the new ahop's keys and legs follow in three bytes, 4 it has none now. Only a client that runs number 27
+		//gets either, for this server let no other in (SV_New_f).
+		MSG_WriteByte(msg, (hasst ? 1 : 0) | (keys > PMKEYS_WIREON ? 2 : keys ? 4 : 0));
+		MSG_WriteByte(msg, owner);
+		MSG_WriteLong(msg, (int)tag);
+		MSG_WriteFloat(msg, carry);
+		if (hasst)
+			MSG_WriteFloat(msg, stamina);
+		if (keys > PMKEYS_WIREON)
+		{
+			MSG_WriteByte(msg, keys & 0xff);
+			MSG_WriteShort(msg, (keys >> 8) & 0xffff);
+		}
+		return true;
+	}
+	if (msg->cursize+4+strlen(s) >= msg->maxsize)
+		return false;
+	if (frame->numresendstats >= sizeof(frame->resendstats)/sizeof(frame->resendstats[0]))
+		return false;
+	client->pendingstats[(i+MAX_CL_STATS)>>5u] &= ~(1u<<((i+MAX_CL_STATS)&0x1f));
+	frame->resendstats[frame->numresendstats++] = (i+MAX_CL_STATS) | (pnum<<12);
+	if (pnum)
+	{
+		MSG_WriteByte(msg, svcfte_choosesplitclient);
+		MSG_WriteByte(msg, pnum);
+	}
+	MSG_WriteByte(msg, svcfte_updatestatstring);
+	MSG_WriteByte(msg, i);
+	MSG_WriteString(msg, s);
+	return true;
+}
+
+static void SV_DiffReplacementStats(client_t *client, unsigned int m, int *statsi, float *statsf, const char **statss)
+{
+	unsigned int i;
+	//diff numerical stats first
+	for (i=0 ; i<m ; i++)
+	{
+		if (client->statsi[i] != statsi[i] || client->statsf[i] != statsf[i])
+		{
+			client->statsi[i] = statsi[i];
+			client->statsf[i] = statsf[i];
+			client->pendingstats[i>>5u] |= 1u<<(i&0x1f);
+		}
+	}
+	//diff string stats.
+	for (i=0 ; i<m ; i++)
+	{
+		const char *o=client->statss[i], *n=statss[i];
+		if (o != n)
+		{
+			if (!o)
+				o = "";
+			if (!n)
+				n = "";
+			if (!strcmp(o, n))
+				continue;	//FTESurf Patch 2836: ours is a copy of it already (it was freed and copied again for each reply)
+			client->pendingstats[(i+MAX_CL_STATS)>>5u] |= 1u<<((i+MAX_CL_STATS)&0x1f);
+			//FIXME: we could always just run the QCGC on the player's string stats too. wouldn't need string compares that way
+			if (client->statss[i])
+				Z_Free((void*)client->statss[i]);
+			client->statss[i] = (statss[i]&&*statss[i])?Z_StrDup(statss[i]):NULL;
+		}
+	}
+}
+
+static void SV_WritePendingStats(client_t *client, int pnum, sizebuf_t *msg, client_frame_t *frame, unsigned int m)
+{
+	extern cvar_t pm_physicsmode;
+	unsigned int i;
+
+	// A phase tag superseded before transmission cannot seed that old ACK later.
+	// Priority is opportunistic: retain the shared byte/slot/seat limits.
+	if (m > STAT_FS_SOURCEPHASE && (pm_physicsmode.ival == PHYSMODE_SOURCE || pm_physicsmode.ival == PHYSMODE_AG) &&
+		!strcmp(InfoBuf_ValueForKey(&svs.info, "fs_sourcephase"), "1"))
+		SV_WritePendingStringStat(client, pnum, msg, frame, STAT_FS_SOURCEPHASE);
+
+	for (i=0 ; i<m ; i++)
+	{
+		if (client->pendingstats[i>>5u] & (1u<<(i&0x1f)))
+		{
+			float fval = client->statsf[i];
+			int ival = client->statsi[i];
+
+			//would overflow
+			if (msg->cursize+8 >= msg->maxsize)
+				break;
+			//can't track it
+			if (frame->numresendstats >= sizeof(frame->resendstats)/sizeof(frame->resendstats[0]))
+				break;
+			//we're going for it.
+			client->pendingstats[i>>5u] &= ~(1u<<(i&0x1f));	//doesn't need resending any more
+			frame->resendstats[frame->numresendstats++] = i | (pnum<<12);
+			if (fval && fval != (float)(int)fval && !dpcompat_stats.ival)
+			{
+				if (pnum)
+				{
+					MSG_WriteByte(msg, svcfte_choosesplitclient);
+					MSG_WriteByte(msg, pnum);
+				}
+				MSG_WriteByte(msg, svcfte_updatestatfloat);
+				MSG_WriteByte(msg, i);
+				MSG_WriteFloat(msg, fval);
+			}
+			else
+			{
+				if (fval)
+					ival = fval;
+				if (ival >= 0 && ival <= 255)
+				{
+					if (pnum)
+					{
+						MSG_WriteByte(msg, svcfte_choosesplitclient);
+						MSG_WriteByte(msg, pnum);
+					}
+					MSG_WriteByte(msg, ISNQCLIENT(client)?svcdp_updatestatbyte:svcqw_updatestatbyte);
+					MSG_WriteByte(msg, i);
+					MSG_WriteByte(msg, ival);
+				}
+				else
+				{
+					if (pnum)
+					{
+						MSG_WriteByte(msg, svcfte_choosesplitclient);
+						MSG_WriteByte(msg, pnum);
+					}
+					MSG_WriteByte(msg, ISNQCLIENT(client)?svcnq_updatestatlong:svcqw_updatestatlong);
+					MSG_WriteByte(msg, i);
+					MSG_WriteLong(msg, ival);
+				}
+			}
+		}
+	}
+
+	for (i=0 ; i<m ; i++)
+	{
+		if (!SV_WritePendingStringStat(client, pnum, msg, frame, i))
+			break;
+	}
+}
+
 void SV_UpdateClientStats (client_t *client, int pnum, sizebuf_t *msg, client_frame_t *frame)
 {
 	int		statsi[MAX_CL_STATS];
@@ -2327,119 +2771,8 @@ void SV_UpdateClientStats (client_t *client, int pnum, sizebuf_t *msg, client_fr
 
 	if (client->fteprotocolextensions2 & PEXT2_REPLACEMENTDELTAS)
 	{
-		//diff numerical stats first
-		for (i=0 ; i<m ; i++)
-		{
-			if (client->statsi[i] != statsi[i] || client->statsf[i] != statsf[i])
-			{
-				client->statsi[i] = statsi[i];
-				client->statsf[i] = statsf[i];
-				client->pendingstats[i>>5u] |= 1u<<(i&0x1f);
-			}
-		}
-		//diff string stats.
-		for (i=0 ; i<m ; i++)
-		{
-			const char *o=client->statss[i], *n=statss[i];
-			if (o != n)
-			{
-				if (!o)
-					o = "";
-				if (!n)
-					n = "";
-				if (strcmp(o, n))
-					client->pendingstats[(i+MAX_CL_STATS)>>5u] |= 1u<<((i+MAX_CL_STATS)&0x1f);
-				//FIXME: we could always just run the QCGC on the player's string stats too. wouldn't need string compares that way
-				if (client->statss[i])
-					Z_Free((void*)client->statss[i]);
-				client->statss[i] = (statss[i]&&*statss[i])?Z_StrDup(statss[i]):NULL;
-			}
-		}
-
-		for (i=0 ; i<m ; i++)
-		{
-			if (client->pendingstats[i>>5u] & (1u<<(i&0x1f)))
-			{
-				float fval = client->statsf[i];
-				int ival = client->statsi[i];
-
-				//would overflow
-				if (msg->cursize+8 >= msg->maxsize)
-					break;
-				//can't track it
-				if (frame->numresendstats >= sizeof(frame->resendstats)/sizeof(frame->resendstats[0]))
-					break;
-				//we're going for it.
-				client->pendingstats[i>>5u] &= ~(1u<<(i&0x1f));	//doesn't need resending any more
-				frame->resendstats[frame->numresendstats++] = i | (pnum<<12);
-				if (fval && fval != (float)(int)fval && !dpcompat_stats.ival)
-				{
-					if (pnum)
-					{
-						MSG_WriteByte(msg, svcfte_choosesplitclient);
-						MSG_WriteByte(msg, pnum);
-					}
-					MSG_WriteByte(msg, svcfte_updatestatfloat);
-					MSG_WriteByte(msg, i);
-					MSG_WriteFloat(msg, fval);
-				}
-				else
-				{
-					if (fval)
-						ival = fval;
-					if (ival >= 0 && ival <= 255)
-					{
-						if (pnum)
-						{
-							MSG_WriteByte(msg, svcfte_choosesplitclient);
-							MSG_WriteByte(msg, pnum);
-						}
-						MSG_WriteByte(msg, ISNQCLIENT(client)?svcdp_updatestatbyte:svcqw_updatestatbyte);
-						MSG_WriteByte(msg, i);
-						MSG_WriteByte(msg, ival);
-					}
-					else
-					{
-						if (pnum)
-						{
-							MSG_WriteByte(msg, svcfte_choosesplitclient);
-							MSG_WriteByte(msg, pnum);
-						}
-						MSG_WriteByte(msg, ISNQCLIENT(client)?svcnq_updatestatlong:svcqw_updatestatlong);
-						MSG_WriteByte(msg, i);
-						MSG_WriteLong(msg, ival);
-					}
-				}
-			}
-		}
-
-		for (i=0 ; i<m ; i++)
-		{
-			if (client->pendingstats[(i+MAX_CL_STATS)>>5u] & (1u<<((i+MAX_CL_STATS)&0x1f)))
-			{
-				const char *s = client->statss[i];
-				if (!s)
-					s = "";
-
-				//would overflow
-				if (msg->cursize+4+strlen(s) >= msg->maxsize)
-					break;
-				//can't track it
-				if (frame->numresendstats >= sizeof(frame->resendstats)/sizeof(frame->resendstats[0]))
-					break;
-				//we're going for it.
-				client->pendingstats[(i+MAX_CL_STATS)>>5u] &= ~(1u<<((i+MAX_CL_STATS)&0x1f));	//doesn't need resending any more
-				frame->resendstats[frame->numresendstats++] = (i+MAX_CL_STATS) | (pnum<<12);
-				if (pnum)
-				{
-					MSG_WriteByte(msg, svcfte_choosesplitclient);
-					MSG_WriteByte(msg, pnum);
-				}
-				MSG_WriteByte(msg, svcfte_updatestatstring);
-				MSG_WriteByte(msg, i);
-				MSG_WriteString(msg, s);
-			}
-		}
+		SV_DiffReplacementStats(client, m, statsi, statsf, statss);
+		SV_WritePendingStats(client, pnum, msg, frame, m);
 	}
 	else
 
@@ -2609,12 +2942,37 @@ void SV_UpdateClientStats (client_t *client, int pnum, sizebuf_t *msg, client_fr
 	}
 }
 
+static unsigned int SV_PrepareReplacementStats(client_t *client)
+{
+	int statsi[MAX_CL_STATS];
+	float statsf[MAX_CL_STATS];
+	const char *statss[MAX_CL_STATS];
+	unsigned int m;
+	/*figure out what the stat values should be*/
+	m = SV_CalcClientStats(client, statsi, statsf, statss);
+	if ((client->fteprotocolextensions & (PEXT_HEXEN2|PEXT_CSQC)) || client->protocol == SCP_DARKPLACES6 || client->protocol == SCP_DARKPLACES7)
+		m = min(m,256);
+	else
+		m = min(m,MAX_QW_STATS);
+
+	SV_DiffReplacementStats(client, m, statsi, statsf, statss);
+	return m;
+}
+
+qboolean SV_TourneyTrackOnly(client_t *client)
+{
+	return client->spectator && !strcmp(InfoBuf_ValueForKey(&client->userinfo, "*tqwatch"), "1");
+}
+
 qboolean SV_CanTrack(client_t *client, int entity)
 {
 	if (entity <= 0 || entity > sv.allocated_client_slots)
 		return false;
 	if (svs.clients[entity-1].spectator)
 		return false;
+	if (SV_TourneyTrackOnly(client))
+		return svs.clients[entity-1].state == cs_spawned &&
+			!strcmp(InfoBuf_ValueForKey(&svs.clients[entity-1].userinfo, "*tqplayer"), "1");
 	if (svs.clients[entity-1].state == cs_spawned || (svs.clients[entity-1].state == cs_free && svs.clients[entity-1].userinfo.numkeys))
 		return true;
 	return false;
@@ -2625,10 +2983,43 @@ qboolean SV_CanTrack(client_t *client, int entity)
 SV_SendClientDatagram
 =======================
 */
+static void SV_WriteMandatoryClientdata(client_t *client, sizebuf_t *msg)
+{
+	/*FTESurf Patch 1211: entity gravity with every frame, so it arrives with the state
+	  it belongs to (a predicting client starts each replay from it). Reliably it could
+	  queue behind any other reliable message for a round trip.*/
+	if (ISQWCLIENT(client) && movevars.gravity &&
+		(svs.gametype == GT_PROGS || svs.gametype == GT_Q1QVM))
+	{
+		int pnum = 0;
+		client_t *c;
+		for (c = client; c; c = c->controlled, pnum++)
+		{
+			if (!c->edict)
+				continue;
+			if (pnum)
+			{	//one message only: the client resets its destination per message
+				MSG_WriteByte(msg, svcfte_choosesplitclient);
+				MSG_WriteByte(msg, pnum);
+			}
+			MSG_WriteByte(msg, svc_entgravity);
+			MSG_WriteFloat(msg, SV_ClientCurGravity(c)/movevars.gravity);
+		}
+	}
+
+	// add the client specific data to the datagram
+	SV_WriteClientdataToMessage (client, msg);
+}
+
 qboolean SV_SendClientDatagram (client_t *client)
 {
 	qbyte		buf[MAX_OVERALLMSGLEN-64/*play safe*/];
 	sizebuf_t	msg;
+	qbyte mandatorybuf[sizeof(buf)];
+	sizebuf_t mandatory;
+	qboolean qwreplacement = ISQWCLIENT(client) && (client->fteprotocolextensions2 & PEXT2_REPLACEMENTDELTAS);
+	unsigned int statlimits[MAX_SPLITS];
+	int snapshotlimit = 0;
 	size_t		clientlimit;
 	unsigned int sentbytes;
 	unsigned int outframeseq = client->netchan.incoming_sequence;	//this is so weird... but at least covers nq/qw sequence vs unreliables weirdness...
@@ -2636,6 +3027,14 @@ qboolean SV_SendClientDatagram (client_t *client)
 	if (ISQWCLIENT(client) || ISNQCLIENT(client))
 	{
 		client_frame_t *frame = &client->frameunion.frames[outframeseq & UPDATE_MASK];
+		if (qwreplacement)
+		{
+			// Retire the old slot before assigning any records to this attempt.
+			if (frame->sequence > client->lastsequence_acknowledged)
+				SV_RequeueFrame(client, frame);
+			frame->numresend = 0;
+			frame->sequence = outframeseq;
+		}
 		frame->numresendstats = 0;
 	}
 
@@ -2650,6 +3049,17 @@ qboolean SV_SendClientDatagram (client_t *client)
 	{
 		client->spec_track = 0;
 		client->edict->v->goalentity = 0;
+	}
+	if (!client->spec_track && SV_TourneyTrackOnly(client))
+	{
+		int target;
+		for (target = 1; target <= sv.allocated_client_slots; ++target)
+			if (SV_CanTrack(client, target))
+			{
+				client->spec_track = target;
+				client->edict->v->goalentity = EDICT_TO_PROG(svprogfuncs, EDICT_NUM_PB(svprogfuncs, target));
+				break;
+			}
 	}
 
 	clientlimit = Netchan_GetMaxUnreliable(&client->netchan);
@@ -2680,19 +3090,51 @@ qboolean SV_SendClientDatagram (client_t *client)
 #endif
 		{
 
+			if (qwreplacement)
+			{
+				client_t *c;
+				unsigned int seat = 0;
+				int reserve;
+				// All seats must be diffed before clientdata consumes damage/fixangle state.
+				for (c = client; c; c = c->controlled)
+					statlimits[seat++] = SV_PrepareReplacementStats(c);
+				mandatory = msg;
+				mandatory.data = mandatorybuf;
+				mandatory.maxsize = sizeof(mandatorybuf);
+				SV_WriteMandatoryClientdata(client, &mandatory);
+				reserve = mandatory.cursize + SV_ReplacementEntityReserve(client);
+				if (msg.maxsize < reserve)
+					msg.maxsize = clientlimit; // favor the snapshot over optional datagram bytes
+				snapshotlimit = msg.maxsize;
+				msg.maxsize = max(0, snapshotlimit - reserve);
+			}
+
 			if (!ISQ2CLIENT(client) && ((client->fteprotocolextensions2 & PEXT2_REPLACEMENTDELTAS) || Netchan_CanReliable (&client->netchan, SV_RateForClient(client))))
 			{
 				int pnum=1;
 				client_t *c;
 				client_frame_t *frame = &client->frameunion.frames[outframeseq & UPDATE_MASK];
-				SV_UpdateClientStats (client, 0, &msg, frame);
+				if (qwreplacement)
+					SV_WritePendingStats(client, 0, &msg, frame, statlimits[0]);
+				else
+					SV_UpdateClientStats (client, 0, &msg, frame);
 
 				for (c = client->controlled; c; c = c->controlled,pnum++)
-					SV_UpdateClientStats(c, pnum, &msg, frame);
+				{
+					if (qwreplacement)
+						SV_WritePendingStats(c, pnum, &msg, frame, statlimits[pnum]);
+					else
+						SV_UpdateClientStats(c, pnum, &msg, frame);
+				}
 			}
-
-			// add the client specific data to the datagram
-			SV_WriteClientdataToMessage (client, &msg);
+			if (qwreplacement)
+			{
+				msg.maxsize = snapshotlimit;
+				SZ_Write(&msg, mandatory.data, mandatory.cursize);
+				msg.overflowed |= mandatory.overflowed;
+			}
+			else
+				SV_WriteMandatoryClientdata(client, &msg);
 
 			// send over all the objects that are in the PVS
 			// this will include clients, a packetentities, and
@@ -2716,6 +3158,8 @@ qboolean SV_SendClientDatagram (client_t *client)
 	if (msg.overflowed)
 	{
 		Con_Printf ("WARNING: msg overflowed for %s\n", client->name);
+		if (qwreplacement)
+			SV_RequeueFrame(client, &client->frameunion.frames[outframeseq & UPDATE_MASK]);
 		SZ_Clear (&msg);
 	}
 
@@ -2755,7 +3199,7 @@ qboolean SV_SendClientDatagram (client_t *client)
 		}
 	}
 
-	if (client->datagram.cursize)
+	if (client->datagram.cursize || client->datagram.overflowed)	//FTESurf P2027: a write bigger than the whole buffer leaves it empty but overflowed
 	{
 		Con_Printf ("WARNING: datagram overflowed for %s\n", client->name);
 		SZ_Clear (&client->datagram);
@@ -2794,6 +3238,11 @@ void SV_FlushBroadcasts (void)
 {
 	client_t *client;
 	int j;
+
+	SV_DropOverflowed(&sv.reliable_datagram, "Reliable datagram");
+#ifdef NQPROT
+	SV_DropOverflowed(&sv.nqreliable_datagram, "Reliable datagram");
+#endif
 	// append the broadcast messages to each client messages
 	for (j=0, client = svs.clients ; j<svs.allocated_client_slots ; j++, client++)
 	{
@@ -2906,6 +3355,8 @@ Con_DLPrintf(2, "%s: info %u:%s\n", client->name, (info == &svs.info)?0:(unsigne
 			MSG_WriteString(buf, key);
 			MSG_WriteString(buf, blobdata);
 			ClientReliable_FinishWrite(client);
+			if (info == &svs.info && !strcmp(key, "pm_noclipspeed"))
+				client->ncspeed_spawn = -1;	//FTESurf Patch 1383: it believes the shared one now; its own goes again
 		}
 	}
 	else if (client->fteprotocolextensions2 & PEXT2_INFOBLOBS)
@@ -2953,6 +3404,31 @@ Con_DLPrintf(2, "%s: blob %u:%s@%u-%u\n", client->name, pl, key, (unsigned int)b
 	return true;
 }
 
+/*FTESurf Patch 1211: a progs client's entity gravity, computed exactly as
+  SV_UpdateToReliableMessages computes curgrav, so the mover and the wire agree to the bit.*/
+float SV_ClientCurGravity(client_t *client)
+{
+	float g;
+	if (!client->edict || (svs.gametype != GT_PROGS && svs.gametype != GT_Q1QVM))
+		return sv_gravity.value;
+	g = client->edict->xv->gravity*sv_gravity.value;
+	if (progstype != PROG_QW && !g)
+		g = sv_gravity.value;
+	return g;
+}
+
+/*FTESurf Patch 1211: before each move. The send used to be the only refresh, so a map's
+  gravity write waited up to a send frame -- a delay no predicting client can know. The
+  bank's cache is re-selected with it, as the load path does (SV_BankGravityUsed compares
+  the two).*/
+void SV_ClientGravityRefresh(client_t *client)
+{
+	if (!client->edict || (svs.gametype != GT_PROGS && svs.gametype != GT_Q1QVM))
+		return;
+	client->entgravity = SV_ClientCurGravity(client);
+	SV_BankGravitySelect(client);
+}
+
 /*
 =======================
 SV_UpdateToReliableMessages
@@ -2961,7 +3437,7 @@ SV_UpdateToReliableMessages
 void SV_UpdateToReliableMessages (void)
 {
 	int			i, j;
-	client_t *client, *sp;
+	client_t *client;
 	edict_t *ent;
 	const char *name;
 
@@ -3194,15 +3670,9 @@ void SV_UpdateToReliableMessages (void)
 			}
 
 			{
-				if (host_client->entgravity != curgrav)
-				{
-					if (ISQWCLIENT(host_client))
-					{
-						sp = SV_SplitClientDest(host_client, svc_entgravity, 5);
-						ClientReliableWrite_Float(sp, curgrav/movevars.gravity);	//lie to the client in a cunning way
-					}
-					host_client->entgravity = curgrav;
-				}
+				//P1211: no reliable svc_entgravity; every seat's rides each frame (SV_SendClientDatagram)
+				host_client->entgravity = curgrav;
+				SV_BankGravitySelect(host_client);
 
 				if (host_client->maxspeed != curspeed)
 				{	//MSVC can really suck at times (optimiser bug)
@@ -3254,12 +3724,6 @@ void SV_UpdateToReliableMessages (void)
 		}
 	}
 #endif
-
-	if (sv.reliable_datagram.overflowed)
-	{
-		Con_Printf("WARNING: Reliable datagram overflowed\n");
-		SZ_Clear (&sv.reliable_datagram);
-	}
 
 	if (sv.datagram.overflowed)
 		SZ_Clear (&sv.datagram);
@@ -3397,6 +3861,34 @@ void SV_BroadcastUserinfoChange(client_t *about, qboolean isbasic, const char *k
 #endif
 }
 
+#ifdef NEWSPEEDCHEATPROT
+/*
+P2312: wall-clock movement time is credited when commands are charged: SV_ReadPacket (every socket read -- epoll's
+NET_Sleep reads between frames on the lobbies, loopback) and SV_Frame before its reads (its minping queue too).
+Credited only in SV_SendClientMessages, a server stall's time arrived after the commands queued during it had been
+charged against a bank short of it, and SV_RunCmdPart dropped them ("ignoring N msecs"): the client had run them, the
+lobby never did (7 prederror reports 6-12 Dec, 100-306 ms stalls). One static clock: the total is still wall time.
+*/
+void SV_CreditMoveTime (void)
+{
+	static unsigned int lasttime;
+	unsigned int curtime = Sys_Milliseconds();
+	unsigned int msecs = curtime - lasttime;
+	int i;
+	client_t *c;
+	lasttime = curtime;
+	if (!msecs)
+		return;	//at most once a millisecond, whatever the packet rate (a connectionless flood is discarded after this)
+#ifdef Q3SERVER
+	if (svs.gametype == GT_QUAKE3)
+		return;
+#endif
+	for (i=0, c = svs.clients ; i<svs.allocated_client_slots ; i++, c++)
+		if (c->state > cs_loadzombie && !c->drop)
+			c->msecs += msecs;
+}
+#endif
+
 /*
 =======================
 SV_SendClientMessages
@@ -3409,13 +3901,6 @@ void SV_SendClientMessages (void)
 	int sentbytes, fnum;
 #ifdef NQPROT
 	float pt = sv.paused?realtime:sv.world.physicstime;
-#endif
-
-#ifdef NEWSPEEDCHEATPROT
-	static unsigned int lasttime;
-	unsigned int curtime = Sys_Milliseconds();
-	unsigned int msecs = curtime - lasttime;
-	lasttime = curtime;
 #endif
 
 #ifdef Q3SERVER
@@ -3453,6 +3938,8 @@ void SV_SendClientMessages (void)
 // update frags, names, etc
 	SV_UpdateToReliableMessages ();
 
+	SV_SendFlagsStale();	//FTESurf Patch 2736: and after everything below that can run QC
+	SV_SnapshotPass(true);	//FTESurf Patch 2772
 // build individual updates
 	for (i=0, c = svs.clients ; i<svs.allocated_client_slots ; i++, c++)
 	{
@@ -3462,13 +3949,15 @@ void SV_SendClientMessages (void)
 		if (c->drop)
 		{
 			SV_DropClient(c);
+			SV_SendFlagsStale();
+			SV_SnapshotPass(true);
 			c->drop = false;
 			continue;
 		}
 
 		if (c->state == cs_loadzombie)
 		{	//not yet present.
-			c->netchan.message.cursize = 0;
+			c->netchan.message.cursize = c->netchan.message_cuts = 0;
 			c->datagram.cursize = 0;
 			continue;
 		}
@@ -3481,7 +3970,7 @@ void SV_SendClientMessages (void)
 		//allow the client more time for client movement.
 		//if they're running too slowly, FORCE them to run
 		//this little check is to guard against people using msecs=0 to hover in mid-air. also keeps players animating/moving/etc when timing
-		c->msecs += msecs;
+		//P2312: the bank was credited before this frame's packets (SV_CreditMoveTime).
 		while (c->state >= cs_spawned && c->msecs > 1000)
 		{
 			if (c->msecs > 1200)
@@ -3495,12 +3984,15 @@ void SV_SendClientMessages (void)
 				sv_player = c->edict;
 				SV_PreRunCmd();
 				stepmsec = 13;
+				c->msecs_spare = 0;	//FTESurf P2315: forced steps spend the gap; its late commands get no pool on top
 				cmd.msec = stepmsec;
 				c->hoverms += cmd.msec;	//sv_showpredloss shows this later when we do get the next packet, instead of potentially spamming every frame while they lag.
 				VectorCopy(c->lastcmd.angles, cmd.angles);
 				cmd.buttons = c->lastcmd.buttons;
 				SV_RunCmd (&cmd, true);
 				SV_PostRunCmd();
+				SV_SendFlagsStale();
+				SV_SnapshotPass(true);
 				c->lastruncmd = (unsigned int)(sv.time*1000)-c->msecs;
 				if (stepmsec > c->msecs)
 					c->msecs = 0;
@@ -3525,7 +4017,7 @@ void SV_SendClientMessages (void)
 #endif
 
 		// check to see if we have a backbuf to stick in the reliable
-		if (c->num_backbuf)
+		if (c->num_backbuf && !c->netchan.message.overflowed)	//(if it overflowed then we're about to drop them)
 		{
 			// will it fit?
 			if (c->netchan.message.cursize + c->backbuf_size[0] <=
@@ -3536,6 +4028,8 @@ void SV_SendClientMessages (void)
 					c->name, c->backbuf_size[0]);
 
 				// it'll fit
+				if (c->signonmsgsize)
+					Netchan_MessageCut(&c->netchan, c->backbuf_size[0]);
 				SZ_Write(&c->netchan.message, c->backbuf_data[0],
 					c->backbuf_size[0]);
 
@@ -3552,6 +4046,7 @@ void SV_SendClientMessages (void)
 				{
 					memset(&c->backbuf, 0, sizeof(c->backbuf));
 					c->backbuf.prim = c->netchan.message.prim;
+					c->backbuf.allowoverflow = true;	//drops the client, like the other backbufs.
 					c->backbuf.data = c->backbuf_data[c->num_backbuf - 1];
 					c->backbuf.cursize = c->backbuf_size[c->num_backbuf - 1];
 					c->backbuf.maxsize = min(c->netchan.message.maxsize, sizeof(c->backbuf_data[c->num_backbuf-1]));
@@ -3562,6 +4057,7 @@ void SV_SendClientMessages (void)
 		if (c->protocol == SCP_BAD)
 		{
 			SZ_Clear (&c->netchan.message);
+			c->netchan.message_cuts = 0;
 			SZ_Clear (&c->datagram);
 			c->num_backbuf = 0;
 			if (c->edict)
@@ -3574,12 +4070,15 @@ void SV_SendClientMessages (void)
 		if (c->netchan.message.overflowed)
 		{
 			SZ_Clear (&c->netchan.message);
+			c->netchan.message_cuts = 0;
 			SZ_Clear (&c->datagram);
 			SV_BroadcastPrintf (PRINT_HIGH, "%s overflowed\n", c->name);
 			Con_Printf ("WARNING: reliable overflow for %s\n",c->name);
 			c->send_message = true;
 			c->netchan.cleartime = 0;	// don't choke this message
 			SV_DropClient (c);
+			SV_SendFlagsStale();
+			SV_SnapshotPass(true);
 			continue;
 		}
 
@@ -3646,6 +4145,7 @@ void SV_SendClientMessages (void)
 		if (!c->send_message)
 			continue;
 		c->send_message = false;	// try putting this after choke?
+		SV_SendFlagsStale();
 
 		if (c->controller)
 			continue;	/*shouldn't have been set*/
@@ -3653,6 +4153,7 @@ void SV_SendClientMessages (void)
 		if (!sv.paused && !Netchan_CanPacket (&c->netchan, SV_RateForClient(c)))
 		{
 			c->chokecount++;
+			c->chokedrate++;
 			c->waschoked = true;
 			continue;		// bandwidth choke
 		}
@@ -3691,6 +4192,7 @@ void SV_SendClientMessages (void)
 	if (sv.mvdrecording)
 		SV_ProcessSendFlags(&demo.recorder);
 #endif
+	SV_SnapshotPass(false);
 	SV_CleanupEnts();
 }
 
@@ -3776,6 +4278,7 @@ void SV_SendMVDMessage(void)
 
 		/*figure out what the stat values should be*/
 		m = SV_CalcClientStats(c, statsi, statsf, statss);
+		statss[STAT_FS_SAVEROOT] = "";	//FTESurf P2087: never in a demo or QTV stream
 		if (demo.recorder.fteprotocolextensions & (PEXT_HEXEN2|PEXT_CSQC))
 			m = min(m,MAX_CL_STATS);
 		else

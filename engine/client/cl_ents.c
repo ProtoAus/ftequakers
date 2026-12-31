@@ -23,6 +23,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "particles.h"
 #include "shader.h"
 #include "glquake.h"
+#include "com_bih.h"	//FTESurf Patch 319: r_showbrushes walks the world BIH for BIH_BRUSH leaves
 
 extern	cvar_t	cl_predict_players;
 extern	cvar_t	cl_predict_players_frac;
@@ -30,6 +31,7 @@ extern	cvar_t	cl_predict_players_latency;
 extern	cvar_t	cl_predict_players_nudge;
 extern	cvar_t	cl_lerp_players;
 extern  cvar_t	cl_lerp_maxinterval;
+extern  cvar_t	cl_debug_animrate;	//nettest Patch 155
 extern	cvar_t	cl_lerp_maxdistance;
 extern	cvar_t	cl_solid_players;
 extern	cvar_t	cl_item_bobbing;
@@ -73,7 +75,7 @@ static struct predicted_player
 	player_state_t *oldstate;
 } predicted_players[MAX_CLIENTS];
 
-static void CL_LerpNetFrameState(framestate_t *fs, lerpents_t *le);
+static void CL_LerpNetFrameState(framestate_t *fs, lerpents_t *le, model_t *model);
 void CL_PlayerFrameUpdated(player_state_t *plstate, entity_state_t *state, int sequence);
 void CL_AckedInputFrame(int inseq, int outseq, qboolean worldstateokay);
 
@@ -621,6 +623,62 @@ void FlushEntityPacket (void)
 	}
 }
 
+/*
+FTESurf Patch 270 -- per-modelindex count of RECEIVED entity deltas.
+
+The public-lobby design (sv_lobby.qc) rests on one claim that has to be
+measurable FROM THE CLIENT: an avatar that is a non-client entity moved at
+lobby_av_rate Hz costs lobby_av_rate updates a second, and not the 66.7 that
+SVFTE_DeltaCalcBits (sv_ents.c:998-1006) forces onto a moving PLAYER edict with
+delta compression deliberately bypassed.  Getting that wrong is a 4.5x
+bandwidth error that looks perfectly fine on a LAN with two clients and falls
+over at 32.  It needs a number, not an impression.
+
+Nothing already in the engine answers it:
+  - cl_shownet 3 prints a line per update (line 640 below).  Correct, and
+    unreadable -- which is what prompted this.
+  - r_netgraph 2 -> CL_ShowTrafficUsage (cl_parse.c:10207) gives
+    svc_fte_updateentities BYTES/sec, with no per-model breakdown.
+  - CSQC getentity() exposes no sequence or update field; the GE_ list ends at
+    GE_TRAILEFFECTNUM (pr_common.h:1022-1059) and the default case prints
+    "field is not supported".
+  - deltalisten() (#371) looks like the answer and is not.  Its callback is
+    dispatched from CL_LinkPacketEntities (cl_ents.c:5352), a per-RENDERED-FRAME
+    walk over cl.currentpackentities, so counting invocations measures framerate
+    times entity count -- it would have read ~500 for a 15 Hz avatar and looked
+    like a catastrophic bandwidth bug.
+
+CLFTE_ReadDelta is the one function that runs exactly once per received delta.
+64 KB of counters (MAX_PRECACHE_MODELS is 16384, bothdefs.h:933) matches what
+pr_csqc.c:5742-5743 already spends on deltafunction[]/deltaflags[].
+*/
+unsigned int cl_deltacount[MAX_PRECACHE_MODELS];
+
+// P2455: a copied entity and a delta carrying the same coordinates look alike after decoding.
+static struct { int frame, entnum, mask; } cl_pred_delta[UPDATE_BACKUP][MAX_SPLITS];
+
+int CL_PredictionOriginMask(int frame, int seat, int entnum)
+{
+	int slot = frame & UPDATE_MASK;
+	if (entnum < 1 || entnum > MAX_CLIENTS || cl_pred_delta[slot][seat].frame != frame ||
+		cl_pred_delta[slot][seat].entnum != entnum)
+		return -1;
+	return cl_pred_delta[slot][seat].mask;
+}
+
+void CL_ClearDeltaCounts(void)
+{
+	memset(cl_pred_delta, 0, sizeof(cl_pred_delta));
+	memset(cl_deltacount, 0, sizeof(cl_deltacount));
+}
+
+unsigned int CL_GetDeltaCount(unsigned int modelindex)
+{
+	if (modelindex >= MAX_PRECACHE_MODELS)
+		return 0;
+	return cl_deltacount[modelindex];
+}
+
 void CLFTE_ReadDelta(unsigned int entnum, entity_state_t *news, entity_state_t *olds, entity_state_t *baseline, packet_entities_t *newp, packet_entities_t *oldp)
 {
 	unsigned int predbits = 0;
@@ -737,6 +795,7 @@ void CLFTE_ReadDelta(unsigned int entnum, entity_state_t *news, entity_state_t *
 	news->u.q1.velocity[0] = 0;
 	news->u.q1.velocity[1] = 0;
 	news->u.q1.velocity[2] = 0;
+	VectorClear(news->u.q1.exactvelocity);
 	if (bits & UF_PREDINFO)
 	{
 		predbits = MSG_ReadByte();
@@ -756,9 +815,22 @@ void CLFTE_ReadDelta(unsigned int entnum, entity_state_t *news, entity_state_t *
 		if (predbits & UFP_MOVETYPE)
 			news->u.q1.pmovetype = MSG_ReadByte();
 		if (predbits & UFP_VELOCITYXY)
-		{
-			news->u.q1.velocity[0] = MSG_ReadShort();
-			news->u.q1.velocity[1] = MSG_ReadShort();
+		{	/*FTESurf: must mirror SV_WriteEntityState's width exactly*/
+			if (cls.fteprotocolextensions2 & PEXT2_EXACTVELOCITY)
+			{
+				news->u.q1.exactvelocity[0] = MSG_ReadFloat();
+				news->u.q1.exactvelocity[1] = MSG_ReadFloat();
+			}
+			else if (cls.fteprotocolextensions2 & PEXT2_BIGVELOCITY)
+			{
+				news->u.q1.velocity[0] = MSG_ReadLong();
+				news->u.q1.velocity[1] = MSG_ReadLong();
+			}
+			else
+			{
+				news->u.q1.velocity[0] = MSG_ReadShort();
+				news->u.q1.velocity[1] = MSG_ReadShort();
+			}
 		}
 		else
 		{
@@ -766,9 +838,28 @@ void CLFTE_ReadDelta(unsigned int entnum, entity_state_t *news, entity_state_t *
 			news->u.q1.velocity[1] = 0;
 		}
 		if (predbits & UFP_VELOCITYZ)
-			news->u.q1.velocity[2] = MSG_ReadShort();
+		{
+			if (cls.fteprotocolextensions2 & PEXT2_EXACTVELOCITY)
+				news->u.q1.exactvelocity[2] = MSG_ReadFloat();
+			else if (cls.fteprotocolextensions2 & PEXT2_BIGVELOCITY)
+				news->u.q1.velocity[2] = MSG_ReadLong();
+			else
+				news->u.q1.velocity[2] = MSG_ReadShort();
+		}
 		else
 			news->u.q1.velocity[2] = 0;
+		if (cls.fteprotocolextensions2 & PEXT2_EXACTVELOCITY)
+		{	//P2970: the 1/8 field follows, for whatever still reads it
+			int k;
+			for (k = 0; k < 3; k++)
+			{
+				if (!isfinite(news->u.q1.exactvelocity[k]))
+					news->u.q1.exactvelocity[k] = 0;
+				news->u.q1.velocity[k] = (int)bound(-1073741824.0f, news->u.q1.exactvelocity[k] * 8, 1073741824.0f);
+			}
+		}
+		else
+			VectorScale(news->u.q1.velocity, 1/8.0f, news->u.q1.exactvelocity);
 		if (predbits & UFP_MSEC)
 			news->u.q1.msec = MSG_ReadByte();
 		else
@@ -913,9 +1004,46 @@ void CLFTE_ReadDelta(unsigned int entnum, entity_state_t *news, entity_state_t *
 			news->basebone = 0;
 			news->baseframe = 0;
 		}
+		//nettest Patch 125: HL bone controllers.  The server only ever sets 0x20
+		//for a client that negotiated PEXT2_BONECONTROLS, so an old client still
+		//reaches the Host_EndGame below exactly as before - which is what keeps
+		//old demos replayable.
+		if (fl & 0x20)
+		{
+			news->bonecontrol[0] = MSG_ReadShort();
+			news->bonecontrol[1] = MSG_ReadShort();
+			news->bonecontrol[2] = MSG_ReadShort();
+			news->bonecontrol[3] = MSG_ReadShort();
+			news->bonecontrol[4] = MSG_ReadShort();
+		}
+		else
+		{
+			news->bonecontrol[0] = news->bonecontrol[1] = news->bonecontrol[2] =
+			news->bonecontrol[3] = news->bonecontrol[4] = 0;
+		}
+
+		//nettest Patch 131: the HL bodygroup.  Absent means zero, matching the
+		//writer, which only sets the bit for a non-zero value - so a barney who
+		//holsters his gun again is one byte cheaper than one who keeps it out.
+		if (fl & 0x10)
+			news->bodygroup = MSG_ReadByte();
+		else
+			news->bodygroup = 0;
+
+		//nettest Patch 155: the playback rate, biased so that absent == 0 ==
+		//normal speed.  The writer only sets the bit for a non-zero biased
+		//value, so an entity that stops reversing costs two bytes once and then
+		//nothing.
+		if (fl & 0x08)
+			news->animrate = MSG_ReadShort();
+		else
+			news->animrate = 0;
 
 		//fixme: basebone, baseframe, etc.
-		if (fl & 0x3f)
+		//0x07, not 0x0f: 0x08 is the playback-rate bit above, as 0x10 is the
+		//bodygroup's.  Leaving a newly used bit in this mask would make the new
+		//extension end the game on its first use.
+		if (fl & 0x07)
 			Host_EndGame("unsupported entity delta info\n");
 	}
 	else if (news->bonecount)
@@ -1017,6 +1145,27 @@ void CLFTE_ReadDelta(unsigned int entnum, entity_state_t *news, entity_state_t *
 	{
 		Host_EndGame("ent update bit %#x\n", UF_UNUSED1);
 	}
+
+	//FTESurf Patch 270.  Counted at the END of the function on purpose:
+	//news->modelindex is not final until UF_MODEL has been parsed above, so
+	//incrementing next to the cl_shownet line at the top would attribute every
+	//update to the entity's PREVIOUS model -- and a lobby avatar changes model
+	//on every duck (sv_lobby.qc, Lobby_AvatarPose), so the whole duck swap
+	//would land in the wrong bucket.
+	//
+	//newp is NULL only when CLFTE_ParseBaseline (just below) borrows this
+	//function to read a spawn baseline.  A baseline is not a received update
+	//and counting it would put a spike on every map load.
+	if (newp && news->modelindex < MAX_PRECACHE_MODELS)
+		cl_deltacount[news->modelindex]++;
+	if (newp && entnum <= MAX_CLIENTS)
+	{
+		unsigned int seat, slot = cls.netchan.incoming_sequence & UPDATE_MASK;
+		for (seat = 0; seat < cl.splitclients; seat++)
+			if (cl_pred_delta[slot][seat].entnum == (int)entnum)
+				cl_pred_delta[slot][seat].mask = 4 | ((bits & UF_ORIGINXY) ? 1 : 0) |
+					((bits & UF_ORIGINZ) ? 2 : 0) | ((bits & UF_RESET) ? 8 : 0);
+	}
 }
 
 void CLFTE_ParseBaseline(entity_state_t *es, qboolean numberisimportant)
@@ -1044,6 +1193,7 @@ void CLFTE_ParseEntities(void)
 	qboolean	isvalid = false;
 	qboolean removeflag;
 	int inputframe = cls.netchan.incoming_sequence;
+	unsigned int seat;
 #if defined(QUAKESTATS) || defined(NQPROT)
 	int i;
 #endif
@@ -1105,6 +1255,12 @@ void CLFTE_ParseEntities(void)
 	cl.inframes[newpacket].invalid = true;
 	cl.inframes[newpacket].receivedtime = realtime;
 	cl.inframes[newpacket].frameid = cls.netchan.incoming_sequence;
+	for (seat = 0; seat < cl.splitclients; seat++)
+	{
+		cl_pred_delta[newpacket][seat].frame = cls.netchan.incoming_sequence;
+		cl_pred_delta[newpacket][seat].entnum = cl.playerview[seat].playernum + 1;
+		cl_pred_delta[newpacket][seat].mask = 0;	//no local entity delta in this snapshot yet
+	}
 
 #ifdef QUAKESTATS
 	for (i = 0; i < cl.splitclients; i++)
@@ -2338,7 +2494,7 @@ void CL_RotateAroundTag(entity_t *ent, int entnum, int parenttagent, int parentt
 			model = cl.model_precache[ps->modelindex];
 		else
 			model = NULL;
-		if (model && model->type == mod_alias)
+		if (model && model->type == mod_alias && !(model->engineflags & MDLF_SOURCEPITCH))	//FTESurf Patch 1027
 			AngleVectorsMesh(ang, axis[0], axis[1], axis[2]);
 		else
 			AngleVectors(ang, axis[0], axis[1], axis[2]);
@@ -2357,7 +2513,7 @@ void CL_RotateAroundTag(entity_t *ent, int entnum, int parenttagent, int parentt
 		parent[10] = axis[2][2];
 		parent[11] = org[2];
 
-		CL_LerpNetFrameState(&fstate, &cl.lerpents[parenttagent]);
+		CL_LerpNetFrameState(&fstate, &cl.lerpents[parenttagent], model);	//nettest Patch 155: parent's model, resolved just above
 
 		/*inherit certain properties from the parent entity*/
 		if (ps->dpflags & RENDER_VIEWMODEL)
@@ -2391,11 +2547,14 @@ void CL_RotateAroundTag(entity_t *ent, int entnum, int parenttagent, int parentt
 			}
 			model = cl.model_precache[cl.inframes[parsecountmod].playerstate[parenttagent-1].modelindex];
 
-			CL_LerpNetFrameState(&fstate, &cl.lerpplayers[parenttagent-1]);
+			CL_LerpNetFrameState(&fstate, &cl.lerpplayers[parenttagent-1], model);	//nettest Patch 155
 		}
 		else
 		{
-			CL_LerpNetFrameState(&fstate, &cl.lerpents[parenttagent]);
+			//nettest Patch 155: NULL - this branch has no parent model at all
+			//(it sets model = 0 immediately below).  A reversed sequence on such
+			//a parent pins to its first pose; see the note on the function.
+			CL_LerpNetFrameState(&fstate, &cl.lerpents[parenttagent], NULL);
 			model = 0;
 		}
 	}
@@ -2814,6 +2973,180 @@ void CLQ1_DrawLine(shader_t *shader, vec3_t v1, vec3_t v2, float r, float g, flo
 	t->numvert += 2;
 	t->numidx = cl_numstrisidx - t->firstidx;
 	cl_numstrisvert += 2;
+}
+/*
+FTESurf Patch 331 -- the triangle half of the hull visualiser.
+
+CLQ1_DrawLine's sibling for FACES: one trifan per convex winding, batched
+exactly like the lines but without BEF_LINES, so the same scenetris path
+rasterises it as geometry.  The shader is expected to be an ordered-dither
+program (scripts/hover.shader -> glsl/ftesurf_ditherfill.glsl): the alpha
+argument is the dither COVERAGE, not a blend factor, which is what lets forty
+overlapping faces of one hull stipple over each other without a single sort
+decision.  Vertices carry the colour and the coverage because rgbgen vertex
+plus the default ALPHA_GEN_VERTEX put both in v_colour, which is all the
+program reads.
+
+n<3 is the caller's degeneracy answer (a supporting bevel plane has no face of
+its own) and is re-tested here so the helper is safe on its own.
+*/
+void CLQ1_DrawPolyFan(shader_t *shader, vecV_t *verts, int n, float r, float g, float b, float a)
+{
+	scenetris_t *t;
+	int flags = BEF_NODLIGHT|BEF_NOSHADOWS;
+	int i, idx;
+
+	if (!shader || n < 3)
+		return;
+
+	if (cl_numstris && cl_stris[cl_numstris-1].shader == shader && cl_stris[cl_numstris-1].flags == flags
+		&& cl_stris[cl_numstris-1].numvert + n <= MAX_INDICIES)
+		t = &cl_stris[cl_numstris-1];
+	else
+	{
+		if (cl_numstris == cl_maxstris)
+		{
+			cl_maxstris += 8;
+			cl_stris = BZ_Realloc(cl_stris, sizeof(*cl_stris)*cl_maxstris);
+		}
+		t = &cl_stris[cl_numstris++];
+		t->shader = shader;
+		t->numidx = 0;
+		t->numvert = 0;
+		t->firstidx = cl_numstrisidx;
+		t->firstvert = cl_numstrisvert;
+		t->flags = flags;
+	}
+	if (cl_numstrisvert + n > cl_maxstrisvert)
+		cl_stris_ExpandVerts(cl_numstrisvert + n);
+	if (cl_maxstrisidx < cl_numstrisidx+3*(n-2))
+	{
+		cl_maxstrisidx = cl_numstrisidx+3*(n-2);
+		cl_strisidx = BZ_Realloc(cl_strisidx, sizeof(*cl_strisidx)*cl_maxstrisidx);
+	}
+
+	for (i = 0; i < n; i++)
+	{
+		VectorCopy(verts[i], cl_strisvertv[cl_numstrisvert+i]);
+		cl_strisvertt[cl_numstrisvert+i][0] = 0;
+		cl_strisvertt[cl_numstrisvert+i][1] = 0;
+		cl_strisvertc[cl_numstrisvert+i][0] = r;
+		cl_strisvertc[cl_numstrisvert+i][1] = g;
+		cl_strisvertc[cl_numstrisvert+i][2] = b;
+		cl_strisvertc[cl_numstrisvert+i][3] = a;
+	}
+	for (i = 1; i+1 < n; i++)
+	{
+		idx = cl_numstrisvert - t->firstvert;
+		cl_strisidx[cl_numstrisidx++] = idx+0;
+		cl_strisidx[cl_numstrisidx++] = idx+i;
+		cl_strisidx[cl_numstrisidx++] = idx+i+1;
+	}
+
+	t->numvert += n;
+	t->numidx = cl_numstrisidx - t->firstidx;
+	cl_numstrisvert += n;
+}
+/*FTESurf Patch 1201: a winding's outline, one closed loop of lines (n verts, 2n indices).
+  Each vertex is pulled 1/512 of the way to the eye: the same pixels at a nearer depth, so an
+  edge lying on a drawn face does not z-fight it.  polygonoffset reaches filled polygons only
+  (gl_backend.c enables GL_POLYGON_OFFSET_FILL), never a GL_LINES batch.*/
+void CLQ1_DrawPolyEdges(shader_t *shader, vecV_t *verts, int n, float r, float g, float b, float a)
+{
+	scenetris_t *t;
+	int flags = BEF_NODLIGHT|BEF_NOSHADOWS|BEF_LINES;
+	int i, idx;
+	vec3_t d;
+
+	if (!shader || n < 2)
+		return;
+
+	if (cl_numstris && cl_stris[cl_numstris-1].shader == shader && cl_stris[cl_numstris-1].flags == flags
+		&& cl_stris[cl_numstris-1].numvert + n <= MAX_INDICIES)
+		t = &cl_stris[cl_numstris-1];
+	else
+	{
+		if (cl_numstris == cl_maxstris)
+		{
+			cl_maxstris += 8;
+			cl_stris = BZ_Realloc(cl_stris, sizeof(*cl_stris)*cl_maxstris);
+		}
+		t = &cl_stris[cl_numstris++];
+		t->shader = shader;
+		t->numidx = 0;
+		t->numvert = 0;
+		t->firstidx = cl_numstrisidx;
+		t->firstvert = cl_numstrisvert;
+		t->flags = flags;
+	}
+	if (cl_numstrisvert + n > cl_maxstrisvert)
+		cl_stris_ExpandVerts(cl_numstrisvert + n);
+	if (cl_maxstrisidx < cl_numstrisidx+2*n)
+	{
+		cl_maxstrisidx = cl_numstrisidx+2*n;
+		cl_strisidx = BZ_Realloc(cl_strisidx, sizeof(*cl_strisidx)*cl_maxstrisidx);
+	}
+
+	for (i = 0; i < n; i++)
+	{
+		VectorSubtract(r_refdef.vieworg, verts[i], d);
+		VectorMA(verts[i], 1.0f/512, d, cl_strisvertv[cl_numstrisvert+i]);
+		cl_strisvertt[cl_numstrisvert+i][0] = 0;
+		cl_strisvertt[cl_numstrisvert+i][1] = 0;
+		cl_strisvertc[cl_numstrisvert+i][0] = r;
+		cl_strisvertc[cl_numstrisvert+i][1] = g;
+		cl_strisvertc[cl_numstrisvert+i][2] = b;
+		cl_strisvertc[cl_numstrisvert+i][3] = a;
+	}
+	idx = cl_numstrisvert - t->firstvert;
+	for (i = 0; i < n; i++)
+	{
+		cl_strisidx[cl_numstrisidx++] = idx+i;
+		cl_strisidx[cl_numstrisidx++] = idx+(i+1)%n;
+	}
+
+	t->numvert += n;
+	t->numidx = cl_numstrisidx - t->firstidx;
+	cl_numstrisvert += n;
+}
+
+/*FTESurf Patch 1201: how surf_view and ent_view draw brush faces.  Bit 1: translucent planes
+  instead of Patch 331's ordered dither (the coverage becomes the opacity).  Bit 0: every face
+  edged too; ent_view's hover and clip hulls were always edged, so it adds the in-view set's.*/
+cvar_t surf_view_style = CVARFD("surf_view_style", "1", CVAR_ARCHIVE, "How surf_view and ent_view draw surfaces. 0 dotted fill, 1 dotted fill with edges, 2 see-through planes, 3 see-through planes with edges.");
+#define OVERLAY_EDGES(s)	((s) & 1)
+#define OVERLAY_BLEND(s)	((s) & 2)
+static const char *CLQ1_OverlayStyleName (int style)
+{
+	static const char *names[4] = {"dither", "dither + edges", "translucent", "translucent + edges"};
+	return names[style & 3];
+}
+//a blended plane, no depth write.  `sort additive`: after BLEND, so glass or water behind a plane
+//cannot paint over it; polygonoffset alone makes it a DECAL (Shader_Finish), drawn before them.
+static shader_t *CLQ1_OverlayBlend (const char *name, qboolean twosided)
+{
+	return R_RegisterShader(name, SUF_NONE, twosided ?
+		"{\n"
+			"polygonoffset\n"
+			"sort additive\n"
+			"cull disable\n"
+			"{\n"
+				"map $whiteimage\n"
+				"rgbgen vertex\n"
+				"alphagen vertex\n"
+				"blendfunc blend\n"
+			"}\n"
+		"}\n" :
+		"{\n"
+			"polygonoffset\n"
+			"sort additive\n"
+			"{\n"
+				"map $whiteimage\n"
+				"rgbgen vertex\n"
+				"alphagen vertex\n"
+				"blendfunc blend\n"
+			"}\n"
+		"}\n");
 }
 void CLQ1_AddSpriteQuad(shader_t *shader, vec3_t mid, float radius)
 {
@@ -3406,7 +3739,11 @@ void CLQ1_AddVisibleHulls(void)
 		//nettest Patch 64: these are SOLID_PHYSICS_TRIMESH/BOX (alias) props — build the viz
 		//basis with r_meshpitch (AngleVectorsMesh) like the collision + render, so the debug
 		//lines land on the actual collision surface when the prop is pitched/rolled.
-		AngleVectorsMesh(e->v->angles, axis[0], axis[1], axis[2]);
+		//FTESurf Patch 1027: a Source model is drawn, and pmove collides it, with Source's pitch.
+		if (mod->engineflags & MDLF_SOURCEPITCH)
+			AngleVectors(e->v->angles, axis[0], axis[1], axis[2]);
+		else
+			AngleVectorsMesh(e->v->angles, axis[0], axis[1], axis[2]);
 		VectorNegate(axis[1], axis[1]);
 
 		if (showdecomp && mod->numhulls > 0)
@@ -3473,6 +3810,1145 @@ void CLQ1_AddVisibleHulls(void)
 	}
 }
 
+/*
+==================================================
+r_showbrushes				FTESurf Patch 319
+
+Draw WORLD BRUSH collision hulls as wireframe.
+
+Why this had to exist.  The surf_boreas invisible wall is a worldspawn PLAYERCLIP
+brush textured nodraw, and VBSP strips nodraw faces out of the face lump
+altogether -- the brush has no surface, no texture and no renderable geometry of
+any kind.  "Turning on tool brushes shows me nothing" is therefore the correct
+result, not a missing setting: there is nothing there to show.  The only surviving
+description of the shape is the collision hull, so the only way to see it is to
+draw that.
+
+Two modes, and the difference between them is the whole point:
+  1  the BRUSH, as it sits in the map.  What the mapper built.
+  2  the SWEPT hull -- every plane pushed out by the player box's support in that
+     direction, which is exactly what BIH_ClipBoxToBrush's `boxdist` macro does.
+     This is the surface your ORIGIN is stopped by, so it hangs below the brush by
+     the hull height and out by 16 in x/y, and looks wrong until you remember the
+     origin is at your feet.  Mode 2 is what makes Patch 318 visible: without the
+     edge bevels the swept hull bulges past the true Minkowski sum along every
+     slanted edge (13.93 units on boreas brush 170), and toggling hl2_brushbevels
+     on a fresh map load visibly shrinks it.
+
+A bevel plane contributes a degenerate winding in mode 1 -- it supports the hull
+along an edge, so it has no face of its own -- which is why mode 1 looks identical
+with bevels on and off.  That is correct and is the reason mode 2 exists.
+==================================================
+*/
+cvar_t r_showbrushes			= CVARFD("r_showbrushes", "0", 0, "Show invisible collision shapes as wireframe. 1 as built, 2 the shape your player box actually hits. Orange is player clip, green solid, blue other.");
+cvar_t r_showbrushes_dist		= CVARFD("r_showbrushes_dist", "768", 0, "r_showbrushes: only draw brushes within this many units of the view. A whole map's brush hulls will overflow the line buffer and then nothing draws at all.");
+cvar_t r_showbrushes_mask		= CVARFD("r_showbrushes_mask", "0", 0, "r_showbrushes: if non-zero, only draw brushes whose contents share a bit with this mask. 65536 (0x10000) is PLAYERCLIP alone, which is usually what you want -- 0 draws every solid brush near you and is unreadable indoors.");
+cvar_t r_showbrushes_fill		= CVARFD("r_showbrushes_fill", "0.25", 0, "Fill r_showbrushes shapes with a dotted shade so they look solid. From 0 (wireframe only) to 1 (densest).");
+
+#if defined(Q2BSPS) || defined(Q3BSPS)
+struct brushviz_s
+{
+	shader_t	*shader;
+	unsigned int mask;
+	int			expand;		//mode 2: offset each plane by the player box support
+	vec3_t		hullmins, hullmaxs;
+	int			brushes, faces;
+	/*FTESurf Patch 331: the dither FILL under the wireframe.  NULL = lines only,
+	  the Patch 319 picture exactly.  When set, every face winding also goes out
+	  as a triangle fan through an ordered-dither program, and fillalpha is the
+	  dither COVERAGE (a bayer threshold fraction), not a blend factor.*/
+	shader_t	*fill;
+	float		fillalpha;
+	int		nolines;	//Patch 331 addendum: fill-only pass (the in-view set)
+	qboolean teleport;	//P693: CSQC's entity classname, not brush contents
+	qboolean usecolour;	//FTESurf Patch 2325: r_wireframe_clips/_triggers draw in their own colour
+	vec3_t colour;
+	qboolean transform;
+	vec3_t origin, axis[3];
+};
+static void CLQ1_DrawOneBrush (void *ctx, const q2cbrush_t *brush)
+{
+	struct brushviz_s *v = ctx;
+	vec4_t	planes[512];
+	vecV_t	verts[64];
+	int		i, j;
+	size_t	n;
+	float	r, g, b;
+
+	if (v->mask && !(brush->contents & v->mask))
+		return;
+	if (brush->numsides < 4 || brush->numsides > countof(planes))
+		return;
+
+	for (i = 0; i < brush->numsides; i++)
+	{
+		VectorCopy(brush->brushside[i].plane->normal, planes[i]);
+		planes[i][3] = brush->brushside[i].plane->dist;
+		if (v->expand)
+		{	/*the same offset BIH_ClipBoxToBrush's boxdist macro applies: the box's
+			  support in -normal, i.e. the corner that touches this plane first. */
+			vec3_t ofs;
+			for (j = 0; j < 3; j++)
+				ofs[j] = (planes[i][j] < 0) ? v->hullmaxs[j] : v->hullmins[j];
+			planes[i][3] -= DotProduct(ofs, planes[i]);
+		}
+	}
+
+	if (v->usecolour)							{r=v->colour[0]; g=v->colour[1]; b=v->colour[2];}	//FTESurf Patch 2325
+	else if (v->teleport)						{r=1.0; g=0.12; b=0.12;}
+	else if (brush->contents & FTECONTENTS_PLAYERCLIP)	{r=1.0; g=0.35; b=0.10;}
+	else if (brush->contents & FTECONTENTS_SOLID)	{r=0.25; g=0.80; b=0.25;}
+	else											{r=0.40; g=0.55; b=1.00;}
+
+	for (i = 0; i < brush->numsides; i++)
+	{
+		n = Fragment_ClipPlaneToBrush(verts, countof(verts), planes, sizeof(planes[0]), brush->numsides, planes[i]);
+		if (n < 3)
+			continue;	/*a supporting bevel has no face of its own -- expected*/
+		if (v->transform)
+		{
+			for (j = 0; j < (int)n; j++)
+			{
+				vec3_t local;
+				VectorCopy(verts[j], local);
+				VectorCopy(v->origin, verts[j]);
+				VectorMA(verts[j], local[0], v->axis[0], verts[j]);
+				VectorMA(verts[j], local[1], v->axis[1], verts[j]);
+				VectorMA(verts[j], local[2], v->axis[2], verts[j]);
+			}
+		}
+		v->faces++;
+		if (!v->nolines)
+			CLQ1_DrawPolyEdges(v->shader, verts, (int)n, r, g, b, 1);	//P1201: was a DrawLine per edge
+		if (v->fill)
+			CLQ1_DrawPolyFan(v->fill, verts, (int)n, r, g, b, v->fillalpha);
+	}
+	v->brushes++;
+}
+#endif
+void CLQ1_AddVisibleBrushes(void)
+{
+#if defined(Q2BSPS) || defined(Q3BSPS)
+	static int lastshow = 0;
+	struct brushviz_s v;
+	vec3_t mins, maxs;
+	float d;
+	qboolean entclips;
+	cvar_t *active = Cvar_FindVar("ent_view_active");
+	cvar_t *clips = Cvar_FindVar("ent_view_clips");
+	cvar_t *dist = Cvar_FindVar("ent_view_dist");
+
+	// Separate from cheat debug settings: ent_view never rewrites r_showbrushes.
+	entclips = (!r_showbrushes.ival && active && active->ival && clips && clips->ival);
+	if ((!r_showbrushes.ival && !entclips) || !cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED)
+	{
+		lastshow = 0;
+		return;
+	}
+	if (R2D_Flush)
+		R2D_Flush();
+
+	memset(&v, 0, sizeof(v));
+	/*same shader as r_showhull: opaque lines with polygonoffset so they do not
+	  z-fight the surface they hug, rgbgen vertex for the per-contents colour. */
+	v.shader = R_RegisterShader("hullshader", SUF_NONE,
+		"{\n"
+			"polygonoffset\n"
+			"{\n"
+				"map $whiteimage\n"
+				"rgbgen vertex\n"
+			"}\n"
+		"}\n");
+	/*Patch 331: the dither fill.  Inline script like hullshader's own; the GLSL
+	  program it names lives in the gamedir (glsl/ftesurf_ditherfill.glsl), which
+	  is the half the mod can retune.*/
+	if (entclips && OVERLAY_BLEND(surf_view_style.ival))
+	{
+		v.fill = CLQ1_OverlayBlend("ftesurf_brushfill_blend", false);	//P1201; r_showbrushes keeps the dither
+		v.fillalpha = 0.25;
+	}
+	else if (entclips || r_showbrushes_fill.value > 0)
+	{
+		v.fill = R_RegisterShader("ftesurf_brushfill", SUF_NONE,
+			"{\n"
+				"polygonoffset\n"
+				"{\n"
+					"program ftesurf_ditherfill\n"
+					"map $whiteimage\n"
+					"rgbgen vertex\n"
+				"}\n"
+			"}\n");
+		v.fillalpha = entclips ? 0.25 : r_showbrushes_fill.value;
+	}
+	v.mask = entclips ? (FTECONTENTS_PLAYERCLIP|FTECONTENTS_MONSTERCLIP) : (unsigned int)r_showbrushes_mask.ival;
+	v.expand = (!entclips && r_showbrushes.ival == 2);
+	/*the player hull, so mode 2 draws the volume THIS player's origin is stopped
+	  by. The movement's defaults; a ducked or otherwise resized player differs, and
+	  that is honest -- the swept hull is per-hull, not a property of the brush. */
+	VectorSet(v.hullmins, -16, -16, 0);
+	VectorSet(v.hullmaxs,  16,  16, 62);
+
+	d = entclips ? ((dist && dist->value > 0) ? dist->value : 1024) : r_showbrushes_dist.value;
+	if (d <= 0)
+		d = 768;
+	VectorSet(mins, r_refdef.vieworg[0]-d, r_refdef.vieworg[1]-d, r_refdef.vieworg[2]-d);
+	VectorSet(maxs, r_refdef.vieworg[0]+d, r_refdef.vieworg[1]+d, r_refdef.vieworg[2]+d);
+
+	BIH_EnumBrushes(cl.worldmodel, mins, maxs, CLQ1_DrawOneBrush, &v);
+
+	/*one-shot readout on (re)enable: a blank screen should say WHY. "0 brushes"
+	  with a mask set is a mask problem; "0 faces" would be a winding problem. */
+	if ((entclips ? 3 : r_showbrushes.ival) != lastshow)
+	{
+		lastshow = entclips ? 3 : r_showbrushes.ival;
+		Con_Printf("r_showbrushes %i: %i brush(es), %i face(s) within %g units, mask 0x%x%s\n",
+			r_showbrushes.ival, v.brushes, v.faces, d, v.mask,
+			v.expand?" (SWEPT hull: offset by the 32x32x62 player box, so it hangs below the brush)":"");
+	}
+#endif
+}
+
+/*FTESurf Patch 2325 (Lex, 14 Dec: "r_wireframe separate colours for ... trigger and clip brushes"): neither has a face
+  the renderer draws (hl2_hidetools gives tool faces a nodraw shader, and world batches drop those), so they cannot ride
+  the wireframe pass. Their brushes can: clips from the world's BIH (PLAYERCLIP/MONSTERCLIP contents, as r_showbrushes
+  mask 0x30000), triggers from each trigger_* entity's own submodel BIH (its "*N" in the entity lump, posed by its keys,
+  as SurfView_Teleports does). Lines only, depth-tested (a see-through line from a scene-tri batch draws nothing:
+  Patch 331), within r_wireframe_tools_dist, in r_wireframe_colour_clips / _triggers. r_wireframe on its own shows them too.*/
+#if defined(Q2BSPS) || defined(Q3BSPS)
+#define WF_TRIGGERS_MAX 1024
+static struct
+{
+	model_t *world;
+	int count;
+	struct {model_t *mod; vec3_t origin, angles, mins, maxs;} t[WF_TRIGGERS_MAX];
+} wf_triggers;
+static void CLQ1_WireframeTriggerList(void)
+{
+	const char *data = Mod_GetEntitiesString(cl.worldmodel);
+	char key[256], value[1024], cn[128], mdl[64];
+	vec3_t org, ang;
+	model_t *mod;
+	wf_triggers.world = cl.worldmodel;
+	wf_triggers.count = 0;
+	while (data && (data = COM_ParseOut(data, key, sizeof(key))) && key[0] == '{')
+	{
+		*cn = *mdl = 0;
+		VectorClear(org);
+		VectorClear(ang);
+		while ((data = COM_ParseOut(data, key, sizeof(key))) && key[0] != '}')
+		{
+			if (!(data = COM_ParseOut(data, value, sizeof(value))))
+				break;
+			if (!strcmp(key, "classname"))
+				Q_strncpyz(cn, value, sizeof(cn));
+			else if (!strcmp(key, "model"))
+				Q_strncpyz(mdl, value, sizeof(mdl));
+			else if (!strcmp(key, "origin"))
+				sscanf(value, "%f %f %f", &org[0], &org[1], &org[2]);
+			else if (!strcmp(key, "angles"))
+				sscanf(value, "%f %f %f", &ang[0], &ang[1], &ang[2]);
+			else if (!strcmp(key, "angle"))
+				ang[1] = atof(value);
+		}
+		if (!data)
+			break;
+		if (strncmp(cn, "trigger_", 8) || mdl[0] != '*' || wf_triggers.count >= WF_TRIGGERS_MAX)
+			continue;
+		mod = Mod_ForName(Mod_FixName(mdl, cl.worldmodel->publicname), MLV_SILENT);
+		if (!mod || mod->loadstate != MLS_LOADED || !mod->cnodes)
+			continue;
+		wf_triggers.t[wf_triggers.count].mod = mod;
+		VectorCopy(org, wf_triggers.t[wf_triggers.count].origin);
+		VectorCopy(ang, wf_triggers.t[wf_triggers.count].angles);
+		VectorAdd(org, mod->mins, wf_triggers.t[wf_triggers.count].mins);	//angles ignored for the cull: a little generous
+		VectorAdd(org, mod->maxs, wf_triggers.t[wf_triggers.count].maxs);
+		if (ang[0] || ang[1] || ang[2])
+		{	//a rotated trigger: cull on the sphere that holds it
+			float rad = max(VectorLength(mod->mins), VectorLength(mod->maxs));
+			VectorSet(wf_triggers.t[wf_triggers.count].mins, org[0]-rad, org[1]-rad, org[2]-rad);
+			VectorSet(wf_triggers.t[wf_triggers.count].maxs, org[0]+rad, org[1]+rad, org[2]+rad);
+		}
+		wf_triggers.count++;
+	}
+}
+#endif
+void CLQ1_AddWireframeTools(void)
+{
+#if defined(Q2BSPS) || defined(Q3BSPS)
+	struct brushviz_s v;
+	vec3_t mins, maxs, fwd, right, up;
+	vec4_t colour;
+	float d;
+	int i, k, clips = R_WireframeMode(R_WF_CLIP), triggers = R_WireframeMode(R_WF_TRIGGER), cb = 0, tb = 0, tn = 0;
+	static int lastclips, lasttriggers;
+	if ((!clips && !triggers) || !cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED || !cl.worldmodel->cnodes)
+	{
+		lastclips = lasttriggers = 0;
+		return;
+	}
+	if (R2D_Flush)
+		R2D_Flush();
+	d = R_WireframeToolsDist();
+	VectorSet(mins, r_refdef.vieworg[0]-d, r_refdef.vieworg[1]-d, r_refdef.vieworg[2]-d);
+	VectorSet(maxs, r_refdef.vieworg[0]+d, r_refdef.vieworg[1]+d, r_refdef.vieworg[2]+d);
+	memset(&v, 0, sizeof(v));
+	v.shader = R_RegisterShader("hullshader", SUF_NONE,
+		"{\n"
+			"polygonoffset\n"
+			"{\n"
+				"map $whiteimage\n"
+				"rgbgen vertex\n"
+			"}\n"
+		"}\n");
+	v.usecolour = true;
+	if (clips)
+	{
+		R_WireframeColour(R_WF_CLIP, colour);
+		VectorCopy(colour, v.colour);
+		v.mask = FTECONTENTS_PLAYERCLIP|FTECONTENTS_MONSTERCLIP;
+		BIH_EnumBrushes(cl.worldmodel, mins, maxs, CLQ1_DrawOneBrush, &v);
+		cb = v.brushes;
+	}
+	if (triggers)
+	{
+		vec3_t all0 = {-131072, -131072, -131072}, all1 = {131072, 131072, 131072};
+		if (wf_triggers.world != cl.worldmodel)
+			CLQ1_WireframeTriggerList();
+		R_WireframeColour(R_WF_TRIGGER, colour);
+		VectorCopy(colour, v.colour);
+		v.mask = 0;
+		for (i = 0; i < wf_triggers.count; i++)
+		{
+			for (k = 0; k < 3; k++)
+				if (wf_triggers.t[i].maxs[k] < mins[k] || wf_triggers.t[i].mins[k] > maxs[k])
+					break;
+			if (k < 3)
+				continue;
+			v.transform = (wf_triggers.t[i].origin[0] || wf_triggers.t[i].origin[1] || wf_triggers.t[i].origin[2] ||
+				wf_triggers.t[i].angles[0] || wf_triggers.t[i].angles[1] || wf_triggers.t[i].angles[2]);
+			if (v.transform)
+			{
+				AngleVectors(wf_triggers.t[i].angles, fwd, right, up);
+				VectorCopy(wf_triggers.t[i].origin, v.origin);
+				VectorCopy(fwd, v.axis[0]);
+				VectorNegate(right, v.axis[1]);
+				VectorCopy(up, v.axis[2]);
+			}
+			BIH_EnumBrushes(wf_triggers.t[i].mod, all0, all1, CLQ1_DrawOneBrush, &v);
+			tn++;
+		}
+		tb = v.brushes - cb;
+	}
+	if (clips != lastclips || triggers != lasttriggers)
+	{	//one readout when turned on: a blank screen should say why
+		lastclips = clips;
+		lasttriggers = triggers;
+		Con_Printf("r_wireframe tools within %g units: %i clip brush(es); %i of %i trigger entities, %i brush(es)\n",
+			d, cb, tn, triggers ? wf_triggers.count : 0, tb);
+	}
+#endif
+}
+
+/*
+==================================================
+The hovered brush entity		FTESurf Patch 331
+
+The crosshair half of the inspector.  CSQC publishes the "*N" of whichever
+brush entity the probe trace is on this frame in the ent_hover_model cvar
+(empty when nothing is hovered or the overlay is off), and this draws THAT
+submodel's brushes -- exact faces, from its own BIH, not a bounding box --
+with the dither fill through ftesurf_enthover, whose nodepthtest + sort banner
+put the stipple OVER the walls that hide the trigger.  That is the whole
+reason it is a separate material from r_showbrushes' fill: a trigger's faces
+are inside geometry by construction, so a depth-tested fill of a trigger shows
+nothing at all.
+
+The wireframe edges come along for free from the same visitor, so the volume
+reads as faces AND edges, and the per-contents palette (orange PLAYERCLIP,
+green SOLID, blue other) is shared with r_showbrushes so one colour language
+covers both views.
+
+Distance and mask culls are deliberately absent: the hover is ONE submodel,
+chosen by the player's own aim, so the unreadable-everything case that
+r_showbrushes_dist exists for cannot arise.
+==================================================
+*/
+#if defined(Q2BSPS) || defined(Q3BSPS)
+static void CLQ1_EntViewPose(int idx, struct brushviz_s *v)
+{
+	cvar_t *cv = Cvar_FindVar("ent_view_poses");
+	const char *p = cv ? cv->string : "";
+	vec3_t origin, angles;
+	int id, used, c;
+	while (*p)
+	{
+		used = 0;
+		if (sscanf(p, "%d %f %f %f %f %f %f %n", &id, &origin[0], &origin[1], &origin[2],
+			&angles[0], &angles[1], &angles[2], &used) != 7 || !used)
+			return;
+		p += used;
+		if (id != idx) continue;
+		for (c = 0; c < 3; c++)
+		{
+			unsigned int obits, abits;
+			memcpy(&obits, &origin[c], sizeof(obits));
+			memcpy(&abits, &angles[c], sizeof(abits));
+			if ((obits & 0x7f800000u) == 0x7f800000u || (abits & 0x7f800000u) == 0x7f800000u) return;
+		}
+		VectorCopy(origin, v->origin);
+		AngleVectors(angles, v->axis[0], v->axis[1], v->axis[2]);
+		VectorNegate(v->axis[1], v->axis[1]);
+		v->transform = true;
+		return;
+	}
+}
+
+static qboolean CLQ1_EntViewTeleport(int idx)
+{
+	cvar_t *cv = Cvar_FindVar("ent_view_teleports");
+	const char *p = cv ? cv->string : "";
+	while (*p)
+	{
+		while (*p == ' ') p++;
+		if (!*p) break;
+		if (atoi(p) == idx) return true;
+		while (*p && *p != ' ') p++;
+	}
+	return false;
+}
+#endif
+
+void CLQ1_AddHoverBrushes(void)
+{
+#if defined(Q2BSPS) || defined(Q3BSPS)
+	static cvar_t *hm, *vm;
+	shader_t *fillsh, *linesh;	//Patch 883: not static -- a renderer restart frees every shader
+	struct brushviz_s v;
+	vec3_t mins, maxs;
+	model_t *mod;
+	const char *s;
+	char *end;
+	int idx, drawn;
+	int style = surf_view_style.ival & 3;	//Patch 1201
+
+	if (!hm)
+	{
+		hm = Cvar_FindVar("ent_hover_model");	//QC registercvar's these; absent until first use
+		vm = Cvar_FindVar("ent_view_models");
+	}
+	if (!cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED)
+		return;
+	if ((!vm || !*vm->string) && (!hm || !*hm->string))
+		return;
+
+	{
+		/*Same shape as ftesurf_brushfill -- polygonoffset, depth-tested, default
+		  sort -- because that is the shape MEASURABLY draws from a scenetris
+		  batch.  Two see-through attempts were tried and both rasterised
+		  nothing: sort banner (a 2D sort slot; the batch is never drawn in a 3D
+		  view) and nodepthtest (mean|on-off| over the floor region 1.1/255 with
+		  the census reporting 148 faces submitted).  What is lost is the
+		  through-walls view of a trigger buried in solid; what is kept is every
+		  face that bounds open space, which is what a trigger volume is made
+		  of, pushed toward the eye by the offset so a face flush with a wall
+		  still wins it.*/
+		if (OVERLAY_BLEND(style))
+			fillsh = CLQ1_OverlayBlend("ftesurf_enthover_blend", false);
+		else
+			fillsh = R_RegisterShader("ftesurf_enthover", SUF_NONE,
+				"{\n"
+					"polygonoffset\n"
+					"{\n"
+						"program ftesurf_ditherfill\n"
+						"map $whiteimage\n"
+						"rgbgen vertex\n"
+					"}\n"
+				"}\n");
+		linesh = R_RegisterShader("hullshader", SUF_NONE,
+			"{\n"
+				"polygonoffset\n"
+				"{\n"
+					"map $whiteimage\n"
+					"rgbgen vertex\n"
+				"}\n"
+			"}\n");
+	}
+
+	/*
+	  Patch 331 addendum -- THE IN-VIEW SET.  CSQC publishes the "*N" of every
+	  brush entity its box walk drew this frame (ent_view_models, capped at 48,
+	  empty when the overlay is off), and each one gets its exact faces dithered
+	  at 3/16 -- faint enough to see the world through, present enough to say
+	  "this volume is here, and this is its shape".  That is the answer to "I
+	  was expecting the trigger_ and like func_ladders to also be dither
+	  filled": the hover alone made the feature a spotlight, and an inspector
+	  that only lights what you already point at cannot help you FIND the next
+	  one.  No lines for these: 48 hulls of wireframe is the unreadable case,
+	  and the stipple alone reads as a volume.  (Patch 1201: unless
+	  surf_view_style asks for edges.)
+	*/
+	if (vm && *vm->string)
+	{
+		static int lastmodels = -2, lastfaces = -2, laststyle = -1;
+		int totfaces = 0;
+		s = vm->string;
+		drawn = 0;
+		while (*s && drawn < 64)
+		{
+			idx = (int)strtol(s, &end, 10);
+			if (end == s)
+				break;
+			s = end;
+			while (*s == ' ')
+				s++;
+			if (hm && *hm->string && idx == atoi(hm->string+1))
+				continue;	//the hover gets the brighter pass below, not two fills
+			/*RESOLVE "*N" THE WAY setmodel DOES: Mod_FixName rewrites it to the
+			  submodel's registered name ("*N:<worldname>", the name
+			  BeginSubmodelLoad gave it) and Mod_ForName finds the already-loaded
+			  model_t.  Two measured faults forced this route: cl.model_precache[N]
+			  is the Nth PRECACHE SLOT, not lump *N (the winding it produced sat
+			  ten thousand units from the view), and worldmodel->submodels[N] does
+			  not carry the plugin's brush array at all (segfault).  The submodel
+			  model_t is the one object that has the brushes, model-local, in a
+			  BIH of BIH_BRUSH leaves -- VBSP_BuildBIHSubmodel builds it at load.
+			  The box is the whole coordinate space on purpose: that BIH holds
+			  only this submodel's brushes, so the box is the question "which of
+			  your brushes", and the answer is all.*/
+			mod = Mod_ForName(Mod_FixName(va("*%i", idx), cl.worldmodel->publicname), MLV_WARN);
+			if (!mod || mod->loadstate != MLS_LOADED || !mod->cnodes)
+				continue;
+			memset(&v, 0, sizeof(v));
+			v.shader = linesh;
+			v.nolines = 1;
+			v.fill = fillsh;
+			v.fillalpha = 0.1875;	//3/16: present, but the world stays the picture
+			v.teleport = CLQ1_EntViewTeleport(idx);
+			CLQ1_EntViewPose(idx, &v);
+			VectorSet(mins, -131072, -131072, -131072);
+			VectorSet(maxs,  131072,  131072,  131072);
+			BIH_EnumBrushes(mod, mins, maxs, CLQ1_DrawOneBrush, &v);
+			totfaces += v.faces;
+			if (OVERLAY_EDGES(style))
+			{	//P1201: a second walk for the lines, so fill and line batches do not alternate per face
+				v.fill = NULL;
+				v.nolines = 0;
+				BIH_EnumBrushes(mod, mins, maxs, CLQ1_DrawOneBrush, &v);
+			}
+			drawn++;
+		}
+		/*one-shot readout on change, like r_showbrushes' own: a blank screen
+		  should say whether the list arrived empty or the walk found nothing.*/
+		if (drawn != lastmodels || totfaces != lastfaces || style != laststyle)
+		{
+			lastmodels = drawn;
+			lastfaces = totfaces;
+			laststyle = style;
+			Con_Printf("entview fill: %i model(s), %i face(s) in view, %s\n", drawn, totfaces, CLQ1_OverlayStyleName(style));
+		}
+	}
+
+	/*THE HOVER, brighter and edged: the one volume you are asking about.*/
+	if (!hm || !*hm->string || hm->string[0] != '*')
+		return;
+	idx = atoi(hm->string+1);
+	mod = Mod_ForName(Mod_FixName(va("*%i", idx), cl.worldmodel->publicname), MLV_WARN);
+	if (!mod || mod->loadstate != MLS_LOADED || !mod->cnodes)
+		return;
+
+	memset(&v, 0, sizeof(v));
+	v.shader = linesh;
+	v.fill = fillsh;
+	v.fillalpha = 0.375;	//6/16: the hover out-reads the in-view set
+	v.teleport = CLQ1_EntViewTeleport(idx);
+	CLQ1_EntViewPose(idx, &v);
+	VectorSet(mins, -131072, -131072, -131072);
+	VectorSet(maxs,  131072,  131072,  131072);
+	BIH_EnumBrushes(mod, mins, maxs, CLQ1_DrawOneBrush, &v);
+	{
+		static int lastidx = -1, lastfaces = -1, lastteleport = -1;
+		if (idx != lastidx || v.faces != lastfaces || v.teleport != lastteleport)
+		{
+			lastidx = idx; lastfaces = v.faces; lastteleport = v.teleport;
+			Con_Printf("entview hover: *%i teleport %i, %i brush(es), %i face(s), origin %g %g %g\n", idx, v.teleport, v.brushes, v.faces, v.origin[0], v.origin[1], v.origin[2]);
+		}
+	}
+#endif
+}
+
+/*
+==================================================
+surf_view					FTESurf Patch 776
+
+Red: every trigger_*teleport* volume (the resets).  Blue: faces you can surf, a
+clip brush's included.  Yellow: the other faces of brushes with no face drawn
+(clip, toolsinvisible).  Patch 818: a
+nodraw side of a drawn brush is nothing (P776 painted every ramp's back yellow),
+and ramps are no longer the teleports' red.  Read off COLLISION, not the drawn
+surfaces, because an invisible ramp has no surface and a drawn one can be
+non-solid.  The world and the lump's teleports are cut into windings once per
+map; solid brush entities move, so they are cut each frame from the packet
+entities the prediction collides with.  ENGINE_PATCHES.md, Patches 776 and 818.
+==================================================
+*/
+#define SURFVIEW_RAMP	0
+#define SURFVIEW_CLIP	1
+#define SURFVIEW_TELE	2
+#define SURFVIEW_WALL	0.1f	//the movement's ramp band (Patch 131): below this a face is a wall
+cvar_t surf_view_dist = CVARFD("surf_view_dist", "8192", 0, "How far from you, in units, surf_view draws surfaces.");
+cvar_t surf_view_fill = CVARFD("surf_view_fill", "0.25", 0, "How dense the surf_view dotted fill is, from 0 to 1, or how solid the planes are in see-through styles.");
+static qboolean surfview_on;
+
+#if defined(Q2BSPS) || defined(Q3BSPS)
+typedef struct
+{
+	unsigned int firstvert;
+	unsigned short numverts;
+	unsigned char kind;
+	vec3_t mid;
+	float rad;
+} surfviewface_t;		//world space, classified once
+typedef struct
+{
+	unsigned int firstvert;
+	unsigned short numverts;
+	qboolean clip;			//its brush has no face drawn
+	vec3_t normal;
+} surfviewlocal_t;		//a brush entity's, in its model's space: posed and classified per frame
+typedef struct
+{
+	model_t *mod;
+	unsigned int firstface, numfaces;
+} surfviewmodel_t;
+static struct
+{
+	model_t *world;			//what the caches were cut from
+	int servercount;
+	surfviewface_t *faces;
+	size_t numfaces, maxfaces;
+	vecV_t *verts;
+	size_t numverts, maxverts;
+	surfviewmodel_t *models;
+	size_t nummodels, maxmodels;
+	surfviewlocal_t *local;
+	size_t numlocal, maxlocal;
+	vecV_t *lverts;
+	size_t numlverts, maxlverts;
+	unsigned int count[3], teleports, props, propsnohull;
+	unsigned int skybits;	//the texinfo flags that mean sky on this map's format
+	double buildms;
+	qboolean reported;
+} surfview;
+struct surfviewcut_s
+{
+	qboolean teleport;		//every face red, whatever its slope
+	qboolean local;			//into the brush-entity cache, unposed and unclassified
+	qboolean transform;
+	vec3_t origin, axis[3];
+};
+
+static void *SurfView_Grow (void *p, size_t *max, size_t need, size_t elem, size_t first)
+{
+	if (need <= *max)
+		return p;
+	while (*max < need)
+		*max = *max ? *max*2 : first;
+	return BZ_Realloc(p, elem * *max);
+}
+
+static float SurfView_Standable (void)
+{
+	return (movevars.standablenormal > 0) ? movevars.standablenormal : 0.7f;	//as the movement has it
+}
+
+//a face you can surf, whatever brush it is on (a clip ramp is a ramp, as wrlines draws it),
+//else any other face of a clip brush, else -1
+static int SurfView_Kind (const vec3_t nrm, qboolean clip)
+{
+	if (nrm[2] >= SURFVIEW_WALL && nrm[2] < SurfView_Standable())
+		return SURFVIEW_RAMP;
+	return clip ? SURFVIEW_CLIP : -1;
+}
+
+static void SurfView_Colour (int kind, float *rgb)
+{
+	if (kind == SURFVIEW_CLIP)
+		VectorSet(rgb, 1.0, 0.85, 0.10);
+	else if (kind == SURFVIEW_TELE)
+		VectorSet(rgb, 1.0, 0.12, 0.12);	//ent_view's teleport red
+	else
+		VectorSet(rgb, 0.15, 0.45, 1.0);
+}
+
+static void SurfView_Pose (struct surfviewcut_s *c, const vec3_t origin, const vec3_t angles)
+{
+	c->transform = (origin[0] || origin[1] || origin[2] || angles[0] || angles[1] || angles[2]);
+	VectorCopy(origin, c->origin);
+	AngleVectors(angles, c->axis[0], c->axis[1], c->axis[2]);
+	VectorNegate(c->axis[1], c->axis[1]);	//as CLQ1_EntViewPose
+}
+static void SurfView_Rotate (const struct surfviewcut_s *c, const vec_t *in, vec_t *out)
+{
+	VectorScale(c->axis[0], in[0], out);
+	VectorMA(out, in[1], c->axis[1], out);
+	VectorMA(out, in[2], c->axis[2], out);
+}
+static void SurfView_Place (const struct surfviewcut_s *c, const vec_t *in, vec_t *out)
+{
+	SurfView_Rotate(c, in, out);
+	VectorAdd(out, c->origin, out);
+}
+
+static void SurfView_Cache (int kind, vecV_t *verts, int n)
+{
+	surfviewface_t *f;
+	vec3_t d;
+	float r;
+	int i;
+
+	surfview.faces = SurfView_Grow(surfview.faces, &surfview.maxfaces, surfview.numfaces+1, sizeof(*surfview.faces), 4096);
+	surfview.verts = SurfView_Grow(surfview.verts, &surfview.maxverts, surfview.numverts+n, sizeof(*surfview.verts), 16384);
+	f = &surfview.faces[surfview.numfaces++];
+	f->firstvert = surfview.numverts;
+	f->numverts = n;
+	f->kind = kind;
+	VectorClear(f->mid);
+	for (i = 0; i < n; i++)
+	{
+		VectorCopy(verts[i], surfview.verts[surfview.numverts+i]);
+		VectorAdd(f->mid, verts[i], f->mid);
+	}
+	VectorScale(f->mid, 1.0f/n, f->mid);
+	f->rad = 0;
+	for (i = 0; i < n; i++)
+	{
+		VectorSubtract(verts[i], f->mid, d);
+		r = VectorLength(d);
+		if (r > f->rad)
+			f->rad = r;
+	}
+	surfview.numverts += n;
+	surfview.count[kind]++;
+}
+
+//one face of a brush, in the brush's own space
+static void SurfView_Face (struct surfviewcut_s *c, vecV_t *verts, int n, const vec_t *normal, qboolean clip)
+{
+	surfviewlocal_t *l;
+	vec3_t nrm, p;
+	int i, kind;
+
+	if (c->local)
+	{
+		surfview.local = SurfView_Grow(surfview.local, &surfview.maxlocal, surfview.numlocal+1, sizeof(*surfview.local), 256);
+		surfview.lverts = SurfView_Grow(surfview.lverts, &surfview.maxlverts, surfview.numlverts+n, sizeof(*surfview.lverts), 2048);
+		l = &surfview.local[surfview.numlocal++];
+		l->firstvert = surfview.numlverts;
+		l->numverts = n;
+		l->clip = clip;
+		VectorCopy(normal, l->normal);
+		memcpy(&surfview.lverts[surfview.numlverts], verts, sizeof(*verts)*n);
+		surfview.numlverts += n;
+		return;
+	}
+	if (c->transform)
+	{
+		for (i = 0; i < n; i++)
+		{
+			VectorCopy(verts[i], p);
+			SurfView_Place(c, p, verts[i]);
+		}
+		SurfView_Rotate(c, normal, nrm);
+	}
+	else
+		VectorCopy(normal, nrm);
+	kind = c->teleport ? SURFVIEW_TELE : SurfView_Kind(nrm, clip);
+	if (kind >= 0)
+		SurfView_Cache(kind, verts, n);
+}
+
+static void SurfView_Brush (void *ctx, const q2cbrush_t *brush)
+{
+	struct surfviewcut_s *c = ctx;
+	vec4_t planes[512];
+	vecV_t verts[64];
+	int i;
+	size_t n;
+	unsigned int sflags;
+	qboolean clip;
+
+	if (!c->teleport && !(brush->contents & MASK_PLAYERSOLID))
+		return;
+	if (brush->numsides < 4 || brush->numsides > countof(planes))
+		return;
+	for (i = 0; i < brush->numsides; i++)
+	{
+		VectorCopy(brush->brushside[i].plane->normal, planes[i]);
+		planes[i][3] = brush->brushside[i].plane->dist;
+	}
+	//Clip is a brush with no face drawn, read off the faces: Source compiles textured
+	//grates and toolsinvisible to grate, which FTE loads as clip, so contents cannot tell a
+	//drawn grate from an invisible wall.  SURF_NODRAW is 0x80 and sky 0x4 in Q2, Q3 and
+	//Source; 0x2 is Source's 2D sky but Q2/Q3's slick.
+	clip = false;
+	if (!c->teleport)
+	{
+		for (i = 0; i < brush->numsides; i++)
+		{
+			n = Fragment_ClipPlaneToBrush(verts, countof(verts), planes, sizeof(planes[0]), brush->numsides, planes[i]);
+			if (n < 3)
+				continue;
+			sflags = brush->brushside[i].surface ? brush->brushside[i].surface->c.flags : 0;
+			if (!(sflags & 0x80) || (sflags & surfview.skybits))
+				break;
+		}
+		clip = (i == brush->numsides);
+	}
+
+	for (i = 0; i < brush->numsides; i++)
+	{
+		n = Fragment_ClipPlaneToBrush(verts, countof(verts), planes, sizeof(planes[0]), brush->numsides, planes[i]);
+		if (n < 3)
+			continue;	//a supporting bevel has no face of its own
+		SurfView_Face(c, verts, (int)n, planes[i], clip);
+	}
+}
+
+static void SurfView_Tri (void *ctx, const vec_t *a, const vec_t *b, const vec_t *t3, unsigned int contents)
+{
+	vec3_t e1, e2, nrm;
+	vecV_t verts[3];
+	float nz;
+
+	if (!(contents & MASK_PLAYERSOLID))
+		return;
+	VectorSubtract(a, b, e1);
+	VectorSubtract(t3, b, e2);
+	CrossProduct(e1, e2, nrm);	//BIH_ClipToTriangle's plane
+	if (VectorNormalize(nrm) <= 0)
+		return;
+	nz = fabs(nrm[2]);	//collided as a 4-unit slab, so either side carries you
+	if (nz < SURFVIEW_WALL || nz >= SurfView_Standable())
+		return;
+	VectorCopy(a, verts[0]);
+	VectorCopy(b, verts[1]);
+	VectorCopy(t3, verts[2]);
+	SurfView_Cache(SURFVIEW_RAMP, verts, 3);	//one winding: the shader does not cull
+}
+
+//every trigger_*teleport* in the lump, posed from its own keys as ent_view poses them
+static void SurfView_Teleports (void)
+{
+	const char *data = Mod_GetEntitiesString(cl.worldmodel);
+	char key[256], value[1024], cn[128], mdl[64];
+	vec3_t org, ang, mins, maxs;
+	struct surfviewcut_s c;
+	model_t *mod;
+
+	VectorSet(mins, -131072, -131072, -131072);
+	VectorSet(maxs,  131072,  131072,  131072);
+	while (data && (data = COM_ParseOut(data, key, sizeof(key))) && key[0] == '{')
+	{
+		*cn = *mdl = 0;
+		VectorClear(org);
+		VectorClear(ang);
+		while ((data = COM_ParseOut(data, key, sizeof(key))) && key[0] != '}')
+		{
+			if (!(data = COM_ParseOut(data, value, sizeof(value))))
+				break;
+			if (!strcmp(key, "classname"))
+				Q_strncpyz(cn, value, sizeof(cn));
+			else if (!strcmp(key, "model"))
+				Q_strncpyz(mdl, value, sizeof(mdl));
+			else if (!strcmp(key, "origin"))
+				sscanf(value, "%f %f %f", &org[0], &org[1], &org[2]);
+			else if (!strcmp(key, "angles"))
+				sscanf(value, "%f %f %f", &ang[0], &ang[1], &ang[2]);
+			else if (!strcmp(key, "angle"))
+				ang[1] = atof(value);
+		}
+		if (!data)
+			break;
+		if (strncmp(cn, "trigger_", 8) || !strstr(cn, "teleport") || mdl[0] != '*')
+			continue;
+		mod = Mod_ForName(Mod_FixName(mdl, cl.worldmodel->publicname), MLV_WARN);
+		if (!mod || mod->loadstate != MLS_LOADED || !mod->cnodes)
+			continue;
+		memset(&c, 0, sizeof(c));
+		c.teleport = true;
+		SurfView_Pose(&c, org, ang);
+		BIH_EnumBrushes(mod, mins, maxs, SurfView_Brush, &c);
+		surfview.teleports++;
+	}
+}
+
+static void SurfView_Build (void)
+{
+	struct bihenum_s en;
+	struct surfviewcut_s c;
+	vec3_t mins, maxs;
+	double t0 = Sys_DoubleTime();
+
+	surfview.world = cl.worldmodel;
+	surfview.servercount = cl.servercount;
+	surfview.numfaces = surfview.numverts = 0;
+	surfview.nummodels = surfview.numlocal = surfview.numlverts = 0;
+	memset(surfview.count, 0, sizeof(surfview.count));
+	surfview.teleports = 0;
+	surfview.reported = false;
+	surfview.skybits = (cl.worldmodel->fromgame == fg_quake2 || cl.worldmodel->fromgame == fg_quake3) ? 0x04 : 0x06;
+
+	memset(&c, 0, sizeof(c));
+	memset(&en, 0, sizeof(en));
+	en.ctx = &c;
+	en.brush = SurfView_Brush;
+	en.tri = SurfView_Tri;
+	VectorSet(mins, -131072, -131072, -131072);
+	VectorSet(maxs,  131072,  131072,  131072);
+	BIH_EnumCollision(cl.worldmodel, mins, maxs, &en);
+	surfview.props = en.props;
+	surfview.propsnohull = en.propsnohull;
+	SurfView_Teleports();
+	surfview.buildms = (Sys_DoubleTime() - t0) * 1000;
+}
+
+//a brush entity's faces, cut once per model; the caller poses them
+static const surfviewmodel_t *SurfView_Model (model_t *mod)
+{
+	struct surfviewcut_s c;
+	surfviewmodel_t *m;
+	vec3_t mins, maxs;
+	size_t i;
+
+	for (i = 0; i < surfview.nummodels; i++)
+		if (surfview.models[i].mod == mod)
+			return &surfview.models[i];
+	surfview.models = SurfView_Grow(surfview.models, &surfview.maxmodels, surfview.nummodels+1, sizeof(*surfview.models), 16);
+	m = &surfview.models[surfview.nummodels++];
+	m->mod = mod;
+	m->firstface = surfview.numlocal;
+	memset(&c, 0, sizeof(c));
+	c.local = true;
+	VectorSet(mins, -131072, -131072, -131072);
+	VectorSet(maxs,  131072,  131072,  131072);
+	BIH_EnumBrushes(mod, mins, maxs, SurfView_Brush, &c);
+	m->numfaces = surfview.numlocal - m->firstface;
+	return m;
+}
+#endif
+
+static void SurfView_f (void)
+{
+	surfview_on = (Cmd_Argc() > 1) ? !!atoi(Cmd_Argv(1)) : !surfview_on;
+#if defined(Q2BSPS) || defined(Q3BSPS)
+	surfview.reported = false;
+#endif
+	Con_Printf("surf_view %s\n", surfview_on ? "on: red = teleports, yellow = clip, blue = ramps" : "off");
+}
+
+void CLQ1_SurfViewInit (void)
+{
+	Cvar_Register (&surf_view_dist, "GL Renderer Options");	//renderer.c's GLRENDEREROPTIONS
+	Cvar_Register (&surf_view_fill, "GL Renderer Options");
+	Cvar_Register (&surf_view_style, "GL Renderer Options");	//Patch 1201
+	{ extern cvar_t cl_entleafmemo; Cvar_Register (&cl_entleafmemo, "GL Renderer Options"); }	//FTESurf Patch 1911
+	Cmd_AddCommand ("surf_view", SurfView_f);
+}
+
+#if defined(Q2BSPS) || defined(Q3BSPS)
+//Patch 1201: one pass over everything surf_view shows, as dither/translucent fill or as edges
+struct surfviewdraw_s
+{
+	shader_t *sh;
+	qboolean edges;
+	float coverage, dist, conecos, conesin;
+	vec3_t fwd;
+	unsigned int faces;
+};
+
+static void SurfView_Out (struct surfviewdraw_s *d, vecV_t *verts, int n, int kind)
+{
+	vec3_t rgb;
+	SurfView_Colour(kind, rgb);
+	if (d->edges)	//lighter than the fill, so an outline reads over its own colour
+		CLQ1_DrawPolyEdges(d->sh, verts, n, rgb[0]*0.6+0.4, rgb[1]*0.6+0.4, rgb[2]*0.6+0.4, 1);
+	else
+		CLQ1_DrawPolyFan(d->sh, verts, n, rgb[0], rgb[1], rgb[2], d->coverage);
+	d->faces++;
+}
+
+static void SurfView_Pass (struct surfviewdraw_s *dw)
+{
+	struct surfviewcut_s c;
+	const surfviewmodel_t *m;
+	const surfviewlocal_t *l;
+	surfviewface_t *f;
+	packet_entities_t *pak;
+	entity_state_t *state;
+	model_t *mod;
+	vecV_t placed[64];
+	vec_t *org, *ang;
+	vec3_t mid, rel, nrm;
+	float along, d, lim;
+	size_t i, j, k;
+	int kind;
+
+	for (i = 0; i < surfview.numfaces; i++)
+	{
+		f = &surfview.faces[i];
+		VectorSubtract(f->mid, r_refdef.vieworg, rel);
+		d = DotProduct(rel, rel);
+		lim = dw->dist + f->rad;
+		if (d > lim*lim)
+			continue;
+		d = sqrt(d);
+		along = DotProduct(rel, dw->fwd);
+		//the centre's distance outside the cone's surface, against the radius
+		if (sqrt((d > fabs(along)) ? d*d - along*along : 0)*dw->conecos - along*dw->conesin > f->rad + 32)
+			continue;
+		SurfView_Out(dw, &surfview.verts[f->firstvert], f->numverts, f->kind);
+	}
+
+	//the brush entities CL_SetSolidEntities hands the prediction, cut once and posed here
+	pak = &cl.inframes[cl.validsequence&UPDATE_MASK].packet_entities;
+	for (i = 0; i < (size_t)pak->num_entities; i++)
+	{
+		state = &pak->entities[i];
+		if (state->solidsize != ES_SOLID_BSP || state->modelindex <= 0 || state->modelindex >= MAX_PRECACHE_MODELS)
+			continue;
+		mod = cl.model_precache[state->modelindex];
+		if (!mod || mod == cl.worldmodel || mod->type != mod_brush || mod->loadstate != MLS_LOADED || !mod->cnodes)
+			continue;
+		//the interpolated pose the renderer draws, so a moving door's fill stays on it --
+		//when this frame's lerp holds the entity (view.c's nametags make the same test)
+		if (state->number < cl.maxlerpents && cl.lerpentssequence && cl.lerpents[state->number].sequence == cl.lerpentssequence)
+		{
+			org = cl.lerpents[state->number].origin;
+			ang = cl.lerpents[state->number].angles;
+		}
+		else
+		{
+			org = state->origin;
+			ang = state->angles;
+		}
+		VectorAdd(mod->mins, mod->maxs, mid);
+		VectorMA(org, 0.5, mid, mid);
+		VectorSubtract(mid, r_refdef.vieworg, rel);
+		if (VectorLength(rel) - mod->radius > dw->dist)
+			continue;
+		m = SurfView_Model(mod);
+		memset(&c, 0, sizeof(c));
+		SurfView_Pose(&c, org, ang);
+		for (j = 0; j < m->numfaces; j++)
+		{
+			l = &surfview.local[m->firstface + j];
+			if (c.transform)
+				SurfView_Rotate(&c, l->normal, nrm);
+			else
+				VectorCopy(l->normal, nrm);
+			kind = SurfView_Kind(nrm, l->clip);
+			if (kind < 0)
+				continue;
+			for (k = 0; k < l->numverts; k++)
+			{
+				if (c.transform)
+					SurfView_Place(&c, surfview.lverts[l->firstvert+k], placed[k]);
+				else
+					VectorCopy(surfview.lverts[l->firstvert+k], placed[k]);
+			}
+			SurfView_Out(dw, placed, l->numverts, kind);
+		}
+	}
+}
+#endif
+
+void CLQ1_AddSurfView (void)
+{
+#if defined(Q2BSPS) || defined(Q3BSPS)
+	static int laststyle = -1;
+	struct surfviewdraw_s dw;
+	vec3_t right, up;
+	float cone;
+	int style = surf_view_style.ival & 3;
+	unsigned int filled;
+
+	if (!surfview_on || !cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED)
+		return;
+	if (surfview.world != cl.worldmodel || surfview.servercount != cl.servercount)
+		SurfView_Build();
+	if (!surfview.reported)
+	{
+		Con_Printf("surf_view: %u ramp face(s), %u clip face(s), %u teleport(s) in %u face(s), cut in %.0f ms%s\n",
+			surfview.count[SURFVIEW_RAMP], surfview.count[SURFVIEW_CLIP], surfview.teleports, surfview.count[SURFVIEW_TELE],
+			surfview.buildms, cl.worldmodel->cnodes ? "" : " -- this map keeps no collision brushes to read");
+		if (surfview.propsnohull)
+			Con_Printf("surf_view: %u of %u static prop(s) have no hull pieces and are not shown\n", surfview.propsnohull, surfview.props);
+	}
+
+	if (R2D_Flush)
+		R2D_Flush();
+	memset(&dw, 0, sizeof(dw));
+	if (OVERLAY_BLEND(style))
+		dw.sh = CLQ1_OverlayBlend("ftesurf_surfview_blend", true);
+	else
+		dw.sh = R_RegisterShader("ftesurf_surfview", SUF_NONE,	//r_showbrushes' fill, two-sided
+			"{\n"
+				"polygonoffset\n"
+				"cull disable\n"
+				"{\n"
+					"program ftesurf_ditherfill\n"
+					"map $whiteimage\n"
+					"rgbgen vertex\n"
+				"}\n"
+			"}\n");
+	dw.dist = (surf_view_dist.value > 0) ? surf_view_dist.value : 8192;
+	dw.coverage = bound(0, surf_view_fill.value, 1);
+
+	/*The view cone through the screen's corners, not R_CullSphere: by now r_refdef.frustum
+	  is whichever view rendered last, and on a map with a 3D sky or a portal that is not this
+	  one (measured: 85992 of 86076 faces culled looking over surf_boreas).  CSQC's clearscene
+	  zeroes fov_x/fov_y until renderscene, so they are rebuilt from afov: applied to the
+	  screen's MINOR pixel axis, which bounds every scr_fov_mode from above.*/
+	AngleVectors(r_refdef.viewangles, dw.fwd, right, up);
+	if (r_refdef.fov_x > 0 && r_refdef.fov_y > 0)
+		cone = atan(sqrt(pow(tan(r_refdef.fov_x*(M_PI/360)), 2) + pow(tan(r_refdef.fov_y*(M_PI/360)), 2)));
+	else
+	{
+		float w = max(vid.pixelwidth, 1), h = max(vid.pixelheight, 1);
+		float ratio = (w > h) ? w/h : h/w;
+		float afov = (r_refdef.afov > 0) ? r_refdef.afov : scr_fov.value;
+		cone = atan(tan(bound(1, afov, 170)*(M_PI/360)) * sqrt(1 + ratio*ratio));
+	}
+	if (!(cone > 0) || cone > 1.56)
+		cone = 1.56;	//just short of pi/2: past it the test would cull nothing anyway
+	dw.conecos = cos(cone);
+	dw.conesin = sin(cone);
+
+	SurfView_Pass(&dw);
+	filled = dw.faces;
+	dw.faces = 0;
+	if (OVERLAY_EDGES(style))
+	{	//after the fill, so its batches and the lines' do not alternate per face
+		dw.edges = true;
+		dw.sh = R_RegisterShader("hullshader", SUF_NONE,
+			"{\n"
+				"polygonoffset\n"
+				"{\n"
+					"map $whiteimage\n"
+					"rgbgen vertex\n"
+				"}\n"
+			"}\n");
+		SurfView_Pass(&dw);
+	}
+	if (!surfview.reported || style != laststyle)
+	{
+		Con_Printf("surf_view: %s, %u face(s) filled and %u edged this frame\n", CLQ1_OverlayStyleName(style), filled, dw.faces);
+		surfview.reported = true;
+		laststyle = style;
+	}
+#endif
+}
+
 extern cvar_t r_decal_lightmap;	//nettest
 
 typedef struct
@@ -3488,7 +4964,14 @@ typedef struct
 	shader_t *shader;
 	unsigned int flags;
 	int curpage;	//lightmap page of ctx->t (-2 = none opened yet)
-	qboolean dolm;	//compute + carry lightmap st for this decal (Q1/HL world only)
+	qboolean dolm;	//compute + carry lightmap st for this decal (world has usable lightmaps)
+	//nettest: the texture range mapped across the footprint. (0,1),(0,1) is the identity and what
+	//every caller before this used implicitly. It exists because the projection frame is a fixed
+	//PROPER ROTATION -- axis[1]xaxis[2] is identically -axis[0] -- so a mirrored image is not
+	//reachable by any choice of up/side, and because a hardwired 0..1 cannot express a texture that
+	//repeats or that shows only a sub-rectangle of itself. Source's baked overlays need all three:
+	//6.3% are mirrored, 17.8% tile (median 13x) and 1.4% crop.
+	float srange[2], trange[2];
 } cl_adddecal_ctx_t;
 
 //nettest r_decal_lightmap helpers -------------------------------------------------
@@ -3515,24 +4998,40 @@ static qboolean DecalLM_Bary(const float a[2], const float b[2], const float c[2
 	*u = 1.0 - *v - *w;				//weight of a
 	return true;
 }
-//Interpolate the surface's final (atlased) lightmap st at point p.  The surface mesh is a
-//trifan (tris (0,k+1,k+2)).  Inside-test with eps; nearest-tri clamp fallback.
+//Interpolate the surface's final (atlased) lightmap st at point p.  Inside-test with eps;
+//nearest-tri clamp fallback.
+//nettest: this used to hardcode the trifan winding (tris (0,k+1,k+2)).  That is only the winding
+//Q1/Q2 polys are built with; a Source DISPLACEMENT is an indexed diamond-flipped quad grid that
+//sets mesh->istrifan = false (plugins/hl2/mod_vbsp.c:2376) while still carrying real lmst_array
+//data.  Fanning over such a mesh tests triangles that are not faces of the surface (for a 5x5 disp,
+//(v0,v4,v5) spans an entire grid row), so the point-in-tri test picks the wrong triangle and the
+//decal samples the wrong luxel.  It never read out of bounds — both arrays are numvertexes long —
+//so the symptom was silently wrong lighting, not a crash.  Walk mesh->indexes when it has them,
+//exactly as the CLIPPER already does (Fragment_Mesh, engine/common/q1bsp.c:481-491).
 static qboolean DecalLM_Interp(const mesh_t *sm, const vec3_t n, const vec3_t p, vec2_t out)
 {
-	int ax0, ax1, k, best=-1, bi0=0,bi1=0,bi2=0;
+	int ax0, ax1, k, numtris, best=-1, bi0=0,bi1=0,bi2=0;
 	float p2[2], bu=0,bv=0,bw=0, bestcl=1e30;
 	const float eps = 0.01;
+	qboolean fan;
 	if (!sm || sm->numvertexes < 3 || !sm->lmst_array[0] || !sm->xyz_array)
 		return false;
+	fan = sm->istrifan || !sm->indexes || sm->numindexes < 3;
+	numtris = fan ? sm->numvertexes-2 : sm->numindexes/3;
 	DecalLM_PickAxes(n, &ax0, &ax1);
 	p2[0]=p[ax0]; p2[1]=p[ax1];
-	for (k = 0; k+2 < sm->numvertexes; k++)
+	for (k = 0; k < numtris; k++)
 	{
-		int i0=0, i1=k+1, i2=k+2;
-		float a[2]={sm->xyz_array[i0][ax0], sm->xyz_array[i0][ax1]};
-		float b[2]={sm->xyz_array[i1][ax0], sm->xyz_array[i1][ax1]};
-		float c[2]={sm->xyz_array[i2][ax0], sm->xyz_array[i2][ax1]};
+		int i0 = fan?0:sm->indexes[k*3+0];
+		int i1 = fan?k+1:sm->indexes[k*3+1];
+		int i2 = fan?k+2:sm->indexes[k*3+2];
+		float a[2], b[2], c[2];
 		float u,v,w, cl;
+		if (i0 >= sm->numvertexes || i1 >= sm->numvertexes || i2 >= sm->numvertexes)
+			continue;	//defensive: a malformed index list must not read past the vertex arrays
+		a[0]=sm->xyz_array[i0][ax0]; a[1]=sm->xyz_array[i0][ax1];
+		b[0]=sm->xyz_array[i1][ax0]; b[1]=sm->xyz_array[i1][ax1];
+		c[0]=sm->xyz_array[i2][ax0]; c[1]=sm->xyz_array[i2][ax1];
 		if (!DecalLM_Bary(a,b,c,p2,&u,&v,&w)) continue;
 		if (u>=-eps&&v>=-eps&&w>=-eps && u<=1+eps&&v<=1+eps&&w<=1+eps)
 		{
@@ -3582,17 +5081,38 @@ static scenetris_t *CL_Decal_GetStrip(cl_adddecal_ctx_t *ctx, int page)
 	return t;
 }
 
+// Set up lazy strip allocation before any clipped fragment goes to CL_AddDecal_Callback.
+static void CL_Decal_InitStrips(cl_adddecal_ctx_t *ctx, shader_t *shader)
+{
+	ctx->t = NULL;
+	ctx->shader = shader;
+	ctx->flags = BEF_NODLIGHT|BEF_NOSHADOWS;
+	ctx->curpage = -2;
+	ctx->dolm = false;
+	ctx->srange[0] = ctx->trange[0] = 0;
+	ctx->srange[1] = ctx->trange[1] = 1;
+}
+
 //nettest: fill the decal projection ctx (axis/offset/scale + aspect footprint + lightmap gate) and
 //return the non-unit clip tangents + clipsize for Mod_ClipDecal. Shared by CL_AddDecal (transient) and
 //CL_ClipPersistDecal (persistent) so the projection/aspect/lightmap math lives in exactly one place.
 static void CL_Decal_SetupCtx(cl_adddecal_ctx_t *ctx, shader_t *shader, vec3_t origin, vec3_t up, vec3_t side,
-							  vec3_t rgbvalue, float alphavalue, float aspect,
+							  vec3_t rgbvalue, float alphavalue, float aspect, const float *texrange,
 							  vec3_t out_cliptan1, vec3_t out_cliptan2, float *out_clipsize)
 {
 	float l, s, radius, vradius, hradius, clipsize;
 
 	if (aspect <= 0)
 		aspect = 1;
+
+	//nettest: the texture range mapped across the footprint, as (s0,s1,t0,t1). NULL means the
+	//identity (0..1 on both axes), which is what every caller did implicitly before this existed.
+	CL_Decal_InitStrips(ctx, shader);
+	if (texrange)
+	{
+		ctx->srange[0] = texrange[0];	ctx->srange[1] = texrange[1];
+		ctx->trange[0] = texrange[2];	ctx->trange[1] = texrange[3];
+	}
 
 	VectorNegate(up, ctx->axis[0]);
 	VectorCopy(side, ctx->axis[2]);
@@ -3616,11 +5136,16 @@ static void CL_Decal_SetupCtx(cl_adddecal_ctx_t *ctx, shader_t *shader, vec3_t o
 	ctx->scale[1] = 1/hradius;
 	ctx->scale[0] = 2/vradius;
 
-	ctx->t = NULL;
-	ctx->shader = shader;
-	ctx->flags = BEF_NODLIGHT|BEF_NOSHADOWS;
-	ctx->curpage = -2;
-	ctx->dolm = r_decal_lightmap.ival && cl.worldmodel && (cl.worldmodel->fromgame == fg_quake || cl.worldmodel->fromgame == fg_halflife);
+	//nettest: this used to test fromgame == fg_quake||fg_halflife, which made EVERY decal on a Source,
+	//Quake2/3 or CoD world fullbright — VBSP sets fromgame = fg_new (plugins/hl2/mod_vbsp.c:6293) and
+	//was never in the list. Test the two PROPERTIES the interpolation actually needs instead of a game
+	//id: surfstyles>0 is exactly the condition under which mesh->lmst_array[0] is non-NULL
+	//(gl_model.c:3406-3466), and count>0 is exactly the condition under which the surfaces' batch
+	//lightmap pages were rebased from model-local to global atlas indices (r_surf.c:4499 returns before
+	//the rebase at :4563 when count is 0). Doom 3 sets surfstyles but never any lightmap, so it is
+	//still correctly excluded; CoD sets both and is correctly admitted.
+	ctx->dolm = r_decal_lightmap.ival && cl.worldmodel
+				&& cl.worldmodel->lightmaps.surfstyles > 0 && cl.worldmodel->lightmaps.count > 0;
 
 	VectorCopy(rgbvalue, ctx->rgbavalue);
 	ctx->rgbavalue[3] = alphavalue;
@@ -3637,16 +5162,35 @@ static void CL_Decal_SetupCtx(cl_adddecal_ctx_t *ctx, shader_t *shader, vec3_t o
 //nettest: per-clipped-vertex decal attributes — texcoord, the edge-fade alpha FACTOR (kept separate
 //from base alpha so persistent decals can fade without re-clipping), and the atlas lightmap st. Shared
 //by CL_AddDecal_Callback (transient) and CL_AddDecalStatic_Callback (persistent) so they stay identical.
-static void CL_Decal_VertexAttribs(const cl_adddecal_ctx_t *ctx, const msurface_t *surf, int page,
+static void CL_Decal_VertexAttribs(const cl_adddecal_ctx_t *ctx, const msurface_t *surf, int page, const vec3_t lmp,
 								   const vec3_t p, vec2_t out_st, vec2_t out_lm, float *out_valpha)
 {
-	out_st[0] = 1 + (DotProduct(p, ctx->axis[1]) - ctx->offset[1]) * ctx->scale[1];
-	out_st[1] =    -(DotProduct(p, ctx->axis[2]) - ctx->offset[2]) * ctx->scale[2];
+	//Both of these ran 0..1 across the footprint and were used directly as the texcoord. Keep them as
+	//the normalised position and map the caller's texture range onto them, so a decal can mirror
+	//(s1 < s0), tile (a span > 1) or crop (a sub-range) -- none of which the footprint's own frame,
+	//a fixed proper rotation, can express.
+	float snorm = 1 + (DotProduct(p, ctx->axis[1]) - ctx->offset[1]) * ctx->scale[1];
+	float tnorm =    -(DotProduct(p, ctx->axis[2]) - ctx->offset[2]) * ctx->scale[2];
+	out_st[0] = ctx->srange[0] + (ctx->srange[1]-ctx->srange[0]) * snorm;
+	out_st[1] = ctx->trange[0] + (ctx->trange[1]-ctx->trange[0]) * tnorm;
 	*out_valpha = 1 - fabs(DotProduct(p, ctx->axis[0]) - ctx->offset[0]) * ctx->scale[0];
-	if (ctx->dolm && page >= 0 && surf)
+	//nettest: valpha reaches 0 at |depth| = vradius/2 but geometry is accepted out to clipsize/2 =
+	//max(radius,vradius)/2, so whenever the decal is wider than it is deep this goes NEGATIVE — and the
+	//decal shader is `blendfunc gl_one gl_one_minus_src_alpha` with `alphagen vertex`, which turns a
+	//negative alpha into a multiplicative BRIGHTENING of whatever is behind it. At the stock
+	//fs_decal_size 32 / DECAL_DEPTH 8 that is alpha = -3 at the edge of the clip box.
+	if (*out_valpha < 0)
+		*out_valpha = 0;
+	if (ctx->dolm && page >= 0 && surf && surf->mesh && surf->plane)
 	{
-		if (!DecalLM_Interp(surf->mesh, surf->plane->normal, p, out_lm))
-			Vector2Copy(surf->mesh->lmst_array[0][0], out_lm);
+		if (!DecalLM_Interp(surf->mesh, surf->plane->normal, lmp, out_lm))
+		{	//DecalLM_Interp returns false when lmst_array[0] is NULL, so the old fallback dereferenced
+			//exactly the pointer whose NULL-ness sent it here. Harmless while the gate was Q1/HL-only.
+			if (surf->mesh->lmst_array[0])
+				Vector2Copy(surf->mesh->lmst_array[0][0], out_lm);
+			else
+				out_lm[0] = out_lm[1] = 0;
+		}
 	}
 	else
 	{
@@ -3688,7 +5232,7 @@ static void CL_AddDecal_Callback(void *vctx, vec3_t *fte_restrict points, size_t
 		vec2_t st, lm;
 		float valpha;
 		VectorCopy(points[v], cl_strisvertv[cl_numstrisvert+v]);
-		CL_Decal_VertexAttribs(ctx, surf, page, points[v], st, lm, &valpha);
+		CL_Decal_VertexAttribs(ctx, surf, page, points[v], points[v], st, lm, &valpha);
 		cl_strisvertt[cl_numstrisvert+v][0] = st[0];
 		cl_strisvertt[cl_numstrisvert+v][1] = st[1];
 		cl_strisvertc[cl_numstrisvert+v][0] = ctx->rgbavalue[0];
@@ -3717,7 +5261,7 @@ void CL_AddDecal(shader_t *shader, vec3_t origin, vec3_t up, vec3_t side, vec3_t
 	if (R2D_Flush)
 		R2D_Flush();
 
-	CL_Decal_SetupCtx(&ctx, shader, origin, up, side, rgbvalue, alphavalue, aspect, cliptan1, cliptan2, &clipsize);
+	CL_Decal_SetupCtx(&ctx, shader, origin, up, side, rgbvalue, alphavalue, aspect, NULL, cliptan1, cliptan2, &clipsize);
 	Mod_ClipDecal(cl.worldmodel, origin, ctx.axis[0], cliptan1, cliptan2, clipsize, 0,0, CL_AddDecal_Callback, &ctx);
 }
 
@@ -3748,9 +5292,13 @@ typedef struct
 	char		shadername[64];
 	vec3_t		origin, up, side;
 	float		aspect;
+	vec4_t		texrange;		//(s0,s1,t0,t1) mapped across the footprint; (0,1,0,1) = the identity
 	vec4_t		rgba;			//base rgb+alpha (updatedecal rewrites this; NO re-clip)
 	qboolean	dolm;
 	float		die;			//0 = never; else cl.time to expire
+	unsigned int clipflags;		//FTESurf Patch 772: PDC_*
+	vec3_t		mins, maxs;		//FTESurf Patch 772: the clipped geometry's bounds, for the frustum cull
+	pvscache_t	pvs;			//FTESurf Patch 1698: leaves of mins/maxs, for the PVS cull on Source maps
 } persistdecal_t;
 
 static persistdecal_t		*cl_persistdecals;
@@ -3758,6 +5306,7 @@ static int					cl_numpersistdecals, cl_maxpersistdecals;
 static int					*cl_persistdecal_free;		//free-stack of slot indices
 static int					cl_persistdecal_freecount;
 static persistdecaltri_t	*cl_persisttri_freelist;	//recycled tri nodes (pooled across maps)
+static int					cl_persistdecal_portalframe = -2;	//FTESurf Patch 772: cls.framecount a portal view last drew the world
 static qboolean				cl_persistdecals_reclip;	//set on renderer restart -> re-resolve shaders + re-clip all next emit
 
 //handle = (index+1) | (seq<<16). index 16 bits, seq 8 bits -> max 2^24-1 (exact as a QC float).
@@ -3858,6 +5407,7 @@ typedef struct
 {
 	cl_adddecal_ctx_t base;
 	persistdecal_t *rec;
+	vec3_t shift;	//FTESurf Patch 772: a brush entity's origin -- its model is clipped in its own space
 } cl_persistdecal_clipctx_t;
 static void CL_AddDecalStatic_Callback(void *vctx, vec3_t *fte_restrict points, size_t numtris, shader_t *shader)
 {
@@ -3866,15 +5416,32 @@ static void CL_AddDecalStatic_Callback(void *vctx, vec3_t *fte_restrict points, 
 	const msurface_t *surf = Mod_Decal_CurrentSurface;
 	int page = (ctx->dolm && surf && surf->sbatch) ? surf->sbatch->lightmap[0] : -1;
 	size_t tr, k;
+	vec3_t lift = {0, 0, 0};
+	//FTESurf Patch 1218: off the face, as Source lifts an overlay (0.1 there, at a near plane of 7;
+	//ours is 1) -- clipped from the face's own polygon, the decal lay on it and could z-fight.
+	//Out of the face is against axis[0] (the decal's normal, negated): a VBSP face stores its own
+	//plane, a BSP one the node's (SURF_PLANEBACK), and this reads right for both.
+	if (surf && surf->plane)
+		VectorScale(surf->plane->normal, (DotProduct(surf->plane->normal, ctx->axis[0]) > 0) ? -0.25f : 0.25f, lift);
 	for (tr = 0; tr < numtris; tr++)
 	{
-		persistdecaltri_t *tri = CL_PersistTri_Alloc();
-		tri->lightmap = page;
+		persistdecaltri_t tmp, *tri;
 		for (k = 0; k < 3; k++)
 		{
-			VectorCopy(points[tr*3+k], tri->vertex[k]);
-			CL_Decal_VertexAttribs(ctx, surf, page, points[tr*3+k], tri->texcoord[k], tri->lmcoord[k], &tri->valpha[k]);
+			VectorAdd(points[tr*3+k], cc->shift, tmp.vertex[k]);
+			CL_Decal_VertexAttribs(ctx, surf, page, points[tr*3+k], tmp.vertex[k], tmp.texcoord[k], tmp.lmcoord[k], &tmp.valpha[k]);
+			VectorAdd(tmp.vertex[k], lift, tmp.vertex[k]);
 		}
+		//FTESurf Patch 1721: past the depth fade at every corner draws nothing.  A Source-sized decal's deep box
+		//reached the wall behind a prop hull, and those invisible tris counted the decal placed (no retry).
+		if (tmp.valpha[0] <= 0 && tmp.valpha[1] <= 0 && tmp.valpha[2] <= 0)
+			continue;
+		tri = CL_PersistTri_Alloc();
+		tri->lightmap = page;
+		memcpy(tri->vertex, tmp.vertex, sizeof(tri->vertex));
+		memcpy(tri->texcoord, tmp.texcoord, sizeof(tri->texcoord));
+		memcpy(tri->lmcoord, tmp.lmcoord, sizeof(tri->lmcoord));
+		memcpy(tri->valpha, tmp.valpha, sizeof(tri->valpha));
 		tri->next = cc->rec->tris;
 		cc->rec->tris = tri;
 	}
@@ -3897,14 +5464,70 @@ static qboolean CL_ClipPersistDecal(persistdecal_t *rec)
 	if (!rec->shader || !cl.worldmodel)
 		return false;
 
+	if ((rec->clipflags & PDC_SOURCESIZE) && rec->shader->decalsize[0] > 0 && rec->shader->decalsize[1] > 0)
+	{	//FTESurf Patch 1721: side's length is 1/height, aspect width/height (CL_Decal_SetupCtx)
+		float l = VectorLength(rec->side);
+		if (l > 0)
+		{
+			VectorScale(rec->side, 1/(l * rec->shader->decalsize[1]), rec->side);
+			rec->aspect = rec->shader->decalsize[0] / rec->shader->decalsize[1];
+		}
+	}
 	cc.rec = rec;
-	CL_Decal_SetupCtx(&cc.base, rec->shader, rec->origin, rec->up, rec->side, rec->rgba, rec->rgba[3], rec->aspect, cliptan1, cliptan2, &clipsize);
+	VectorClear(cc.shift);
+	CL_Decal_SetupCtx(&cc.base, rec->shader, rec->origin, rec->up, rec->side, rec->rgba, rec->rgba[3], rec->aspect, rec->texrange, cliptan1, cliptan2, &clipsize);
+	if (rec->clipflags & PDC_NO_LIGHTMAP)
+		cc.base.dolm = false;
 	rec->dolm = cc.base.dolm;
 	Mod_ClipDecal(cl.worldmodel, rec->origin, cc.base.axis[0], cliptan1, cliptan2, clipsize, 0,0, CL_AddDecalStatic_Callback, &cc);
+	if (rec->clipflags & PDC_SOURCE)
+	{	//FTESurf Patch 772: where Source puts a decal and the world's leaves do not reach --
+		//displacements, and the brush entities in this packet. Source stores a brush entity's
+		//model about its origin, so the decal is clipped in model space and shifted back; a
+		//turned one is left out, and a mover's paint stays where it was clipped.
+		packet_entities_t *pack = cl.currentpackentities;
+		entity_state_t *es;
+		model_t *m;
+		vec3_t c;
+		int i, k;
+		float reach = 0.5f * clipsize * sqrt(DotProduct(cliptan1,cliptan1) + DotProduct(cliptan2,cliptan2) + 1);
+		Mod_ClipDecalDisplacements(cl.worldmodel, rec->origin, cc.base.axis[0], cliptan1, cliptan2, clipsize, CL_AddDecalStatic_Callback, &cc);
+		for (i = 0; pack && i < pack->num_entities; i++)
+		{
+			es = &pack->entities[i];
+			if (es->modelindex <= 0 || es->modelindex >= MAX_PRECACHE_MODELS)
+				continue;
+			m = cl.model_precache[es->modelindex];
+			if (!m || m->submodelof != cl.worldmodel || m->loadstate != MLS_LOADED)
+				continue;
+			if (es->angles[0] || es->angles[1] || es->angles[2])
+				continue;
+			VectorSubtract(rec->origin, es->origin, c);
+			for (k = 0; k < 3; k++)
+				if (c[k] + reach < m->mins[k] || c[k] - reach > m->maxs[k])
+					break;
+			if (k < 3)
+				continue;
+			VectorCopy(es->origin, cc.shift);
+			Mod_ClipDecal(m, c, cc.base.axis[0], cliptan1, cliptan2, clipsize, 0,0, CL_AddDecalStatic_Callback, &cc);
+		}
+		VectorClear(cc.shift);
+	}
+	{
+		persistdecaltri_t *tri;
+		int k;
+		ClearBounds(rec->mins, rec->maxs);
+		for (tri = rec->tris; tri; tri = tri->next)
+			for (k = 0; k < 3; k++)
+				AddPointToBounds(tri->vertex[k], rec->mins, rec->maxs);
+	}
+	memset(&rec->pvs, 0, sizeof(rec->pvs));
+	if (rec->tris && cl.worldmodel->funcs.FindTouchedLeafs)
+		cl.worldmodel->funcs.FindTouchedLeafs(cl.worldmodel, &rec->pvs, rec->mins, rec->maxs);
 	return rec->tris != NULL;
 }
 
-int CL_AddPersistentDecal(const char *shadername, const vec3_t origin, const vec3_t up, const vec3_t side, const vec3_t rgb, float alpha, float aspect, float lifetime)
+int CL_AddPersistentDecal(const char *shadername, const vec3_t origin, const vec3_t up, const vec3_t side, const vec3_t rgb, float alpha, float aspect, float lifetime, const float *texrange, unsigned int clipflags)
 {
 	int idx;
 	persistdecal_t *rec;
@@ -3925,7 +5548,12 @@ int CL_AddPersistentDecal(const char *shadername, const vec3_t origin, const vec
 	VectorCopy(rgb, rec->rgba);
 	rec->rgba[3] = alpha;
 	rec->aspect = aspect;
+	if (texrange)
+		Vector4Copy(texrange, rec->texrange);
+	else
+		Vector4Set(rec->texrange, 0, 1, 0, 1);
 	rec->die = (lifetime > 0) ? cl.time + lifetime : 0;
+	rec->clipflags = clipflags;
 
 	if (!CL_ClipPersistDecal(rec))
 	{	//off-surface / no world / no shader -> caller falls back to the transient path
@@ -3933,6 +5561,17 @@ int CL_AddPersistentDecal(const char *shadername, const vec3_t origin, const vec
 		return -1;
 	}
 	return PDH_MAKE(idx, rec->seq);
+}
+qboolean CL_PersistentDecalAlive(int handle)
+{
+	persistdecal_t *rec = CL_PersistDecal_Resolve(handle);
+	return rec && (!rec->die || rec->die >= cl.time);
+}
+void CL_KeepPersistentDecal(int handle)
+{
+	persistdecal_t *rec = CL_PersistDecal_Resolve(handle);
+	if (rec && rec->die >= cl.time)
+		rec->die = 0;
 }
 void CL_RemovePersistentDecal(int handle)
 {
@@ -3957,7 +5596,7 @@ static void CL_EmitPersistDecalTris(persistdecal_t *rec)
 	persistdecaltri_t *tri;
 	for (tri = rec->tris; tri; tri = tri->next)
 	{
-		scenetris_t *t = CL_Decal_OpenStrip(rec->shader, BEF_NODLIGHT|BEF_NOSHADOWS, tri->lightmap);
+		scenetris_t *t = CL_Decal_OpenStrip(rec->shader, BEF_NODLIGHT|BEF_NOSHADOWS|BEF_DECALDEPTH, tri->lightmap);
 		int k;
 		if (cl_numstrisvert + 3 > cl_maxstrisvert)
 			cl_stris_ExpandVerts(cl_numstrisvert + 3 + 256);
@@ -3984,9 +5623,27 @@ static void CL_EmitPersistDecalTris(persistdecal_t *rec)
 		t->numidx += 3;
 	}
 }
-void CL_EmitPersistentDecals(void)
+//FTESurf Patch 772: a portal or mirror view draws the main view's scene tris (BE_GenModelBatches),
+//so a decal outside the main frustum may still be seen through one. Cull only on frames that follow
+//one with no such view; the skyroom draws no scene tris (RDF_DISABLEPARTICLES) and does not count.
+//The first frame a portal appears, the main view has already culled: a one-frame pop in it.
+static int cl_persistdecal_otherplaceframe;	//FTESurf Patch 1698: a portal into another place, not a water capture
+void CL_PersistentDecals_PortalView(qboolean otherplace)
 {
+	cl_persistdecal_portalframe = cls.framecount;
+	if (otherplace)
+		cl_persistdecal_otherplaceframe = cls.framecount;
+}
+void CL_EmitPersistentDecals(const qbyte *vis, const int *areas)
+{
+	extern qboolean R_EntPVSSource(void);
 	int i;
+	qboolean cull = (unsigned int)(cls.framecount - cl_persistdecal_portalframe) > 1;
+	//FTESurf Patch 1698: another stage's decal is not drawn in your sky. A water capture shows this view's PVS
+	//mirrored, so only a portal into another place, last frame, keeps decals outside it.
+	qboolean pvscull = (unsigned int)(cls.framecount - cl_persistdecal_otherplaceframe) > 1 && vis && R_EntPVSSource();
+	if (areas && (areas[0] < 1 || areas[1] <= 0))
+		areas = NULL;	//eye in solid: no area is connected to it (gl_alias.c)
 	for (i = 0; i < cl_numpersistdecals; i++)
 	{
 		persistdecal_t *rec = &cl_persistdecals[i];
@@ -4000,6 +5657,12 @@ void CL_EmitPersistentDecals(void)
 		if (cl_persistdecals_reclip || rec->builtepoch != r_regsequence)	//renderer restart / lightmap-atlas rebuild -> re-resolve shader (stale ptr) + re-clip (stale page)
 			CL_ClipPersistDecal(rec);
 		if (!rec->shader || !rec->tris)
+			continue;
+		if (cull && R_CullBox(rec->mins, rec->maxs))
+			continue;
+		if (pvscull && rec->pvs.num_leafs && !cl.worldmodel->funcs.EdictInFatPVS(cl.worldmodel, &rec->pvs, vis, areas))
+			continue;
+		if ((rec->clipflags & PDC_TEXTURE_READY) && R_GetShaderSizes(rec->shader, NULL, NULL, false) <= 0)
 			continue;
 		CL_EmitPersistDecalTris(rec);
 	}
@@ -4021,11 +5684,403 @@ void CL_WipePersistentDecals(void)
 			CL_PersistDecal_FreeSlot(i);
 }
 
+/*
+FTESurf Patch 2717: a mesh that lies on the world and never changes (ramp wear, cl_rampwear.qc). csprogs hands it over once
+(worldmesh_set) and asks for it in each scene (worldmesh_draw). It sits in a buffer on the GPU; every view -- the main one,
+a portal, a water capture -- draws the surfaces that its own PVS, frustum and the reach let through. As loose polygons csprogs
+walked every triangle every frame, and a ramp of another stage showed its marks against your sky, because Source does not
+draw the ramp or the walls before it when their leaves are out of the PVS (Patch 1698 fixed the same for decals).
+*/
+typedef struct
+{
+	vec3_t mins, maxs;
+	unsigned int firstpart, numparts;	//leaf records; none: its place is not known and it is never culled by them
+	mesh_t mesh;
+} worldmeshsurf_t;
+typedef struct {vec3_t mins, maxs;} worldmeshbox_t;
+static struct
+{
+	char shadername[MAX_QPATH];
+	shader_t *shader;		//NULL after a renderer restart, until csprogs asks again
+	model_t *world;			//its leaves and the buffer belong to this one
+	qboolean located;		//the leaf records are built (the world was loaded)
+	float reach;			//0: not asked for in this scene
+	unsigned int numsurfs, numverts;
+	worldmeshsurf_t *surfs;
+	worldmeshbox_t *boxes;	//their boxes again, close together: every view asks all of them and keeps few
+	mesh_t **list;			//what a view draws, numsurfs for each recursion level: an outer view is still drawing its own
+	pvscache_t *parts;
+	unsigned int numparts, maxparts;
+	vecV_t *coord;
+	vec2_t *st;
+	avec4_t *rgba;
+	index_t *index;			//each surface from 0
+	vbo_t vbo;
+	unsigned int drawn, offered;	//the last main view's
+} cl_worldmesh;
+
+#define WM_MAXPTS 64
+typedef struct
+{
+	model_t *w;
+	unsigned int *stamp, seq;		//by cluster: the last surface that has it
+	unsigned int n, max, found;
+	struct {int cluster, area;} *c;
+} worldmeshwalk_t;
+static void CL_WorldMesh_AddCluster(worldmeshwalk_t *k, int cluster, int area)
+{
+	if (cluster < 0 || cluster >= k->w->numclusters)
+		return;
+	k->found++;
+	if (k->stamp[cluster] == k->seq)
+		return;
+	k->stamp[cluster] = k->seq;
+	if (k->n == k->max)
+	{
+		k->max = k->max ? k->max*2 : 256;
+		k->c = BZ_Realloc(k->c, sizeof(*k->c)*k->max);
+	}
+	k->c[k->n].cluster = cluster;
+	k->c[k->n].area = area;
+	k->n++;
+}
+//every leaf a polygon passes through: cut by the nodes on the way down. The caller lifts it off its face.
+static void CL_WorldMesh_Walk(worldmeshwalk_t *k, const mnode_t *node, vec3_t *pt, int n)
+{
+	vec3_t side[2][WM_MAXPTS+4];
+	float d[WM_MAXPTS+4];
+	int i, j, c[2], front, back;
+	while (node->contents == -1)
+	{
+		for (i = 0, front = back = 0; i < n; i++)
+		{
+			d[i] = DotProduct(pt[i], node->plane->normal) - node->plane->dist;
+			front += d[i] > 0.01f;
+			back += d[i] < -0.01f;
+		}
+		if (front && !back)
+			node = node->children[0];
+		else if (back && !front)
+			node = node->children[1];
+		else if (!front || n >= WM_MAXPTS)
+		{	//in the plane itself, or too many corners to cut again: both sides
+			CL_WorldMesh_Walk(k, node->children[0], pt, n);
+			node = node->children[1];
+		}
+		else
+		{
+			c[0] = c[1] = 0;
+			for (i = 0; i < n; i++)
+			{
+				j = i+1 == n ? 0 : i+1;
+				if (d[i] >= 0)
+				{
+					VectorCopy(pt[i], side[0][c[0]]);
+					c[0]++;
+				}
+				if (d[i] <= 0)
+				{
+					VectorCopy(pt[i], side[1][c[1]]);
+					c[1]++;
+				}
+				if ((d[i] > 0 && d[j] < 0) || (d[i] < 0 && d[j] > 0))
+				{
+					vec3_t mid;
+					VectorInterpolate(pt[i], d[i] / (d[i]-d[j]), pt[j], mid);
+					VectorCopy(mid, side[0][c[0]]);
+					c[0]++;
+					VectorCopy(mid, side[1][c[1]]);
+					c[1]++;
+				}
+			}
+			if (c[0])
+				CL_WorldMesh_Walk(k, node->children[0], side[0], c[0]);
+			if (!c[1])
+				return;
+			pt = side[1];
+			n = c[1];
+			node = node->children[1];
+			if (node->contents == -1)
+			{	//side[] is written again by the next cut
+				CL_WorldMesh_Walk(k, node, pt, n);
+				return;
+			}
+		}
+	}
+	CL_WorldMesh_AddCluster(k, ((const mleaf_t*)node)->cluster, ((const mleaf_t*)node)->area);
+}
+//The leaf records, in the same form as an entity's, so the areas a door closes count as they do for those.
+static void CL_WorldMesh_Locate(void)
+{
+	worldmeshwalk_t k;
+	unsigned int s, i, j, a;
+	double t = Sys_DoubleTime();
+	unsigned int lost = 0;
+	memset(&k, 0, sizeof(k));
+	k.w = cl_worldmesh.world;
+	cl_worldmesh.located = true;
+	if (!(k.w->engineflags & MDLF_SOURCEBSP) || !k.w->nodes || k.w->numclusters <= 0 || !k.w->funcs.FindTouchedLeafs || !k.w->funcs.EdictInFatPVS)
+		return;
+	k.stamp = BZ_Malloc(sizeof(*k.stamp)*k.w->numclusters);
+	memset(k.stamp, 0, sizeof(*k.stamp)*k.w->numclusters);
+	for (s = 0; s < cl_worldmesh.numsurfs; s++)
+	{
+		worldmeshsurf_t *surf = &cl_worldmesh.surfs[s];
+		const vecV_t *v = cl_worldmesh.coord + surf->mesh.vbofirstvert;
+		qboolean known = true;
+		k.seq++;
+		k.n = 0;
+		for (i = 0; i+2 < (unsigned int)surf->mesh.numvertexes && known; i += 3)
+		{
+			vec3_t pt[3], e1, e2, nrm, lo, hi;
+			unsigned int side;
+			VectorSubtract(v[i+1], v[i], e1);
+			VectorSubtract(v[i+2], v[i], e2);
+			CrossProduct(e1, e2, nrm);
+			if (!VectorNormalize(nrm))
+				continue;	//no area
+			//the winding is not promised to face out, and one side of a face is solid, which has no cluster: ask both
+			k.found = 0;
+			for (side = 0; side < 2; side++)
+			{
+				for (j = 0; j < 3; j++)
+					VectorMA(v[i+j], side ? -0.5f : 0.5f, nrm, pt[j]);
+				CL_WorldMesh_Walk(&k, k.w->nodes, pt, 3);
+			}
+			if (!k.found)
+			{	//a displacement below its own brush's face: the leaves around it
+				pvscache_t pc;
+				ClearBounds(lo, hi);
+				for (j = 0; j < 3; j++)
+					AddPointToBounds(v[i+j], lo, hi);
+				for (j = 0; j < 3; j++)
+				{
+					lo[j] -= 16;
+					hi[j] += 16;
+				}
+				k.w->funcs.FindTouchedLeafs(k.w, &pc, lo, hi);
+				if (pc.num_leafs <= 0)
+					known = false;
+				else for (j = 0; j < (unsigned int)pc.num_leafs; j++)
+					CL_WorldMesh_AddCluster(&k, pc.leafnums[j], pc.areanum);
+			}
+		}
+		if (!known || !k.n)
+		{
+			lost++;
+			continue;
+		}
+		surf->firstpart = cl_worldmesh.numparts;
+		for (i = 0; i < k.n; i++)
+		{
+			pvscache_t *pc;
+			if (k.c[i].cluster < 0)
+				continue;	//filed
+			a = k.c[i].area;
+			pc = NULL;
+			for (j = i; j < k.n; j++)
+			{
+				if (k.c[j].cluster < 0 || (unsigned int)k.c[j].area != a)
+					continue;
+				if (!pc || pc->num_leafs == MAX_ENT_LEAFS)
+				{
+					if (cl_worldmesh.numparts == cl_worldmesh.maxparts)
+					{
+						cl_worldmesh.maxparts = cl_worldmesh.maxparts ? cl_worldmesh.maxparts*2 : 256;
+						cl_worldmesh.parts = BZ_Realloc(cl_worldmesh.parts, sizeof(*cl_worldmesh.parts)*cl_worldmesh.maxparts);
+					}
+					pc = &cl_worldmesh.parts[cl_worldmesh.numparts++];
+					memset(pc, 0, sizeof(*pc));
+					pc->areanum = a;
+				}
+				pc->leafnums[pc->num_leafs++] = k.c[j].cluster;
+				k.c[j].cluster = -1;
+			}
+		}
+		surf->numparts = cl_worldmesh.numparts - surf->firstpart;
+	}
+	BZ_Free(k.stamp);
+	BZ_Free(k.c);
+	Con_DPrintf("worldmesh: %u surfaces in %u leaf records, %u with no place, %.2f ms\n", cl_worldmesh.numsurfs, cl_worldmesh.numparts, lost, (Sys_DoubleTime()-t)*1000);
+}
+//The GPU's copy only (a renderer restart, a new map): the next draw makes it again.
+void CL_WorldMesh_Purge(void)
+{
+	if (cl_worldmesh.vbo.vertcount && qrenderer)
+	{
+		BE_VBO_Destroy(&cl_worldmesh.vbo.coord, cl_worldmesh.vbo.vbomem);
+		BE_VBO_Destroy(&cl_worldmesh.vbo.indicies, cl_worldmesh.vbo.ebomem);
+	}
+	memset(&cl_worldmesh.vbo, 0, sizeof(cl_worldmesh.vbo));
+	cl_worldmesh.shader = NULL;
+	cl_worldmesh.reach = 0;
+}
+void CL_WorldMesh_Free(void)
+{
+	CL_WorldMesh_Purge();
+	BZ_Free(cl_worldmesh.surfs);
+	BZ_Free(cl_worldmesh.boxes);
+	BZ_Free(cl_worldmesh.list);
+	BZ_Free(cl_worldmesh.parts);
+	BZ_Free(cl_worldmesh.coord);
+	BZ_Free(cl_worldmesh.st);
+	BZ_Free(cl_worldmesh.rgba);
+	BZ_Free(cl_worldmesh.index);
+	memset(&cl_worldmesh, 0, sizeof(cl_worldmesh));
+}
+//verts: 9 floats each (xyz, st, rgba), three to a triangle, surface after surface; tris: each surface's triangle count
+qboolean CL_WorldMesh_Set(const char *shadername, const float *verts, const int *tris, unsigned int numsurfs, unsigned int numverts)
+{
+	unsigned int s, i, v;
+	CL_WorldMesh_Free();
+	if (!cl.worldmodel || !numsurfs || !numverts || numverts > MAX_INDICIES || strlen(shadername) >= sizeof(cl_worldmesh.shadername))
+		return false;
+	Q_strncpyz(cl_worldmesh.shadername, shadername, sizeof(cl_worldmesh.shadername));
+	cl_worldmesh.world = cl.worldmodel;
+	cl_worldmesh.numsurfs = numsurfs;
+	cl_worldmesh.numverts = numverts;
+	cl_worldmesh.surfs = BZ_Malloc(sizeof(*cl_worldmesh.surfs)*numsurfs);
+	memset(cl_worldmesh.surfs, 0, sizeof(*cl_worldmesh.surfs)*numsurfs);
+	cl_worldmesh.boxes = BZ_Malloc(sizeof(*cl_worldmesh.boxes)*numsurfs);
+	cl_worldmesh.list = BZ_Malloc(sizeof(*cl_worldmesh.list)*numsurfs*R_MAX_RECURSE);
+	cl_worldmesh.coord = BZ_Malloc(sizeof(*cl_worldmesh.coord)*numverts);
+	cl_worldmesh.st = BZ_Malloc(sizeof(*cl_worldmesh.st)*numverts);
+	cl_worldmesh.rgba = BZ_Malloc(sizeof(*cl_worldmesh.rgba)*numverts);
+	cl_worldmesh.index = BZ_Malloc(sizeof(*cl_worldmesh.index)*numverts);
+	memset(cl_worldmesh.coord, 0, sizeof(*cl_worldmesh.coord)*numverts);
+	for (s = 0, v = 0; s < numsurfs; s++)
+	{
+		worldmeshsurf_t *surf = &cl_worldmesh.surfs[s];
+		mesh_t *m = &surf->mesh;
+		m->numvertexes = m->numindexes = tris[s]*3;	//the caller made sure these add up to numverts
+		m->vbofirstvert = m->vbofirstelement = v;
+		m->xyz_array = cl_worldmesh.coord+v;
+		m->st_array = cl_worldmesh.st+v;
+		m->colors4f_array[0] = cl_worldmesh.rgba+v;
+		m->indexes = cl_worldmesh.index+v;
+		ClearBounds(surf->mins, surf->maxs);
+		for (i = 0; i < (unsigned int)m->numvertexes; i++, v++, verts += 9)
+		{
+			VectorCopy(verts, cl_worldmesh.coord[v]);
+			Vector2Copy(verts+3, cl_worldmesh.st[v]);
+			Vector4Copy(verts+5, cl_worldmesh.rgba[v]);
+			cl_worldmesh.index[v] = i;
+			AddPointToBounds(verts, surf->mins, surf->maxs);
+		}
+		VectorCopy(surf->mins, cl_worldmesh.boxes[s].mins);
+		VectorCopy(surf->maxs, cl_worldmesh.boxes[s].maxs);
+	}
+	return true;
+}
+qboolean CL_WorldMesh_Draw(float reach)
+{
+	if (!cl_worldmesh.numsurfs || cl_worldmesh.world != cl.worldmodel || !qrenderer)
+		return false;
+	if (!cl_worldmesh.shader)
+		cl_worldmesh.shader = R_RegisterCustom(NULL, cl_worldmesh.shadername, 0, Shader_PolygonShader, NULL);
+	cl_worldmesh.reach = reach;
+	return true;
+}
+void CL_WorldMesh_Report(unsigned int *drawn, unsigned int *offered)
+{
+	*drawn = cl_worldmesh.drawn;
+	*offered = cl_worldmesh.offered;
+}
+static void CL_WorldMesh_Upload(void)
+{
+	vbobctx_t ctx;
+	unsigned int i, s, n = cl_worldmesh.numverts;
+	index_t *idx = BZ_Malloc(sizeof(*idx)*n);
+	for (s = 0; s < cl_worldmesh.numsurfs; s++)
+	{	//the GPU's count from the buffer's start
+		const mesh_t *m = &cl_worldmesh.surfs[s].mesh;
+		for (i = 0; i < (unsigned int)m->numindexes; i++)
+			idx[m->vbofirstelement+i] = m->vbofirstvert + m->indexes[i];
+	}
+	BE_VBO_Begin(&ctx, (sizeof(*cl_worldmesh.coord)+sizeof(*cl_worldmesh.st)+sizeof(*cl_worldmesh.rgba))*n);
+	BE_VBO_Data(&ctx, cl_worldmesh.coord, sizeof(*cl_worldmesh.coord)*n, &cl_worldmesh.vbo.coord);
+	BE_VBO_Data(&ctx, cl_worldmesh.st, sizeof(*cl_worldmesh.st)*n, &cl_worldmesh.vbo.texcoord);
+	BE_VBO_Data(&ctx, cl_worldmesh.rgba, sizeof(*cl_worldmesh.rgba)*n, &cl_worldmesh.vbo.colours[0]);
+	BE_VBO_Finish(&ctx, idx, sizeof(*idx)*n, &cl_worldmesh.vbo.indicies, &cl_worldmesh.vbo.vbomem, &cl_worldmesh.vbo.ebomem);
+	cl_worldmesh.vbo.colours_bytes = false;
+	cl_worldmesh.vbo.vertcount = cl_worldmesh.vbo.indexcount = n;
+	BZ_Free(idx);
+}
+//From BE_GenModelBatches, once a view, before the loose polygons join the lists: those are drawn over it, as before.
+void CL_WorldMesh_Emit(batch_t **batches)
+{
+	extern qboolean R_EntPVSSource(void);
+	const qbyte *vis = r_refdef.sceneentvis;
+	const int *areas = r_refdef.sceneareas;
+	shader_t *shader = cl_worldmesh.shader;
+	mesh_t **list;
+	batch_t *b;
+	unsigned int s, i, n = 0, offered = 0;
+	float reach = cl_worldmesh.reach, d;
+	if (!(reach > 0) || !shader || cl_worldmesh.world != cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED || r_refdef.recurse >= R_MAX_RECURSE)
+		return;
+	if ((unsigned int)shader->sort >= SHADER_SORT_COUNT)
+		return;
+	if (!cl_worldmesh.located)
+		CL_WorldMesh_Locate();
+	if (!R_EntPVSSource())
+		vis = NULL;
+	if (areas && (areas[0] < 1 || areas[1] <= 0))
+		areas = NULL;	//eye in solid: no area is connected to it (gl_alias.c)
+	list = cl_worldmesh.list + r_refdef.recurse*cl_worldmesh.numsurfs;
+	for (s = 0; s < cl_worldmesh.numsurfs; s++)
+	{
+		worldmeshbox_t *box = &cl_worldmesh.boxes[s];
+		worldmeshsurf_t *surf;
+		for (i = 0, d = 0; i < 3; i++)
+		{	//from the eye to its box
+			float o = r_refdef.vieworg[i];
+			o = o < box->mins[i] ? box->mins[i]-o : o > box->maxs[i] ? o-box->maxs[i] : 0;
+			d += o*o;
+		}
+		if (d > reach*reach || R_CullBox(box->mins, box->maxs))
+			continue;
+		surf = &cl_worldmesh.surfs[s];
+		offered++;
+		if (vis && surf->numparts)
+		{
+			for (i = 0; i < surf->numparts; i++)
+				if (cl.worldmodel->funcs.EdictInFatPVS(cl.worldmodel, &cl_worldmesh.parts[surf->firstpart+i], vis, areas))
+					break;
+			if (i == surf->numparts)
+				continue;
+		}
+		list[n++] = &surf->mesh;
+	}
+	if (!r_refdef.recurse)
+	{
+		cl_worldmesh.drawn = n;
+		cl_worldmesh.offered = offered;
+	}
+	if (!n)
+		return;
+	b = BE_GetTempBatch();
+	if (!b)
+		return;
+	if (!cl_worldmesh.vbo.vertcount)
+		CL_WorldMesh_Upload();
+	memset(b, 0, sizeof(*b));
+	for (i = 0; i < MAXRLIGHTMAPS; i++)
+		b->lightmap[i] = -1;
+	b->ent = &r_worldentity;
+	b->mesh = list;
+	b->meshes = n;
+	b->vbo = &cl_worldmesh.vbo;
+	b->shader = shader;
+	b->flags = BEF_NOSHADOWS;
+	b->next = batches[shader->sort];
+	batches[shader->sort] = b;
+}
+
 void R_AddItemTimer(vec3_t shadoworg, float yaw, float radius, float percent, vec3_t rgb)
 {
 	vec3_t eang;
 	shader_t *s;
-	scenetris_t *t;
 	cl_adddecal_ctx_t ctx;
 
 //	if (!r_shadows.value)
@@ -4063,30 +6118,9 @@ void R_AddItemTimer(vec3_t shadoworg, float yaw, float radius, float percent, ve
 	if (R2D_Flush)
 		R2D_Flush();
 
-	/*reuse the previous trigroup if its the same shader*/
-	if (cl_numstris && cl_stris[cl_numstris-1].shader == s && cl_stris[cl_numstris-1].flags == (BEF_NODLIGHT|BEF_NOSHADOWS))
-		t = &cl_stris[cl_numstris-1];
-	else
-	{
-		if (cl_numstris == cl_maxstris)
-		{
-			cl_maxstris += 8;
-			cl_stris = BZ_Realloc(cl_stris, sizeof(*cl_stris)*cl_maxstris);
-		}
-		t = &cl_stris[cl_numstris++];
-		t->shader = s;
-		t->flags = BEF_NODLIGHT|BEF_NOSHADOWS;
-		t->numidx = 0;
-		t->numvert = 0;
-		t->firstidx = cl_numstrisidx;
-		t->firstvert = cl_numstrisvert;
-	}
-
-	ctx.t = t;
+	CL_Decal_InitStrips(&ctx, s);
 	Vector4Set(ctx.rgbavalue, rgb[0], rgb[1], rgb[2], percent);
 	Mod_ClipDecal(cl.worldmodel, shadoworg, ctx.axis[0], ctx.axis[1], ctx.axis[2], radius, 0,0, CL_AddDecal_Callback, &ctx);
-	if (!t->numidx)
-		cl_numstris--;
 }
 void CLQ1_AddShadow(entity_t *ent)
 {
@@ -4095,7 +6129,6 @@ void CLQ1_AddShadow(entity_t *ent)
 	vec3_t eang;
 	float tx, ty;
 	shader_t *s;
-	scenetris_t *t;
 	cl_adddecal_ctx_t ctx;
 
 	if (!r_blobshadows || !ent->model || (ent->model->type != mod_alias && ent->model->type != mod_halflife) || (ent->flags & RF_NOSHADOW))
@@ -4142,30 +6175,9 @@ void CLQ1_AddShadow(entity_t *ent)
 	if (R2D_Flush)
 		R2D_Flush();
 
-	/*reuse the previous trigroup if its the same shader*/
-	if (cl_numstris && cl_stris[cl_numstris-1].shader == s && cl_stris[cl_numstris-1].flags == (BEF_NODLIGHT|BEF_NOSHADOWS))
-		t = &cl_stris[cl_numstris-1];
-	else
-	{
-		if (cl_numstris == cl_maxstris)
-		{
-			cl_maxstris += 8;
-			cl_stris = BZ_Realloc(cl_stris, sizeof(*cl_stris)*cl_maxstris);
-		}
-		t = &cl_stris[cl_numstris++];
-		t->shader = s;
-		t->flags = BEF_NODLIGHT|BEF_NOSHADOWS;
-		t->numidx = 0;
-		t->numvert = 0;
-		t->firstidx = cl_numstrisidx;
-		t->firstvert = cl_numstrisvert;
-	}
-
-	ctx.t = t;
+	CL_Decal_InitStrips(&ctx, s);
 	Vector4Set(ctx.rgbavalue, 0, 0, 0, r_blobshadows*((ent->flags & RF_TRANSLUCENT)?ent->shaderRGBAf[3]:1));
 	Mod_ClipDecal(cl.worldmodel, shadoworg, ctx.axis[0], ctx.axis[1], ctx.axis[2], radius, 0,0, CL_AddDecal_Callback, &ctx);
-	if (!t->numidx)
-		cl_numstris--;
 }
 void CLQ1_AddPowerupShell(entity_t *ent, qboolean viewweap, unsigned int effects)
 {
@@ -4224,25 +6236,206 @@ void CLQ1_AddPowerupShell(entity_t *ent, qboolean viewweap, unsigned int effects
 	shell->flags &= ~RF_TRANSLUCENT|RF_ADDITIVE;
 }
 
-static void CL_LerpNetFrameState(framestate_t *fs, lerpents_t *le)
+//nettest Patch 155: `model` is used only to ask how long a sequence lasts, and
+//only when the rate is negative - a reversed sequence has to start at its END,
+//which is the one thing the client cannot work out from the timestamps alone.
+//Callers that genuinely have no model (the tag-parent paths below, which are
+//building a framestate for something whose model they have not resolved yet)
+//pass NULL and get 0, i.e. a reversed sequence there pins to its first pose.
+//That is a corner of a corner - a tag parent playing an animation backwards -
+//and every path that actually renders a monster has its model to hand.
+static void CL_LerpNetFrameState(framestate_t *fs, lerpents_t *le, model_t *model)
 {
 	int fsanim;
+	float rate = le->animrate ? le->animrate : 1;
 	for (fsanim = 0; fsanim < FS_COUNT; fsanim++)
 	{
+		float seqtime = cl.servertime - le->newframestarttime[fsanim];
+
 		fs->g[fsanim].frame[0] = le->newframe[fsanim];
 		fs->g[fsanim].frame[1] = le->oldframe[fsanim];
 
-		fs->g[fsanim].frametime[0] = cl.servertime - le->newframestarttime[fsanim];
-		fs->g[fsanim].frametime[1] = cl.servertime - le->oldframestarttime[fsanim];
+		if (rate == 1)
+		{	//the overwhelming majority of entities, and byte-for-byte the old path.
+			fs->g[fsanim].frametime[0] = seqtime;
+			fs->g[fsanim].frametime[1] = cl.servertime - le->oldframestarttime[fsanim];
+		}
+		else
+		{
+			float t = le->animphase[fsanim] + (cl.servertime - le->animphasetime[fsanim]) * rate;
+			//A negative rate counts DOWN from the end of the sequence, which is
+			//how Half-Life plays the way back from one pose to another: the
+			//same sequence at rate -1, starting from its
+			//last frame.
+			if (rate < 0 && model)
+				t += Mod_GetFrameDuration(model, 0, le->newframe[fsanim]);
+			fs->g[fsanim].frametime[0] = t;
+			//The outgoing sequence keeps the same rate.  It is only alive for the
+			//length of a cross-fade, and the alternative - remembering the rate
+			//the previous sequence was playing at - buys nothing visible.
+			fs->g[fsanim].frametime[1] = (cl.servertime - le->oldframestarttime[fsanim]) * rate;
+		}
 
-		fs->g[fsanim].lerpweight[0] = (fs->g[fsanim].frametime[0]) / le->framelerpdeltatime[fsanim];
+		//Wall-clock, deliberately: see the note on framestate_t.seqtime.  Both
+		//the frame-blend weight here and the sequence cross-fade in gl_hlmdl.c
+		//are asking "how far through the TRANSITION are we", which has nothing
+		//to do with how fast the sequence itself is being played.
+		fs->g[fsanim].seqtime = seqtime;
+
+		fs->g[fsanim].lerpweight[0] = seqtime / le->framelerpdeltatime[fsanim];
 		fs->g[fsanim].lerpweight[0] = bound(0, fs->g[FS_REG].lerpweight[0], 1);
 		fs->g[fsanim].lerpweight[1] = 1 - fs->g[fsanim].lerpweight[0];
 	}
 	fs->g[0].endbone = le->basebone;
+
+	//nettest Patch 125: hand the networked HL bone controllers to the renderer.
+	//framestate_t.bonecontrols is what HLMDL_GetBoneData_Internal already reads
+	//(gl_hlmdl.c:1367) - it has always been there, and until now only CSQC could
+	//ever fill it, which is why a SERVER-side HL model could never aim.
+	//
+	//Undo the fixed point here, so everything downstream sees the same degrees a
+	//CSQC-set controller would have produced.
+	fs->bonecontrols[0] = le->bonecontrol[0] * (1.0/ES_BONECONTROL_SCALE);
+	fs->bonecontrols[1] = le->bonecontrol[1] * (1.0/ES_BONECONTROL_SCALE);
+	fs->bonecontrols[2] = le->bonecontrol[2] * (1.0/ES_BONECONTROL_SCALE);
+	fs->bonecontrols[3] = le->bonecontrol[3] * (1.0/ES_BONECONTROL_SCALE);
+	fs->bonecontrols[4] = le->bonecontrol[4] * (1.0/ES_BONECONTROL_SCALE);
+
+	//nettest Patch 126: hand the PREVIOUS pair over too, with how far between them
+	//we are, so HL_CalcBoneAdj can smooth the bounded controllers.  The fraction is
+	//computed the same way the frame lerp above is - elapsed over the delta between
+	//the last two arrivals - so a head follows exactly the cadence the body does.
+	fs->bonecontrols_old[0] = le->bonecontrol_old[0] * (1.0/ES_BONECONTROL_SCALE);
+	fs->bonecontrols_old[1] = le->bonecontrol_old[1] * (1.0/ES_BONECONTROL_SCALE);
+	fs->bonecontrols_old[2] = le->bonecontrol_old[2] * (1.0/ES_BONECONTROL_SCALE);
+	fs->bonecontrols_old[3] = le->bonecontrol_old[3] * (1.0/ES_BONECONTROL_SCALE);
+	fs->bonecontrols_old[4] = le->bonecontrol_old[4] * (1.0/ES_BONECONTROL_SCALE);
+
+	if (le->bonecontroldeltatime > 0)
+	{
+		float f = (cl.servertime - le->bonecontrolstarttime) / le->bonecontroldeltatime;
+		//Clamped, not extrapolated.  Overshooting a head turn past its newest
+		//known angle looks worse than arriving early and waiting, and a stalled
+		//entity (one that stops sending because nothing changed) would otherwise
+		//keep swinging forever.
+		if (f < 0) f = 0;
+		if (f > 1) f = 1;
+		fs->bonecontrol_lerpfrac = f;
+	}
+	else
+		fs->bonecontrol_lerpfrac = 1;	//no history yet: use the newest as-is
+
+	//nettest Patch 126: the jaw, driven by the actual audio.
+	//
+	//This is how GoldSrc does it and the reason a QC-side approximation never
+	//looked right: the mouth is not game state at all, it is the amplitude of
+	//whatever this entity is saying, sampled where playback currently is.
+	//S_GetChannelLevel already returns exactly that (snd_dma.c) and had no callers
+	//outside a CSQC builtin.  Negative means "nothing playing on that channel",
+	//which HL_CalcBoneAdj treats as a closed mouth.
+	{
+		float lvl = S_GetChannelLevel(le - cl.lerpents, CHAN_VOICE);
+		fs->mouthopen = (lvl > 0) ? lvl : 0;
+	}
 }
 
-static void CL_UpdateNetFrameLerpState(qboolean force, int curframe, int curbaseframe, int curbasebone, lerpents_t *le, float lerpend)
+//nettest Patch 125: carry the parsed HL bone controllers into the lerp entity.
+//Kept as its own two-line helper rather than an extra argument on
+//CL_UpdateNetFrameLerpState because one of that function's three call sites is
+//the player path, which has no entity_state_t to take them from.
+//
+//No interpolation, deliberately.  These are absolute pose parameters, and
+//blending two aim angles across the short way vs the long way round is not
+//something the value itself tells you - a turret that snapped from 179 to -179
+//would sweep the whole way back through zero.  Half-Life sets them per-frame for
+//the same reason.
+static void CL_UpdateBoneControls(lerpents_t *le, const entity_state_t *snew)
+{
+	//Patch 126: keep the previous pair and stamp the arrival, so
+	//CL_LerpNetFrameState can blend across the gap.  Only re-stamp when the values
+	//actually CHANGED - a monster holding a steady head angle re-sends the same
+	//numbers every snapshot, and re-stamping on those would restart a zero-length
+	//blend forever and pin the fraction at 0.
+	if (memcmp(le->bonecontrol, snew->bonecontrol, sizeof(le->bonecontrol)))
+	{
+		float dt = cl.servertime - le->bonecontrolstarttime;
+		memcpy(le->bonecontrol_old, le->bonecontrol, sizeof(le->bonecontrol_old));
+		memcpy(le->bonecontrol, snew->bonecontrol, sizeof(le->bonecontrol));
+		//Guard the first update on an entity (starttime 0 -> a huge dt) and any
+		//hitch, or the blend would take minutes.  0.1s is the AI think rate these
+		//come from, which is the common case by a wide margin.
+		if (dt <= 0 || dt > 0.5)
+			dt = 0.1;
+		le->bonecontrolstarttime = cl.servertime;
+		le->bonecontroldeltatime = dt;
+	}
+}
+
+//nettest Patch 155: carry the parsed playback rate into the lerp entity, and
+//rebase the phase so a rate change mid-sequence is continuous.
+//
+//Its own helper for the same reason CL_UpdateBoneControls is one: the third
+//caller of CL_UpdateNetFrameLerpState is the player path, which has no
+//entity_state_t to read this from.
+//
+//MUST be called AFTER CL_UpdateNetFrameLerpState.  If the sequence changed this
+//frame that function has already rebased the phase to the start, and rebasing
+//again here would be harmless but pointless; if it did NOT change, the phase
+//still refers to the old rate and has to be carried forward at that rate before
+//the new one takes over.  Doing it the other way round would apply the new rate
+//retroactively to time that was played at the old one.
+static void CL_UpdateAnimRate(lerpents_t *le, const entity_state_t *snew)
+{
+	float rate = snew->animrate * (1.0/ES_ANIMRATE_SCALE) + ES_ANIMRATE_BIAS;
+	int fst;
+
+	if (rate == le->animrate)
+		return;		//steady state, and that is nearly always
+
+	for (fst = 0; fst < FS_COUNT; fst++)
+	{
+		//Where the old rate had got to by now becomes the new rate's origin.
+		//Note this is the raw phase and deliberately does NOT include the
+		//duration offset a negative rate gets in CL_LerpNetFrameState, so a
+		//rate change that keeps its sign stays exactly continuous.  A change
+		//that FLIPS sign mid-sequence would pop; Half-Life's monsters change the
+		//sequence and the direction together, so that case does
+		//not arise in practice.
+		le->animphase[fst] += (cl.servertime - le->animphasetime[fst]) * le->animrate;
+		le->animphasetime[fst] = cl.servertime;
+	}
+	le->animrate = rate;
+
+	//Throttled and developer-gated, because "the server set it" and "the client
+	//received it" are different claims and only this one can be checked from a
+	//headless client.  Rate 1 is the steady state and is not worth a line; a
+	//NEGATIVE rate is the interesting event, so it says so explicitly.
+	if (cl_debug_animrate.ival && rate != 1)
+	{
+		static float animratetimer;
+		Con_ThrottlePrintf(&animratetimer, 0, "[animrate] ent %i: %s %g\n",
+			snew->number, (rate < 0)?"REVERSE":"rate", rate);
+	}
+}
+
+//nettest: the loaded model for an entity state, or NULL if there is not one yet.
+//Only used to ask a sequence's duration; a miss simply falls back to the old
+//replay-from-the-top behaviour rather than failing.
+static model_t *CL_LerpModelFor(const entity_state_t *s)
+{
+	model_t *m;
+	if (!s || s->modelindex <= 0 || s->modelindex >= countof(cl.model_precache))
+		return NULL;
+	m = cl.model_precache[s->modelindex];
+	if (!m || m->loadstate != MLS_LOADED)
+		return NULL;
+	return m;
+}
+
+//nettest: `model` is consulted ONLY on the force path, to answer "how long is the
+//sequence this entity is arriving mid-way through".  Callers that have no model to
+//hand (the player path) pass NULL and get the old behaviour exactly.
+static void CL_UpdateNetFrameLerpState(qboolean force, int curframe, int curbaseframe, int curbasebone, lerpents_t *le, float lerpend, model_t *model)
 {
 	int fst, frame;
 	if (curbasebone != le->basebone)
@@ -4277,12 +6470,50 @@ static void CL_UpdateNetFrameLerpState(qboolean force, int curframe, int curbase
 			le->newframe[fst] = frame;
 			le->newframestarttime[fst] = cl.servertime;
 
-//			if (force)
-//			{
-//				//if its new, we need to tweak the age of the animation. looping anims won't appear any different, while non-looping ones will clamp to the last pose of the animation when its new.
-//				le->oldframestarttime[fst] -= Mod_GetFrameDuration(le->model, 0, le->oldframe[fst]);
-//				le->newframestarttime[fst] -= Mod_GetFrameDuration(le->model, 0, le->newframe[fst]);
-//			}
+			//nettest Patch 155: a new sequence starts at its own beginning, so
+			//the playback clock rebases to zero here.  For a NEGATIVE rate zero
+			//means the end - CL_LerpNetFrameState adds the sequence duration,
+			//because that is the only place with the model to ask.
+			le->animphase[fst] = 0;
+			le->animphasetime[fst] = cl.servertime;
+
+			//nettest: AN ENTITY ARRIVING MID-SEQUENCE DOES NOT REPLAY IT.
+			//
+			//This is Spike's own commented-out block, restored - his note read
+			//"if its new, we need to tweak the age of the animation. looping anims
+			//won't appear any different, while non-looping ones will clamp to the
+			//last pose of the animation when its new."  It could not be enabled as
+			//written because it asked `le->model`, and lerpents_t has no such
+			//field; the model is now passed in from the callers, which have the
+			//entity state and therefore the modelindex.
+			//
+			//The symptom without it is the reported one: walk out of a room and
+			//back, and every corpse in it DIES AGAIN.  A dead monster holds the
+			//last frame of a non-looping death sequence, and the whole of that
+			//pose is a function of `cl.servertime - newframestarttime`.  When the
+			//entity drops out of the PVS and comes back, `isnew` is set, that
+			//timestamp is stamped to NOW, and the death plays from the top.  The
+			//server is not involved and cannot be: the animation clock for a
+			//networked entity is entirely client-side.
+			//
+			//Back-dating by one sequence duration puts a non-looping animation
+			//straight at its clamped final pose, and leaves a looping one on
+			//exactly the phase it would have had anyway - a whole period earlier
+			//is the same place in the cycle.  So idle and walk cycles are
+			//bit-identical and only the once-through animations change, which is
+			//precisely the set that was wrong.
+			if (force && model)
+			{
+				float dur = Mod_GetFrameDuration(model, 0, frame);
+				if (dur > 0)
+				{
+					le->oldframestarttime[fst] -= dur;
+					le->newframestarttime[fst] -= dur;
+					//...and the same for the rate-scaled clock, which is a
+					//separate accumulator (see CL_UpdateAnimRate).
+					le->animphase[fst] = dur;
+				}
+			}
 		}
 	}
 }
@@ -4309,6 +6540,20 @@ void CL_LinkStaticEntities(void *pvs, int *areas)
 	if (r_drawflame.ival < 0 || r_drawentities.ival == 0)
 		return;
 
+	/*
+	  FTESurf build 17 dropped every static entity here while r_voidvis was
+	  showing the void, on the reasoning that 653 per-instance-lit static props
+	  are what the void costs you where the batched world is affordable.
+
+	  BUILD 19 REMOVED IT.  Measured from outside surf_666 and aimed at it, the
+	  entity census reads zero at every r_voidvis setting including the one where
+	  no gate runs at all -- on a VBSP map the props are emitted by the world
+	  model's own prepare-frame and its PVS and radius culls have already
+	  rejected them, and this function never sees them in the first place.  So it
+	  was dropping nothing while looking like the reason the feature worked.  See
+	  the r_voidvis essay in renderer.c for the numbers.
+	*/
+
 	if (!cl.worldmodel)
 		return;
 
@@ -4322,6 +6567,8 @@ void CL_LinkStaticEntities(void *pvs, int *areas)
 		stat = &cl_static_entities[i];
 
 		clmodel = stat->ent.model;
+		if ((r_refdef.flags & RDF_WORLDONLY) && clmodel && clmodel->type != mod_brush)
+			continue;
 
 		if (!clmodel)
 		{
@@ -4340,10 +6587,12 @@ void CL_LinkStaticEntities(void *pvs, int *areas)
 			if (!cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED)
 				continue;
 
+			if ((r_refdef.flags & RDF_WORLDONLY) && clmodel->type != mod_brush)
+				continue;
 			stat->ent.model = clmodel;
 
 			//figure out the correct axis for the model
-			if (clmodel && clmodel->type == mod_alias && (cls.protocol == CP_QUAKEWORLD || cls.protocol == CP_NETQUAKE))
+			if (clmodel && clmodel->type == mod_alias && !(clmodel->engineflags & MDLF_SOURCEPITCH) && (cls.protocol == CP_QUAKEWORLD || cls.protocol == CP_NETQUAKE))
 			{	//q2 is fixed, but q1 pitches the wrong way, and hexen2 rolls the wrong way too.
 				AngleVectorsMesh(stat->state.angles, stat->ent.axis[0], stat->ent.axis[1], stat->ent.axis[2]);
 			}
@@ -4368,7 +6617,7 @@ void CL_LinkStaticEntities(void *pvs, int *areas)
 		}
 		else if (clmodel->loadstate != MLS_LOADED)
 		{
-			if (clmodel->loadstate == MLS_NOTLOADED)	//flushed?
+			if (clmodel->loadstate == MLS_NOTLOADED && !(r_refdef.flags & RDF_WORLDONLY)) //flushed?
 				Mod_LoadModel(clmodel, MLV_WARN);		//load it, but don't otherwise care for now.
 			continue;
 		}
@@ -4378,15 +6627,18 @@ void CL_LinkStaticEntities(void *pvs, int *areas)
 			continue;
 
 
-		// emit particles for statics (we don't need to cheat check statics)
-		if (stat->state.u.q1.emiteffectnum)
-			P_EmitEffect (stat->ent.origin, stat->ent.axis, MDLF_EMITFORWARDS, CL_TranslateParticleFromServer(stat->state.u.q1.emiteffectnum), &(stat->emit));
-		else if (clmodel)
+		// P1345: keep structural statics, not their emitters.
+		if (!(r_refdef.flags & RDF_WORLDONLY))
 		{
-			if (clmodel->particleeffect >= 0 && gl_part_flame.ival)
-				P_EmitEffect(stat->ent.origin, stat->ent.axis, clmodel->engineflags, clmodel->particleeffect, &stat->emit);
-			if ((!r_drawflame.ival) && (clmodel->engineflags & MDLF_FLAME))
-				continue;
+			if (stat->state.u.q1.emiteffectnum)
+				P_EmitEffect (stat->ent.origin, stat->ent.axis, MDLF_EMITFORWARDS, CL_TranslateParticleFromServer(stat->state.u.q1.emiteffectnum), &(stat->emit));
+			else if (clmodel)
+			{
+				if (clmodel->particleeffect >= 0 && gl_part_flame.ival)
+					P_EmitEffect(stat->ent.origin, stat->ent.axis, clmodel->engineflags, clmodel->particleeffect, &stat->emit);
+				if ((!r_drawflame.ival) && (clmodel->engineflags & MDLF_FLAME))
+					continue;
+			}
 		}
 
 		//prepare to draw it
@@ -4551,7 +6803,9 @@ static void CL_TransitionPacketEntities(int newsequence, packet_entities_t *newp
 					le->isnew = true;
 					VectorCopy(le->origin, le->lastorigin);
 				}
-				CL_UpdateNetFrameLerpState(sold == snew, snew->frame, snew->baseframe, snew->basebone, le, snew->lerpend);
+				CL_UpdateNetFrameLerpState(sold == snew, snew->frame, snew->baseframe, snew->basebone, le, snew->lerpend, CL_LerpModelFor(snew));
+				CL_UpdateBoneControls(le, snew);
+				CL_UpdateAnimRate(le, snew);	//nettest Patch 155 - after the frame state, see the note on it
 
 
 				from = sold;	//eww
@@ -4723,7 +6977,9 @@ static void CL_TransitionPacketEntities(int newsequence, packet_entities_t *newp
 		}
 #endif
 
-		CL_UpdateNetFrameLerpState(isnew, snew->frame, snew->baseframe, snew->basebone, le, snew->lerpend);
+		CL_UpdateNetFrameLerpState(isnew, snew->frame, snew->baseframe, snew->basebone, le, snew->lerpend, CL_LerpModelFor(snew));
+		CL_UpdateBoneControls(le, snew);
+		CL_UpdateAnimRate(le, snew);	//nettest Patch 155 - after the frame state, see the note on it
 	}
 }
 
@@ -4917,6 +7173,59 @@ void CL_TransitionEntities (void)
 	}
 }
 
+/*FTESurf Patch 1911: the leaves a packet entity touches, kept by entity number while its box and the world stay the same.
+  CL_LinkPacketEntities found them again for every entity every frame (VBSP_FindTouchedLeafs: ~3% of a bhop_canals frame),
+  though nearly all of them -- doors at rest, triggers' brushes, props -- do not move; the walk depends on nothing else.
+  cl_entleafmemo 0 = walk every frame.*/
+cvar_t cl_entleafmemo = CVARD("cl_entleafmemo", "1", "Speeds up drawing by remembering where still objects are. 0 off, 1 on.");
+typedef struct
+{
+	vec3_t mins, maxs;
+	pvscache_t pc;
+	qboolean valid;
+} entleafmemo_t;
+static struct
+{
+	entleafmemo_t *memo;
+	unsigned int num;
+	model_t *world;
+	const void *surfs;
+} cl_entleafs[2];	//0: network entities by number; 1: CSQC entities by edict number (pr_csqc.c)
+void CL_FindEntLeafsMemo(int table, unsigned int num, pvscache_t *pc, const vec3_t mins, const vec3_t maxs)
+{
+	entleafmemo_t *m;
+	if (!cl_entleafmemo.ival || num >= 65536 || (unsigned int)table >= countof(cl_entleafs))
+	{
+		R_FindEntLeafs(cl.worldmodel, pc, mins, maxs);
+		return;
+	}
+	if (cl_entleafs[table].world != cl.worldmodel || cl_entleafs[table].surfs != cl.worldmodel->surfaces)
+	{	//another world (or the same one loaded again): nothing kept stands
+		if (cl_entleafs[table].memo)
+			memset(cl_entleafs[table].memo, 0, sizeof(entleafmemo_t) * cl_entleafs[table].num);
+		cl_entleafs[table].world = cl.worldmodel;
+		cl_entleafs[table].surfs = cl.worldmodel->surfaces;
+	}
+	if (num >= cl_entleafs[table].num)
+	{
+		unsigned int o = cl_entleafs[table].num, n = max(num + 1, o * 2);
+		cl_entleafs[table].memo = BZ_Realloc(cl_entleafs[table].memo, sizeof(entleafmemo_t) * n);
+		memset(cl_entleafs[table].memo + o, 0, sizeof(entleafmemo_t) * (n - o));
+		cl_entleafs[table].num = n;
+	}
+	m = &cl_entleafs[table].memo[num];
+	if (m->valid && VectorCompare(m->mins, mins) && VectorCompare(m->maxs, maxs))
+	{
+		*pc = m->pc;
+		return;
+	}
+	R_FindEntLeafs(cl.worldmodel, pc, mins, maxs);
+	m->pc = *pc;
+	VectorCopy(mins, m->mins);
+	VectorCopy(maxs, m->maxs);
+	m->valid = true;
+}
+
 void CL_LinkPacketEntities (void)
 {
 	extern cvar_t gl_part_flame;
@@ -4939,6 +7248,7 @@ void CL_LinkPacketEntities (void)
 	struct itemtimer_s	*timer, **timerlink;
 	float timestep = cl.time-cl.lastlinktime;
 	extern cvar_t r_ignoreentpvs;
+	extern qboolean R_EntPVSSource(void);
 	vec3_t absmin, absmax;
 	cl.lastlinktime = cl.time;
 	timestep = bound(0, timestep, 0.1);
@@ -4980,7 +7290,8 @@ void CL_LinkPacketEntities (void)
 						VectorCopy(le->origin, timer->origin);
 				}
 			}*/
-			R_AddItemTimer(timer->origin, cl.time*90 + timer->origin[0] + timer->origin[1] + timer->origin[2], timer->radius, (cl.time - timer->start) / timer->duration, timer->rgb);
+			if (!(r_refdef.flags & RDF_WORLDONLY))
+				R_AddItemTimer(timer->origin, cl.time*90 + timer->origin[0] + timer->origin[1] + timer->origin[2], timer->radius, (cl.time - timer->start) / timer->duration, timer->rgb);
 		}
 	}
 
@@ -4992,6 +7303,15 @@ void CL_LinkPacketEntities (void)
 		if (CSQC_DeltaUpdate(state))
 			continue;
 #endif
+		//P1345: retain actual brush geometry, reject decorative models before effects/lighting.
+		if (r_refdef.flags & RDF_WORLDONLY)
+		{
+			if (state->modelindex <= 0 || state->modelindex >= countof(cl.model_precache))
+				continue;
+			model = cl.model_precache[state->modelindex];
+			if (!model || model->loadstate != MLS_LOADED || model->type != mod_brush)
+				continue;
+		}
 
 		if (cl_numvisedicts == cl_maxvisedicts)
 			break;
@@ -5020,7 +7340,7 @@ void CL_LinkPacketEntities (void)
 		VectorCopy(le->origin, ent->origin);
 
 		//bots or powerup glows. items always glow, bots can be disabled
-		if (state->modelindex != cl_playerindex || r_powerupglow.ival)
+		if (!(r_refdef.flags & RDF_WORLDONLY) && (state->modelindex != cl_playerindex || r_powerupglow.ival))
 		if (state->effects & (EF_GREEN | EF_BLUE | EF_RED | EF_BRIGHTLIGHT | EF_DIMLIGHT))
 		{
 			vec3_t colour;
@@ -5069,7 +7389,7 @@ void CL_LinkPacketEntities (void)
 				}
 			}
 		}
-		if ((state->lightpflags & (PFLAGS_FULLDYNAMIC|PFLAGS_CORONA)) && ((state->lightpflags&PFLAGS_FULLDYNAMIC)||state->light[3]))
+		if (!(r_refdef.flags & RDF_WORLDONLY) && (state->lightpflags & (PFLAGS_FULLDYNAMIC|PFLAGS_CORONA)) && ((state->lightpflags&PFLAGS_FULLDYNAMIC)||state->light[3]))
 		{
 			vec3_t colour;
 			if (!state->light[0] && !state->light[1] && !state->light[2])
@@ -5110,7 +7430,7 @@ void CL_LinkPacketEntities (void)
 #endif
 		}
 
-		if (r_torch.ival && state->number <= cl.allocated_client_slots)
+		if (!(r_refdef.flags & RDF_WORLDONLY) && r_torch.ival && state->number <= cl.allocated_client_slots)
 		{
 			dlight_t *dl;
 			dl = CL_NewDlight(state->number, ent->origin, 300, r_torch.ival, 0.9, 0.9, 0.6);
@@ -5194,7 +7514,7 @@ void CL_LinkPacketEntities (void)
 			model2 = NULL;
 
 
-		if (r_ignoreentpvs.ival || !model)
+		if ((r_ignoreentpvs.ival && !R_EntPVSSource()) || !model)	//FTESurf Patch 1698: Source maps keep records
 		{
 			ent->pvscache.num_leafs = 0;
 #if defined(Q2BSPS) || defined(Q3BSPS) || defined(TERRAIN)
@@ -5206,7 +7526,16 @@ void CL_LinkPacketEntities (void)
 		else
 		{
 			/*bsp model size*/
-			if (model->type == mod_brush && (state->angles[0]||state->angles[1]||state->angles[2]))
+			if (model->type == mod_brush && (state->angles[0]||state->angles[1]||state->angles[2]) && model->radius > 0 && R_EntPVSSource())
+			{	//FTESurf Patch 1698: the bounding radius covers every rotation; the Q2 cube below misses a turned slab's corners
+				int i;
+				for (i=0 ; i<3 ; i++)
+				{
+					absmin[i] = ent->origin[i] - model->radius;
+					absmax[i] = ent->origin[i] + model->radius;
+				}
+			}
+			else if (model->type == mod_brush && (state->angles[0]||state->angles[1]||state->angles[2]))
 			{
 				int i;
 				float v;
@@ -5228,12 +7557,24 @@ void CL_LinkPacketEntities (void)
 					absmax[i] = ent->origin[i] + max;
 				}
 			}
+			else if (model->type != mod_brush && model->radius > 0 &&
+				(state->angles[0]||state->angles[1]||state->angles[2]||(state->scale && state->scale != 16)))
+			{	//Patch 1559: a rotated or scaled model's leaves come from its scaled radius, not its
+				//unscaled, unrotated box (ent->scale is only set further down, from the same byte).
+				float r = model->radius * (state->scale ? state->scale/16.0f : 1);
+				int i;
+				for (i=0 ; i<3 ; i++)
+				{
+					absmin[i] = ent->origin[i] - r;
+					absmax[i] = ent->origin[i] + r;
+				}
+			}
 			else
 			{
 				VectorAdd(model->mins, ent->origin, absmin);
 				VectorAdd(model->maxs, ent->origin, absmax);
 			}
-			cl.worldmodel->funcs.FindTouchedLeafs(cl.worldmodel, &ent->pvscache, absmin, absmax);
+			CL_FindEntLeafsMemo(0, state->number, &ent->pvscache, absmin, absmax);	//FTESurf Patch 1823: keeps an overflowed record's box (Patch 1911: kept while the box stays)
 		}
 
 		cl_numvisedicts++;
@@ -5292,13 +7633,14 @@ void CL_LinkPacketEntities (void)
 
 		// set skin
 		ent->skinnum = state->skinnum;
+		ent->body    = state->bodygroup;	//nettest Patch 131
 
 #ifdef HEXEN2
 		ent->abslight = state->abslight;
 		ent->drawflags = state->hexen2flags;
 #endif
 
-		CL_LerpNetFrameState(&ent->framestate, le);
+		CL_LerpNetFrameState(&ent->framestate, le, ent->model);	//nettest Patch 155
 
 #ifdef PEXT_SCALE
 		//set scale
@@ -5382,7 +7724,10 @@ void CL_LinkPacketEntities (void)
 		}
 
 		VectorCopy(angles, ent->angles);
-		if (model->type == mod_alias)
+		//FTESurf Patch 1027: a Source model takes the map's pitch as Source does, nose-down
+		//(bhop_ceaseless's spider, "45 0 0", hung upside down).  Draw only: pmove already sees
+		//Source's pitch, its physent (CL_SetSolidEntities) and pmovetst.c flipping it once each.
+		if (model && model->type == mod_alias && !(model->engineflags & MDLF_SOURCEPITCH))	//portals have no model
 			AngleVectorsMesh(angles, ent->axis[0], ent->axis[1], ent->axis[2]);
 		else
 			AngleVectors(angles, ent->axis[0], ent->axis[1], ent->axis[2]);
@@ -5467,6 +7812,8 @@ void CL_LinkPacketEntities (void)
 		ent->framestate.g[FS_REG].frame[0] &= ~0x8000;
 		ent->framestate.g[FS_REG].frame[1] &= ~0x8000;
 
+		if (r_refdef.flags & RDF_WORLDONLY)
+			continue; // structural entity already linked; no shells, vweaps, emission or trails.
 		CLQ1_AddShadow(ent);
 		CLQ1_AddPowerupShell(ent, false, state->effects);
 
@@ -5549,8 +7896,14 @@ void CL_LinkPacketEntities (void)
 	CSQC_DeltaEnd();
 #endif
 
+	if (r_refdef.flags & RDF_WORLDONLY)
+		return;
 	CLQ1_AddVisibleBBoxes();
 	CLQ1_AddVisibleHulls();
+	CLQ1_AddVisibleBrushes();	//FTESurf Patch 319
+	CLQ1_AddWireframeTools();	//FTESurf Patch 2325
+	CLQ1_AddHoverBrushes();	//FTESurf Patch 331
+	CLQ1_AddSurfView();	//FTESurf Patch 776
 
 #ifdef RTLIGHTS
 	R_EditLights_DrawLights();
@@ -6331,7 +8684,7 @@ void CL_LinkPlayers (void)
 			continue;	// not present this frame
 		}
 
-		CL_UpdateNetFrameLerpState(false, state->frame, 0, 0, &cl.lerpplayers[j], 0);
+		CL_UpdateNetFrameLerpState(false, state->frame, 0, 0, &cl.lerpplayers[j], 0, NULL);
 		cl.lerpplayers[j].sequence = cl.lerpentssequence;
 
 #ifdef CSQC_DAT
@@ -6443,8 +8796,14 @@ void CL_LinkPlayers (void)
 		ent->model = model;
 
 		ent->skinnum = state->skinnum;
+		//nettest Patch 131: NO bodygroup on the player path.  This `state` is a
+		//player_state_t, a different struct with its own much tighter wire
+		//format, and players in this mod do not use HL bodygroups - the viewmodel
+		//and the world weapon are separate entities.  Monsters go through the
+		//entity path above, which is what the report was about.
+		ent->body    = 0;
 
-		CL_LerpNetFrameState(&ent->framestate,	&cl.lerpplayers[j]);
+		CL_LerpNetFrameState(&ent->framestate,	&cl.lerpplayers[j], ent->model);	//nettest Patch 155
 
 		// set colormap
 		ent->playerindex = j;
@@ -6778,7 +9137,7 @@ void CL_LinkViewModel(void)
 	CLQ1_AddPowerupShell(V_AddEntity(&ent), true, playereffects);
 
 	//small hack to mask depth so only the front faces of the weaponmodel appear (no glitchy intra faces).
-	if (alpha < 1 && qrenderer == QR_OPENGL)
+	if (alpha < 1 && (qrenderer == QR_OPENGL || qrenderer == QR_VULKAN))	//FTESurf Patch 2851: Vulkan too
 	{
 		ent.forcedshader = 	R_RegisterShader("viewmodeldepthmask", SUF_NONE,
 				"{\n"
@@ -6802,6 +9161,145 @@ void CL_LinkViewModel(void)
 }
 
 //======================================================================
+
+#ifdef CSQC_DAT
+/*
+===============
+CL_AddCSQCPortalsToPmove
+
+FTESurf Patch 203, gap G4: the CSQC portals, as physents.
+
+pe->isportal was assigned in exactly one place in the whole engine before this
+patch -- sv_user.c's AddEntityToPmove -- so it was a server-only concept.  The
+client builds its physents from cl.inframes[...].packet_entities and nothing
+else, which means a portal that lives in CSQC (as ours does: the doors are
+static map entities, derived on both sides from the BSP entity lump rather than
+networked) was invisible to prediction.  The server would walk the player
+through the doorway and the client would predict them walking into the wall
+behind it, once per frame, forever -- a permanent rubber-band exactly at the
+place the player is trying to use.
+
+pmove.world is already &csqc_world (below), which is what PM_PortalTransform
+needs to call camera_transform, so this is the only piece that was missing.
+
+Walking w->portallist rather than the edict table is deliberate: World_LinkEdict
+puts SOLID_PORTAL entities on their own list precisely because portals must be
+considered regardless of distance (sv_user.c's AddPortalsToPmove says the same),
+and it is O(portals) rather than O(entities) on a path that runs every frame.
+
+Two limitations, stated rather than hidden:
+
+ * pe->info here is a CSQC entity number, while every other physent on the
+   client carries an SSQC one.  Nothing mixes them -- info reaches
+   PM_PortalTransform only for isportal physents, and PM_PortalTransform
+   resolves it against pmove.world, which is csqc_world -- except
+   pmove.skipent, which cl_pred.c sets to the player's SSQC entnum.  A CSQC
+   portal that happened to share that number would be skipped.
+ * a portal is only predicted while CSQC has it linked.  A door created after
+   the fact, or one whose camera_transform is not yet resolved, simply is not
+   in the list, and prediction falls back to "solid wall" for that frame.
+===============
+*/
+//FTESurf Patch 1905: the six lpd_* field lookups below, cached per CSQC VM (CL_PortalFieldsReset runs in CSQC_Shutdown,
+//which frees the field table the cache points into). By name each was a strcmp walk of every csprogs field, six per
+//portal per frame: ED_FindField was 1.2-1.5% of a bhop_canals main thread.
+static evalc_t cl_lpdcache[9];
+void CL_PortalFieldsReset(void)
+{
+	memset(cl_lpdcache, 0, sizeof(cl_lpdcache));
+}
+static void CL_AddCSQCPortalsToPmove (void)
+{
+	world_t		*w = &csqc_world;
+	link_t		*l, *next;
+	wedict_t	*check;
+	physent_t	*pent;
+
+	if (!w->progs)
+		return;
+
+#ifdef USEAREAGRID
+	for (l = w->portallist.l.next; l != &w->portallist.l; l = next)
+	{
+		next = l->next;
+		check = ((areagridlink_t*)l)->ed;
+#else
+	for (l = w->portallist.edicts.next; l != &w->portallist.edicts; l = next)
+	{
+		next = l->next;
+		check = (wedict_t*)EDICT_FROM_AREA(l);
+#endif
+		if (check->v->solid != SOLID_PORTAL)
+			continue;	//shouldn't happen; the unlink is what takes them off this list
+		if (!check->xv->camera_transform)
+			continue;	//PM_PortalTransform would PR_ExecuteProgram(0) and fault
+		if (!check->v->size[0])
+			continue;	//points are not meant to be solid -- same rule AddEntityToPmove uses
+
+		eval_t *contact = w->progs->GetEdictFieldValue(w->progs, (void*)check, "pg_contact", ev_float, &cl_lpdcache[6]);
+		qboolean practice = contact && contact->_float > 0;
+		if (practice)
+		{
+			if (cl.splitclients != 1 || cl.playerview[0].spectator || !contact || (int)contact->_float != cl.playerview[0].playernum + 1)
+				continue;
+			// In a mixed lobby, CSQC supplies this physent only for the
+			// recipient's current server-issued traversal grant.
+			if (strcmp(InfoBuf_ValueForKey(&cl.serverinfo, "sv_portalgun_stage"), "1") &&
+				strcmp(InfoBuf_ValueForKey(&cl.serverinfo, "sv_portalgun_lobbies"), "1"))
+			{
+#ifdef HAVE_SERVER
+				if (cls.netchan.remote_address.type != NA_LOOPBACK || !SV_ContactPortalsAllowed(
+					(wedict_t*)EDICT_NUM_PB(svprogfuncs, cl.playerview[0].playernum+1)))
+#endif
+					continue;
+			}
+		}
+		if (pmove.numphysent == MAX_PHYSENTS)
+			break;
+		pent = &pmove.physents[pmove.numphysent++];
+		memset(pent, 0, sizeof(*pent));
+		pent->model = NULL;		//ours are point entities sized with setsize
+		pent->isportal = practice ? PM_PORTAL_CONTACT : true;
+		if (practice)
+		{
+			eval_t *shelf = w->progs->GetEdictFieldValue(w->progs, (void*)check, "pg_shelf", ev_float, &cl_lpdcache[7]);
+			pent->portalshelf = shelf && shelf->_float == 1;
+		}
+		pent->scale = 1;
+		pent->info = NUM_FOR_EDICT(w->progs, (struct edict_s*)check);
+		VectorCopy (check->v->origin, pent->origin);
+		VectorCopy (check->v->angles, pent->angles);
+		VectorCopy (check->v->mins, pent->mins);
+		VectorCopy (check->v->maxs, pent->maxs);
+		{
+			static const char *fields[] = {"lpd_ob", "lpd_fb", "lpd_rb", "lpd_ub"};
+			int p;
+			eval_t *hw = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_hw", ev_float, &cl_lpdcache[0]);
+			eval_t *hh = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_hh", ev_float, &cl_lpdcache[1]);
+			if (hw && hh)
+			{
+				pent->portalhalf[0] = hw->_float;
+				pent->portalhalf[1] = hh->_float;
+			}
+			if (!practice)
+			{
+				eval_t *dst = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_dst", ev_entity, &cl_lpdcache[8]);
+				if (dst && dst->edict > 0 && (unsigned)dst->edict < w->num_edicts)
+				{
+					edict_t *partner = EDICT_NUM_PB(w->progs, dst->edict);
+					hw = w->progs->GetEdictFieldValue(w->progs, partner, "lpd_hw", ev_float, &cl_lpdcache[0]);
+					if (hw) pent->portalexitwidth = hw->_float;
+				}
+			}
+			for (p = 0; p < countof(fields); p++)
+			{
+				eval_t *basis = w->progs->GetEdictFieldValue(w->progs, (void*)check, fields[p], ev_vector, &cl_lpdcache[2 + p]);
+				if (basis) VectorCopy(basis->_vector, pent->portaltransform[p]);
+			}
+		}
+	}
+}
+#endif
 
 /*
 ===============
@@ -6829,6 +9327,17 @@ void CL_SetSolidEntities (void)
 	VectorClear (pmove.physents[0].origin);
 	pmove.physents[0].info = 0;
 	pmove.numphysent = 1;
+
+	/* P203: immediately after the world and before the packet entities.  Two
+	   reasons, both structural rather than aesthetic.  A map with enough networked
+	   entities to reach MAX_PHYSENTS would otherwise drop the portals, which are
+	   the few physents the player cannot do without.  And PM_PlayerTrace's
+	   world-is-allsolid recovery only scans FORWARD from the entity it is testing
+	   for portals to carve with (pmovetst.c, `for (j = i+1; ...)`), so a portal
+	   that sits before the world in the array can never be found by it. */
+#ifdef CSQC_DAT
+	CL_AddCSQCPortalsToPmove ();
+#endif
 
 	frame = &cl.inframes[cl.validsequence&UPDATE_MASK];
 	pak = &frame->packet_entities;
@@ -6886,9 +9395,23 @@ void CL_SetSolidEntities (void)
 		VectorCopy(state->origin, pent->origin);
 		pent->info = state->number;
 
+		/* FTESurf Patch 280: func_slide.  The tag rides in skinnum exactly as the
+		   ladder/water overrides below do, but it is not a contents value: no
+		   case below matches it, so the physent stays SOLID with
+		   forcecontentsmask 0 -- byte-for-byte what a skin-0 brush gets -- and
+		   only the flag byte is kept for the movement.  The server feeds its own
+		   pmove the identical byte from the identical .skin (sv_user.c
+		   AddEntityToPmove), which is what makes the slide predictable. */
+		pent->slideflags = PMSLIDE_FLAGS_FROM_SKIN((int)state->skinnum);
+
 		switch((int)state->skinnum)
 		{
 		case 0:
+			break;
+		case Q1CONTENTS_EMPTY:
+			// P919: match server AddEntityToPmove for authored skin=-1 illusionaries.
+			pent->nonsolid = true;
+			pent->forcecontentsmask = FTECONTENTS_EMPTY;
 			break;
 		case Q1CONTENTS_LADDER:
 			pent->nonsolid = true;
@@ -7072,6 +9595,7 @@ void CL_ClearEntityLists(void)
 	cl_numstrisidx = 0;
 	cl_numstrisvert = 0;
 	cl_numstris = 0;
+	cl_worldmesh.reach = 0;	//FTESurf Patch 2717
 }
 void CL_FreeVisEdicts(void)
 {

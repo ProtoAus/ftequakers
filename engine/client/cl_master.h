@@ -119,8 +119,8 @@ typedef struct serverdetailedinfo_s
 		char name[64];
 		char skin[16];	//is this even useful?
 		char team[16];
-		char topc;
-		char botc;
+		qbyte topc;	//palette indexes, never negative (char is signed on most targets)
+		qbyte botc;
 		qbyte isspec;
 	} players[MAX_CLIENTS];
 } serverdetailedinfo_t;

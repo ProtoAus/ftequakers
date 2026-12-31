@@ -40,6 +40,7 @@ vec2_t			draw_mesh_st[DRAW_QUADS];
 static avec4_t	draw_mesh_colors[DRAW_QUADS];
 index_t			r_quad_indexes[DRAW_QUADS*6];
 unsigned int	r2d_be_flags;
+int				r2d_coverage;	//FTESurf Patch 871: VF_RT_COVERAGE (gl_backend.c's 2D blends, pr_menu.c's clip)
 
 struct
 {
@@ -287,7 +288,8 @@ void R2D_Init(void)
 		nogloss[i] = glossval;
 		nonorm[i] = normval;
 	}
-	missing_texture = R_LoadTexture8("no_texture", 16, 16, (unsigned char*)(r_notexture_mip+1), IF_NOALPHA|IF_NOGAMMA|IF_NOPURGE, 0);
+	// P918: point-sample only the shared missing diffuse (including its PNG replacement).
+	missing_texture = R_LoadTexture8("no_texture", 16, 16, (unsigned char*)(r_notexture_mip+1), IF_NOALPHA|IF_NOGAMMA|IF_NOPURGE|IF_NEAREST, 0);
 	missing_texture_gloss = R_LoadTexture("no_texture_gloss", 4, 4, TF_RGBA32, (unsigned char*)nogloss, IF_NOGAMMA|IF_NOPURGE);
 	missing_texture_normal = R_LoadTexture("no_texture_normal", 4, 4, TF_RGBA32, (unsigned char*)nonorm, IF_NOGAMMA|IF_NOPURGE);
 	translate_texture = r_nulltex;
@@ -645,6 +647,10 @@ apic_t *R2D_LoadAtlasedPic(const char *name)
 	return apic;
 }
 
+void R2D_GetImageColours(float *rgba)
+{
+	Vector4Copy(draw_active_colour, rgba);
+}
 void R2D_ImageColours(float r, float g, float b, float a)
 {
 	draw_active_colour[0] = r;
@@ -692,21 +698,28 @@ void R2D_ImageFlush(void)
 	R2D_Flush = NULL;
 	draw_active_shader = NULL;
 }
-//awkward and weird to use
-void R2D_Image(float x, float y, float w, float h, float s1, float t1, float s2, float t2, mpic_t *pic)
+qboolean R2D_ImageReady(const mpic_t *pic)
 {
 	int i;
 	if (!pic)
-		return;
+		return false;
 
-	//don't draw pics if they have an image which is still loading.
+	// Don't queue a draw while its images are still loading.
 	for (i = 0; i < pic->numpasses; i++)
 	{
 		if (pic->passes[i].texgen == T_GEN_SINGLEMAP && pic->passes[i].anim_frames[0] && pic->passes[i].anim_frames[0]->status == TEX_LOADING)
-			return;
+			return false;
 		if (pic->passes[i].texgen == T_GEN_DIFFUSE && pic->defaulttextures->base && pic->defaulttextures->base->status == TEX_LOADING)
-			return;
+			return false;
 	}
+	return true;
+}
+
+//awkward and weird to use
+void R2D_Image(float x, float y, float w, float h, float s1, float t1, float s2, float t2, mpic_t *pic)
+{
+	if (!R2D_ImageReady(pic))
+		return;
 
 	if (draw_active_shader != pic || draw_active_flags != r2d_be_flags || R2D_Flush != R2D_ImageFlush || draw_mesh.numvertexes+4 > DRAW_QUADS)
 	{
@@ -740,6 +753,40 @@ void R2D_Image(float x, float y, float w, float h, float s1, float t1, float s2,
 	draw_mesh.numvertexes += 4;
 	draw_mesh.numindexes += 6;
 }
+void R2D_ProjectionImage(float x, float y, float w, float h, float vieww, float viewh, mpic_t *pic)
+{
+	float s1, s2, t1, t2;
+
+	if (r_projection.ival == PROJ_EQUIRECTANGULAR)
+	{
+		// Keep the VR screenshot's [0,1] coordinates.
+		s1 = 0;
+		s2 = t1 = 1;
+		t2 = 0;
+	}
+	else
+	{
+		float u = 0.5f, v = 0.5f;
+		if (r_projection.ival == PROJ_PANORAMA)
+			v = viewh / vieww * ffov.value / 90;
+		else if (vieww > viewh)
+			v *= viewh / vieww;
+		else
+			u *= vieww / viewh;
+		s1 = -u;
+		s2 = u;
+		t1 = v;
+		t2 = -v;
+	}
+
+	// The faces must keep their normal cubemap orientation. Mirror the final
+	// lookup horizontally, not each face (which would leave its seams mismatched).
+	if (r_xflip.ival)
+		R2D_Image(x, y, w, h, s2, t1, s1, t2, pic);
+	else
+		R2D_Image(x, y, w, h, s1, t1, s2, t2, pic);
+}
+
 void R2D_Image2dQuad(vec2_t const*points, vec2_t const*texcoords, vec4_t const*rgba, mpic_t *pic)
 {
 	int i;
@@ -1147,7 +1194,7 @@ int R2D_Font_ListSystemFonts(const char *fname, qofs_t fsize, time_t modtime, vo
 {
 	char tmp[MAX_QPATH];
 	COM_StripExtension(fname, tmp, sizeof(tmp));
-	Con_Printf("^[/gl_font %s^]\n", tmp);
+	Con_Printf("^[/gl_font %s%s^]\n", tmp, Cmd_LinkTag(tmp, NULL));
 	return true;
 }
 #endif
@@ -1224,9 +1271,9 @@ void R2D_Font_Changed(void)
 							if (oldfam)
 								Con_Printf("\n");
 							oldfam = family;
-							Con_Printf("^["S_COLOR_WHITE"%s\\type\\/gl_font %s^]: ", family, family);
+							Con_Printf("^["S_COLOR_WHITE"%s\\type\\/gl_font %s%s^]: ", family, family, Cmd_LinkTag(family, NULL));
 						}
-						Con_Printf(" \t^[%s\\type\\/gl_font %s?style=%s^]", style, family, style);
+						Con_Printf(" \t^[%s\\type\\/gl_font %s?style=%s%s^]", style, family, style, Cmd_LinkTag(family, style));
 					}
 				}
 				if (oldfam)
@@ -1565,14 +1612,22 @@ void R2D_PolyBlend (void)
 }
 
 //for lack of hardware gamma
+//FTESurf Patch 1914: does R2D_BrightenScreen draw a pass over the finished frame? r_latewarp stands aside then (its
+//HUD layer would receive a pass meant for the whole picture). The same tests, in the same order.
+qboolean R2D_BrightenScreenActive(void)
+{
+	if (fabs(v_contrast.value - 1.0) < 0.05 && fabs(v_contrastboost.value - 1.0) < 0.05 && fabs(v_brightness.value - 0) < 0.05 && fabs(v_gamma.value - 1) < 0.05)
+		return false;
+	return !(r2d_canhwgamma || V_UseSceneGamma());
+}
 void R2D_BrightenScreen (void)
 {
 	float f;
-
-	RSpeedMark();
+	RSpeedLocals();
 
 	if (fabs(v_contrast.value - 1.0) < 0.05 && fabs(v_contrastboost.value - 1.0) < 0.05 && fabs(v_brightness.value - 0) < 0.05 && fabs(v_gamma.value - 1) < 0.05)
 		return;
+	RSpeedRemark();	//FTESurf Patch 782: after the early return, which used to leave this bracket open
 
 	//don't go crazy with brightness. that makes it unusable and is thus unsafe - and worse, lots of people assume its based around 1 (like gamma and contrast are). cap to 0.5
 	if (v_brightness.value > 0.5)
@@ -1580,8 +1635,11 @@ void R2D_BrightenScreen (void)
 	if (v_contrast.value < 0.5)
 		v_contrast.value = 0.5;
 
-	if (r2d_canhwgamma || vid_hardwaregamma.ival == 4)
+	if (r2d_canhwgamma || V_UseSceneGamma())
+	{
+		RSpeedEnd(RSPEED_PALETTEFLASHES);
 		return;
+	}
 
 	TRACE(("R2D_BrightenScreen: brightening\n"));
 	if ((v_gamma.value != 1 || v_contrast.value > 3 || v_contrastboost.value != 1) && shader_gammacb->prog)

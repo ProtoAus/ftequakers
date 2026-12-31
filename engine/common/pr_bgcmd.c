@@ -9,8 +9,21 @@
 #include "sv_sql.h"
 #endif
 #include "fs.h"
+#ifndef CLIENTONLY
+#include "sv_held_file.h"
+#endif
 
 #include <ctype.h>
+#if defined(_WIN32)
+#include "winquake.h"
+#elif defined(__unix__) || defined(__APPLE__)
+#include <errno.h>
+#include <sys/stat.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+#endif
 
 #define VMUTF8 utf8_enable.ival
 #define VMUTF8MARKUP false
@@ -33,12 +46,31 @@ cvar_t	pr_fixbrokenqccarrays = CVARFD("pr_fixbrokenqccarrays", "0", CVAR_MAPLATC
 cvar_t pr_tempstringcount = CVARD("pr_tempstringcount", "", "Obsolete. Set to 16 if you want to recycle+reuse the same 16 tempstring references and break lots of mods.");
 cvar_t pr_tempstringsize = CVARD("pr_tempstringsize", "4096", "Obsolete");
 #ifdef MULTITHREAD
-cvar_t pr_gc_threaded = CVARD("pr_gc_threaded", "1", "Says whether to use a separate thread for tempstring garbage collections. This avoids main-thread stalls but at the expense of more memory usage.");
+//FTESurf Patch 222: CVAR_NOSAVE.  Value 2 disables the collector for BOTH VMs
+//(pr_csqc.c and pr_cmds.c latch it at VM creation) and leaks every tempstring for the
+//life of the VM -- fine for a 30-second diagnostic run, unbounded for a server or a long
+//session, and this binary is shared with the game at C:\FTEQuake.  cfg_save writes any
+//changed non-default cvar unless it is NOSET/NOSAVE (cvar.c), so without this flag a
+//diagnostic run could bake "2" into a config and quietly disable the GC forever.
+cvar_t pr_gc_threaded = CVARFD("pr_gc_threaded", "1", CVAR_NOSAVE, "Says whether to use a separate thread for tempstring garbage collections. This avoids main-thread stalls but at the expense of more memory usage. 2 is a FTESurf DIAGNOSTIC value that disables the collector outright, leaking every tempstring for the life of the VM -- see PR_RunGC.");
 #else
-cvar_t pr_gc_threaded = CVARFD("pr_gc_threaded", "0", CVAR_NOSET|CVAR_NOSAVE, "Says whether to use a separate thread for tempstring garbage collections. This avoids main-thread stalls but at the expense of more memory usage.");
+cvar_t pr_gc_threaded = CVARFD("pr_gc_threaded", "0", CVAR_NOSET|CVAR_NOSAVE, "Says whether to use a separate thread for tempstring garbage collections. This avoids main-thread stalls but at the expense of more memory usage. 2 is a FTESurf DIAGNOSTIC value that disables the collector outright, leaking every tempstring for the life of the VM -- see PR_RunGC.");
 #endif
+cvar_t pr_gc_writewatch = CVARFD("pr_gc_writewatch", "1", CVAR_NOSAVE, "Debug: faster game script memory cleanup. 1 on, 0 off, 2 also checks it. Applies when the game loads.");
 cvar_t	pr_sourcedir = CVARD("pr_sourcedir", "src", "Subdirectory where your qc source is located. Used by the internal compiler and qc debugging functionality.");
 cvar_t pr_enable_uriget = CVARD("pr_enable_uriget", "1", "Allows gamecode to make direct http requests");
+#if defined(MENU_DAT) && !defined(SERVERONLY) && defined(WEBCLIENT)
+//FTESurf Patch 2398: where the Review tab sends the game review token (the token itself is not a cvar: see
+//UI_ReviewToken_f). https://host[:port], or http to loopback for a local test server.
+static cvar_t ui_review_origin = CVARFD("ui_review_origin", "https://play.proto.bar", CVAR_NOTFROMSERVER,
+	"Where the Review tab sends the game review token: https://host[:port], or http://127.0.0.1:port for a local test server.");
+//The copy the menu's Review tab opened and its map, for the client's game code after the map change. Set by the player's own menu only.
+static cvar_t ui_review_id = CVARFD("ui_review_id", "", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "The review copy the Review tab is opening.");
+static cvar_t ui_review_map = CVARFD("ui_review_map", "", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "The map of ui_review_id.");
+static cvar_t ui_review_start = CVARFD("ui_review_start", "", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "When the Review tab opened ui_review_id.");
+static cvar_t ui_review_sha = CVARFD("ui_review_sha", "", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "The sha256 of ui_review_id's file.");
+static void UI_ReviewToken_f(void);
+#endif
 cvar_t pr_enable_profiling = CVARD("pr_enable_profiling", "0", "Enables profiling support. Will run more slowly. Change the map and then use the profile_ssqc/profile_csqc commands to see the results.");
 #ifdef HAVE_CLIENT
 cvar_t pr_precachepic_slow = CVARD("pr_precachepic_slow", "0", "Legacy setting. Should be set to 0 where supported.");
@@ -56,6 +88,7 @@ void *PR_PointerToNative_MoInvalidate(pubprogfuncs_t *inst, pint_t ptr, size_t o
 #include "xmmintrin.h"
 #endif
 
+static cvar_t pr_find_index = CVARD("pr_find_index", "1", "Game code finds entities by name with the help of a hash. 0 compares every name, 2 does both and reports a difference.");
 void PF_Common_RegisterCvars(void)
 {
 #ifndef QUAKETC
@@ -87,6 +120,7 @@ void PF_Common_RegisterCvars(void)
 
 
 	Cvar_Register (&sv_gameplayfix_blowupfallenzombies, cvargroup_progs);
+	Cvar_Register (&pr_find_index, cvargroup_progs);	//FTESurf Patch 3030
 	Cvar_Register (&sv_gameplayfix_findradiusdistancetobox, cvargroup_progs);
 	Cvar_Register (&sv_gameplayfix_linknonsolid, cvargroup_progs);
 	Cvar_Register (&sv_gameplayfix_droptofloorstartsolid, cvargroup_progs);
@@ -99,14 +133,35 @@ void PF_Common_RegisterCvars(void)
 	Cvar_Register (&pr_tempstringcount, cvargroup_progs);
 	Cvar_Register (&pr_tempstringsize, cvargroup_progs);
 	Cvar_Register (&pr_gc_threaded, cvargroup_progs);
+	Cvar_Register (&pr_gc_writewatch, cvargroup_progs);
 #ifdef WEBCLIENT
 	Cvar_Register (&pr_enable_uriget, cvargroup_progs);
+#endif
+#if defined(MENU_DAT) && !defined(SERVERONLY) && defined(WEBCLIENT)
+	Cvar_Register (&ui_review_origin, cvargroup_progs);
+	Cvar_Register (&ui_review_id, cvargroup_progs);
+	Cvar_Register (&ui_review_map, cvargroup_progs);
+	Cvar_Register (&ui_review_start, cvargroup_progs);
+	Cvar_Register (&ui_review_sha, cvargroup_progs);
+	{	//review round 2: a cvar of the name (a config line, an old build) would block the command: empty it, keep it
+		//out of configs and gamecode, and say so
+		cvar_t *v = Cvar_FindVar("ui_review_token");
+		if (v)
+		{
+			v->flags |= CVAR_NOUNSAFEEXPAND|CVAR_NOTFROMSERVER|CVAR_NOSAVE;
+			Cvar_ForceSet(v, "");
+			Con_Printf(CON_WARNING "ui_review_token was set as a cvar and is now empty: type ui_review_token <token> in the console\n");
+		}
+	}
+	if (!Cmd_Exists("ui_review_token"))
+		Cmd_AddCommandD("ui_review_token", UI_ReviewToken_f, "Admins: ui_review_token <token> keeps the game review token from the website (Admin > Review) for the Review tab; ui_review_token \"\" forgets it. Only from your own console.");
 #endif
 	Cvar_Register (&pr_enable_profiling, cvargroup_progs);
 	Cvar_Register (&pr_sourcedir, cvargroup_progs);
 	Cvar_Register (&pr_fixbrokenqccarrays, cvargroup_progs);
 	Cvar_Register (&utf8_enable, cvargroup_progs);
 	Cvar_Register (&pr_autocreatecvars, cvargroup_progs);
+	{ extern cvar_t pr_cvarslots; Cvar_Register (&pr_cvarslots, cvargroup_progs); }	//FTESurf Patch 1911
 #ifdef HAVE_CLIENT
 	Cvar_Register (&pr_precachepic_slow, cvargroup_progs);
 #endif
@@ -257,6 +312,17 @@ qboolean QCExternalDebuggerCommand(char *text)
 
 	if (!isPlugin)
 		return false;
+#if defined(CSQC_DAT) && !defined(SERVERONLY)
+	{	//FTESurf Patch 1576: connected without cheats the debugger gets nothing but its window handle
+		extern qboolean CSQC_DebugAllowed(void);
+		if (!CSQC_DebugAllowed() &&
+			(!strncmp(text, "qcjump ", 7) || !strncmp(text, "qcreload", 8) || !strncmp(text, "qcbreakpoint ", 13)))
+		{
+			Con_Printf("Debugger command refused while connected without cheats\n");
+			return true;
+		}
+	}
+#endif
 	if ((!strncmp(text, "qcstep", 6) && (text[6] == 0 || text[6] == ' ')) || (!strncmp(text, "qcresume", 8) && (text[8] == 0 || text[8] == ' ')))
 	{
 //		int l;
@@ -400,6 +466,14 @@ qboolean QCExternalDebuggerCommand(char *text)
 
 int QDECL QCEditor (pubprogfuncs_t *prinst, const char *filename, int *line, int *statement, int firststatement, char *reason, pbool fatal)
 {
+#if defined(CSQC_DAT) && !defined(SERVERONLY)
+	{	//FTESurf Patch 1576: never stop in the client's game code while connected without cheats
+		extern world_t csqc_world;
+		extern qboolean CSQC_DebugAllowed(void);
+		if (prinst && prinst == csqc_world.progs && !CSQC_DebugAllowed())
+			return fatal ? DEBUG_TRACE_ABORTERROR : DEBUG_TRACE_OFF;
+	}
+#endif
 //#if defined(_WIN32) && !defined(FTE_SDL) && !defined(_XBOX)
 	if (isPlugin >= 2)
 	{
@@ -592,8 +666,16 @@ int PR_DPrintf (const char *fmt, ...)
 	return PR_Print(true, msg);
 }
 
-#define MAX_TEMPSTRS	((int)pr_tempstringcount.value)
-#define MAXTEMPBUFFERLEN	((int)pr_tempstringsize.value)
+//Both settings are floats, and a map's worldspawn keys can force them after a VM starts: never cast NaN, an infinity
+//or a value outside int's range, and keep a pool's slot size and count as they were when it was made (in prinst->user).
+static int PR_TempStringSetting(float v, int lo, int hi, int nan)
+{
+	if (v != v)
+		return nan;
+	return (v < lo) ? lo : (v > hi) ? hi : (int)v;
+}
+#define MAX_TEMPSTRS		PR_TempStringSetting(pr_tempstringcount.value, 0, 1024, 0)
+#define MAXTEMPBUFFERLEN	PR_TempStringSetting(pr_tempstringsize.value, 256, 65536, 4096)	//PF_InitTempStrings' floor is 256
 string_t PR_TempString(pubprogfuncs_t *prinst, const char *str)
 {
 	char *tmp;
@@ -603,16 +685,17 @@ string_t PR_TempString(pubprogfuncs_t *prinst, const char *str)
 	if (!str || !*str)
 		return 0;
 
-	if (prinst->user.tempstringnum == MAX_TEMPSTRS)
+	if (prinst->user.tempstringnum >= prinst->user.tempstringcount)
 		prinst->user.tempstringnum = 0;
-	tmp = prinst->user.tempstringbase + (prinst->user.tempstringnum++)*MAXTEMPBUFFERLEN;
+	tmp = prinst->user.tempstringbase + (prinst->user.tempstringnum++)*prinst->user.tempstringsize;
 
-	Q_strncpyz(tmp, str, MAXTEMPBUFFERLEN);
+	Q_strncpyz(tmp, str, prinst->user.tempstringsize);
 	return tmp - prinst->stringtable;
 }
 
 void PF_InitTempStrings(pubprogfuncs_t *prinst)
 {
+	char *base;
 	if (pr_tempstringcount.value > 0 && pr_tempstringcount.value < 2)
 		pr_tempstringcount.value = 2;
 	if (pr_tempstringsize.value < 256)
@@ -620,10 +703,21 @@ void PF_InitTempStrings(pubprogfuncs_t *prinst)
 	pr_tempstringcount.flags |= CVAR_NOSET;
 	pr_tempstringsize.flags |= CVAR_NOSET;
 
-	if (pr_tempstringcount.value >= 2)
-		prinst->user.tempstringbase = prinst->AddString(prinst, "", MAXTEMPBUFFERLEN*MAX_TEMPSTRS, false);
-	else
-		prinst->user.tempstringbase = 0;
+	prinst->user.tempstringcount = MAX_TEMPSTRS;
+	prinst->user.tempstringsize = MAXTEMPBUFFERLEN;
+	prinst->user.tempstringbase = 0;
+	if (prinst->user.tempstringcount >= 2)
+	{	//a VM block without room ends the engine (Sys_Error) rather than failing, so check first. +256: the allocator's header and rounding
+		unsigned int need = prinst->user.tempstringsize*prinst->user.tempstringcount + 256;
+		if (prinst->stringtablesize >= prinst->stringtablemaxsize || prinst->stringtablemaxsize - prinst->stringtablesize <= need)
+			Con_Printf(CON_WARNING "pr_tempstringcount: no room for %u bytes of tempstrings in this VM; not used\n", need);
+		else
+		{
+			base = prinst->AddString(prinst, "", prinst->user.tempstringsize*prinst->user.tempstringcount, false);
+			if (base != prinst->stringtable)	//AddString's answer when its free list looks corrupt
+				prinst->user.tempstringbase = base;
+		}
+	}
 	prinst->user.tempstringnum = 0;
 }
 
@@ -664,9 +758,10 @@ void VARGS PR_BIError(pubprogfuncs_t *progfuncs, char *format, ...)
 pbool QDECL QC_WriteFile(const char *name, void *data, int len)
 {
 	char buffer[256];
+	if (len < 0 || strlen(name) >= sizeof(buffer))
+		return false;
 	Q_snprintfz(buffer, sizeof(buffer), "%s", name);
-	COM_WriteFile(buffer, FS_GAMEONLY, data, len);
-	return true;
+	return COM_WriteFile(buffer, FS_GAMEONLY, data, len);
 }
 
 //a little loop so we can keep track of used mem
@@ -1236,6 +1331,52 @@ void QCBUILTIN PF_getsurfacenearpoint(pubprogfuncs_t *prinst, struct globalvars_
 	}
 }
 
+#ifndef SERVERONLY
+// P2452: GM_TraceTexture accepts only a clipped point within two units.
+// Unlike #438 this need not find a distant nearest face on a miss. Keep the
+// same model-local order, strict tie break and triangle clip for candidates.
+static int Mod_SurfaceContact(model_t *model, pvec3_t point)
+{
+	const contactbounds_t *bounds = Mod_ContactBounds(model);
+	msurface_t *surf;
+	pvec3_t clipped;
+	float best = FLT_MAX;
+	int i, hit = -1;
+
+	if (!bounds)
+	{
+		surf = Mod_GetSurfaceNearPoint(model, point);
+		return surf ? surf - model->surfaces - model->firstmodelsurface : -1;
+	}
+	for (i = 0; i < model->nummodelsurfaces; i++, bounds++)
+	{
+		float dist;
+		// Pad by an extra unit for float noise at seams. QC still tests
+		// the actual clipped point, including on the unindexed fallback.
+		if (point[0] < bounds->mins[0]-3 || point[0] > bounds->maxs[0]+3 ||
+			point[1] < bounds->mins[1]-3 || point[1] > bounds->maxs[1]+3 ||
+			point[2] < bounds->mins[2]-3 || point[2] > bounds->maxs[2]+3)
+			continue;
+		surf = model->surfaces + model->firstmodelsurface + i;
+		dist = getsurface_clippointtri(model, surf, point, clipped, best);
+		if (dist < best)
+		{
+			best = dist;
+			hit = i;
+		}
+	}
+	return hit;
+}
+
+void QCBUILTIN PF_getsurfacecontact(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	world_t *w = prinst->parms->user;
+	wedict_t *ent = G_WEDICT(prinst, OFS_PARM0);
+	model_t *model = w->Get_CModel(w, ent->v->modelindex);
+	G_FLOAT(OFS_RETURN) = model && model->type == mod_brush ? Mod_SurfaceContact(model, G_VECTOR(OFS_PARM1)) : -1;
+}
+#endif
+
 // #439 vector(entity e, float s, vector p) getsurfaceclippedpoint (DP_QC_GETSURFACE)
 void QCBUILTIN PF_getsurfaceclippedpoint(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
@@ -1456,6 +1597,7 @@ void QCBUILTIN PF_setattachment(pubprogfuncs_t *prinst, struct globalvars_s *pr_
 
 	e->xv->tag_entity = EDICT_TO_PROG(prinst, tagentity);
 	e->xv->tag_index = tagidx;
+	ED_WRITTEN(prinst, e);
 }
 
 #ifndef TERRAIN
@@ -1717,6 +1859,12 @@ void QCBUILTIN PF_FindString (pubprogfuncs_t *prinst, struct globalvars_s *pr_gl
 	}
 	else
 	{	//should be safe to assume that null is empty and thus never a match. speed
+		int found = pr_find_index.ival ? PR_FindStringField(prinst, f, e+1, s) : -1;	//FTESurf Patch 3030
+		if (found >= 0 && pr_find_index.ival != 2)
+		{
+			RETURN_EDICT(prinst, WEDICT_NUM_PB(prinst, found));	//0 is the world
+			return;
+		}
 		for (e++ ; e < *prinst->parms->num_edicts ; e++)
 		{
 			ed = WEDICT_NUM_PB(prinst, e);
@@ -1727,10 +1875,14 @@ void QCBUILTIN PF_FindString (pubprogfuncs_t *prinst, struct globalvars_s *pr_gl
 				continue;
 			if (!strcmp(PR_GetString(prinst, t),s))
 			{
+				if (found >= 0 && found != e)
+					Con_Printf(CON_ERROR"pr_find_index: \"%s\" is entity %i, not %i\n", s, e, found);
 				RETURN_EDICT(prinst, ed);
 				return;
 			}
 		}
+		if (found > 0)
+			Con_Printf(CON_ERROR"pr_find_index: \"%s\" is no entity, not %i\n", s, found);
 	}
 
 	RETURN_EDICT(prinst, *prinst->parms->edicts);
@@ -1930,6 +2082,38 @@ void QCBUILTIN PF_cvar_description (pubprogfuncs_t *prinst, struct globalvars_s 
 		G_INT(OFS_RETURN) = 0;
 }
 
+//FTESurf Patch 2302: float(string name, string desc) cvar_setdescription -- what the console shows under a cvar the
+//game code (or the player) created, or under a console command the game code registered: QC cvars otherwise read
+//"QC created vars" and QC commands nothing. Engine cvars and described engine commands keep their own. 1 if set.
+void QCBUILTIN PF_cvar_setdescription (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const char	*name = PR_GetStringOfs(prinst, OFS_PARM0);
+	const char	*desc = PR_GetStringOfs(prinst, OFS_PARM1);
+	cvar_t *var;
+	G_FLOAT(OFS_RETURN) = 0;
+	if (!name || !*name || !desc || !*desc)
+		return;
+	var = Cvar_FindVar(name);
+	if (var)
+	{
+		if (var->flags & CVAR_USERCREATED)
+		{
+			desc = Cvar_KeepDescription(desc);
+			if (desc)
+			{
+				var->description = desc;
+				G_FLOAT(OFS_RETURN) = 1;
+			}
+		}
+		return;
+	}
+	if (!Cmd_Exists(name))
+		return;
+	desc = Cvar_KeepDescription(desc);
+	if (desc && Cmd_SetGameDescription(name, desc))
+		G_FLOAT(OFS_RETURN) = 1;
+}
+
 //float(string name) cvar_type
 void QCBUILTIN PF_cvar_type (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
@@ -2001,7 +2185,15 @@ void QCBUILTIN PF_cvar_setf (pubprogfuncs_t *prinst, struct globalvars_s *pr_glo
 void QCBUILTIN PF_registercvar (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	const char *name = PR_GetStringOfs(prinst, OFS_PARM0);
-	const char *value = (prinst->callargc>2)?PR_GetStringOfs(prinst, OFS_PARM1):"";
+	//The default value is PARM1, so it must be gated on callargc>1, not >2.
+	//With the >2 test the documented two-argument DP_QC_REGISTERCVAR form
+	//	registercvar("hud_scale", "2")
+	//silently created the cvar as the EMPTY STRING -- so every QC that used
+	//the standard signature got 0 back from cvar() forever after, with no
+	//warning. (nettest works around this in CVar_DoRegister by force-setting
+	//when cvar_string() comes back empty; that workaround simply stops firing
+	//now.) dpflags below IS at PARM2 and its >2 test is correct.
+	const char *value = (prinst->callargc>1)?PR_GetStringOfs(prinst, OFS_PARM1):"";
 	int dpflags = (prinst->callargc>2)?G_FLOAT(OFS_PARM2):0;
 	int realflags = 0;
 	name = PR_GetStringOfs(prinst, OFS_PARM0);
@@ -2043,12 +2235,9 @@ void QCBUILTIN PF_memalloc (pubprogfuncs_t *prinst, struct globalvars_s *pr_glob
 	if (size <= 0 || size > 0x01000000)
 		ptr = NULL;	//don't let them abuse things too much. values that are too large might overflow.
 	else
-		ptr = prinst->AddressableAlloc(prinst, size);
+		ptr = prinst->AddressableAlloc(prinst, size);	//cleared by PR_memalloc (FTESurf Patch 2731: it was again here)
 	if (ptr)
-	{
-		memset(ptr, 0, size);
 		G_INT(OFS_RETURN) = (char*)ptr - prinst->stringtable;
-	}
 	else
 	{
 		G_INT(OFS_RETURN) = 0;
@@ -2080,6 +2269,13 @@ void QCBUILTIN PF_memfree (pubprogfuncs_t *prinst, struct globalvars_s *pr_globa
 	void *cptr = prinst->stringtable + G_INT(OFS_PARM0);
 	if (qcptr)
 		prinst->AddressableFree(prinst, cptr);
+}
+//FTESurf Patch 763: float(__variant *ptr) memnostrings: the QC's promise that this memalloc block never
+//holds a string, so the tempstring GC skips it (PR_AddressableNoStrings). 1 when it is skipped.
+void QCBUILTIN PF_memnostrings (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	int qcptr = G_INT(OFS_PARM0);
+	G_FLOAT(OFS_RETURN) = (qcptr > 0 && PR_AddressableNoStrings(prinst, prinst->stringtable + qcptr));
 }
 void QCBUILTIN PF_memcmp (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
@@ -2578,8 +2774,131 @@ typedef struct {
 	size_t ofs;
 	pubprogfuncs_t *prinst;
 	long accessmode;
+	void *sha256context;
+	qofs_t sha256length, sha256count;
+	qboolean sha256failed;
+	qboolean pack;	//FTESurf Patch 2727: file_pack asked for it
 } pf_fopen_files_t;
 static pf_fopen_files_t pf_fopen_files[MAX_QC_FILES];
+#if defined(CSQC_DAT) && !defined(SERVERONLY) && defined(AVAIL_GZDEC)
+static void PF_Pack_Forget(const char *name);	//FTESurf Patch 2727, below
+//a save's file as it was written, when PF_Pack_Store has gzipped it since. Loose files are not unpacked by FS_OpenVFS.
+static vfsfile_t *PF_Pack_Open(const char *name, vfsfile_t *f)
+{
+	qbyte magic[2], tail[4];
+	qofs_t len;
+	if (!f || strncmp(name, "data/saves/", 11))
+		return f;
+	if (VFS_READ(f, magic, 2) != 2 || magic[0] != 0x1f || magic[1] != 0x8b)
+	{
+		VFS_SEEK(f, 0);
+		return f;
+	}
+	//its last four bytes say how long it unpacks: FS_DecompressGZip takes a file cut short for a shorter one
+	len = VFS_GETLEN(f);
+	if (len < 18 || !VFS_SEEK(f, len-4) || VFS_READ(f, tail, 4) != 4 || !VFS_SEEK(f, 0))
+	{
+		VFS_CLOSE(f);
+		return NULL;
+	}
+	f = FS_DecompressGZip(f, VFSPIPE_Open(1, true));	//closes it
+	if (f && (unsigned int)VFS_GETLEN(f) != (tail[0] | (tail[1]<<8) | (tail[2]<<16) | ((unsigned int)tail[3]<<24)))
+	{
+		Con_Printf(CON_WARNING"%s is damaged\n", name);
+		VFS_CLOSE(f);
+		return NULL;
+	}
+	return f;
+}
+#else
+#define PF_Pack_Forget(n)
+#define PF_Pack_Open(n,f) (f)
+#endif
+
+static void PF_FileHashFail(pf_fopen_files_t *f)
+{
+	if (f->sha256context)
+		BZ_Free(f->sha256context);
+	f->sha256context = NULL;
+	f->sha256failed = true;
+}
+
+//An interrupted hash is terminal for this open handle, even after seeking back.
+static void PF_FileHashInterrupt(pf_fopen_files_t *f)
+{
+	if (f->sha256context)
+		PF_FileHashFail(f);
+}
+
+void QCBUILTIN PF_file_sha256_step(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float handle = G_FLOAT(OFS_PARM0);
+	int fnum, budget = G_INT(OFS_PARM1), count, i;
+	pf_fopen_files_t *f;
+	qofs_t length, cursor;
+	qbyte buffer[4096], digest[32];
+	char hex[65];
+	static const char digits[] = "0123456789abcdef";
+
+	RETURN_TSTRING("!");
+	if (!(handle >= FIRST_QC_FILE_INDEX && handle < FIRST_QC_FILE_INDEX + MAX_QC_FILES))
+		return;
+	fnum = (int)handle - FIRST_QC_FILE_INDEX;
+	if (handle != fnum + FIRST_QC_FILE_INDEX)
+		return;
+	f = &pf_fopen_files[fnum];
+	if (f->prinst != prinst || !f->file || f->accessmode != FRIK_FILE_READSTREAM)
+		return;
+	if (f->sha256failed)
+		return;
+	if (prinst->callargc != 2 || budget <= 0 || budget > 65536)
+		goto fail;
+	length = VFS_GETLEN(f->file);
+	cursor = VFS_TELL(f->file);
+	//Conservative API ceiling below the shared SHA256 implementation's 32-bit block-count limit.
+	if (length > 2147483647u || cursor == qofs_ErrorValue())
+		goto fail;
+	if (!f->sha256context)
+	{
+		if (cursor != 0 || !VFS_SEEK(f->file, 0))
+			goto fail;
+		f->sha256length = length;
+		f->sha256count = 0;
+		f->sha256context = BZ_Malloc(hash_sha2_256.contextsize);
+		hash_sha2_256.init(f->sha256context);
+	}
+	if (length != f->sha256length || cursor != f->sha256count)
+		goto fail;
+	while (budget > 0 && f->sha256count < length)
+	{
+		count = min((qofs_t)min((size_t)budget, sizeof(buffer)), length - f->sha256count);
+		if (VFS_READ(f->file, buffer, count) != count)
+			goto fail;
+		hash_sha2_256.process(f->sha256context, buffer, count);
+		f->sha256count += count;
+		budget -= count;
+	}
+	if (VFS_GETLEN(f->file) != length || VFS_TELL(f->file) != f->sha256count)
+		goto fail;
+	if (f->sha256count != length)
+	{
+		RETURN_TSTRING("");
+		return;
+	}
+	hash_sha2_256.terminate(digest, f->sha256context);
+	BZ_Free(f->sha256context);
+	f->sha256context = NULL;
+	for (i = 0; i < 32; i++)
+	{
+		hex[i*2] = digits[digest[i] >> 4];
+		hex[i*2+1] = digits[digest[i] & 15];
+	}
+	hex[64] = 0;
+	RETURN_TSTRING(hex);
+	return;
+fail:
+	PF_FileHashFail(f);
+}
 
 static qboolean QC_PathRequiresSandbox(const char *name)
 {
@@ -2631,10 +2950,10 @@ qboolean QC_FixFileName(const char *name, const char **result, const char **fall
 	//Deliberately additive rather than replacing "data/": that prefix is what every other FTE mod
 	//uses and what this engine's own docs promise (server/pr_cmds.c:12303).
 	//
-	//Security: this widens the QC write sandbox by exactly one directory. The exposure is
-	//unchanged in practice -- QC could already write configs under data/ and the menu already
-	//execs one of them -- and the read sandbox (QC_PathRequiresSandbox, which hides *.cfg at the
-	//gamedir root and under configs/) is untouched.
+	//Security: this widens the QC write sandbox by exactly one directory, and cfg/default.cfg
+	//is exec'd at local level every boot -- so CSQC may not change it (QC_CfgChangeDenied,
+	//Patch 1086). The read sandbox (QC_PathRequiresSandbox, which hides *.cfg at the gamedir
+	//root and under configs/) is untouched.
 	if (!strncmp(name, "data/", 5) || !strncmp(name, "cfg/", 4))
 	{
 		*fallbackread = NULL;	//don't be weird.
@@ -2654,6 +2973,171 @@ qboolean QC_FixFileName(const char *name, const char **result, const char **fall
 	return true;
 }
 
+#if defined(CSQC_DAT) && !defined(SERVERONLY)
+static qboolean QC_TasprojSeg(const char **s, const char *word, qboolean pattern);
+/*P1099: the map tables in data/ -- the launcher's and the menu's copies from the Pi; fs_automount
+  mounts what data/mapdeps*.txt names -- and the menu's spool.  The first segment after data/ is
+  read as QC_TasprojSeg reads it, whatever follows (a directory of that name would block the
+  menu), and one with '~' may be a table by its 8.3 short name.  Our csprogs only reads them;
+  CL_EnqueDownload refuses them too (precache_file).*/
+qboolean QC_MenuTable(const char *name)
+{
+	static const char *const tables[] = {"mapdeps.txt", "mapdeps.net.txt", "mapmeta.txt", "mapmeta.net.txt",
+		"mapmedia.tmp", "mapdl.txt", "mapdl.net.txt", "mapdl.net.tmp", "mapmeta_override.txt",
+		"mapparticles.txt", "mapwr.txt",
+		"goldsrc.net.txt", "goldsrc.net.tmp", "wadcolours.net.txt", "wadcolours.net.tmp",	//FTESurf Patch 1656, 1660
+		"consent.txt",	//FTESurf Patch 1704: the menu's record of the terms, which sets rec_terms (cl_receipt.c's upload gate)
+		"mapbuild.txt"};	//FTESurf P1978: the menu's choice of build per map
+	const char *s = name, *seg;
+	size_t i;
+	if (!name || !QC_TasprojSeg(&s, "data", false))
+		return false;
+	while (*s == '/' || *s == '\\' || *s == ' ')
+		s++;
+	for (seg = s; *s && *s != '/' && *s != '\\'; s++)
+		if (*s == '~')
+			return true;
+	for (i = 0; i < countof(tables); i++)
+	{
+		s = seg;
+		if (QC_TasprojSeg(&s, tables[i], false))
+			return true;
+	}
+	return false;
+}
+//ftesurf (P1102): a path into data/, its first segment read as QC_TasprojSeg reads it.  No
+//server download belongs there, and a download's .tmp name could be one of the tables.
+qboolean QC_DataPath(const char *name)
+{
+	const char *s = name;
+	return name && QC_TasprojSeg(&s, "data", false) && (*s == '/' || *s == '\\');
+}
+#endif
+
+#if defined(CSQC_DAT) && !defined(SERVERONLY)
+/*FTESurf P1978: files only the engine, the menu or this PC's own game server write and read back: parked
+  runs and evidence (data/parts, data/evidence, and a movement profile's under data/experimental/<profile>/),
+  the TAS export folder, the shader warm list and the crash record. Our csprogs writes none of them. Segments
+  are read as QC_TasprojSeg reads them; QC_MenuTable already refuses a first segment with '~' (8.3 names).*/
+static qboolean QC_EngineOwned(const char *name)
+{
+	const char *s = name, *t, *b, *e;
+	if (!name || !QC_TasprojSeg(&s, "data", false))
+		return false;
+	t = s;
+	if (QC_TasprojSeg(&t, "parts", false) || (t = s, QC_TasprojSeg(&t, "evidence", false)) || (t = s, QC_TasprojSeg(&t, "tasnative", false)))
+		return true;
+	t = s;
+	if (QC_TasprojSeg(&t, "experimental", false))
+	{
+		QC_TasprojSeg(&t, "", false);	//the profile, whatever its name
+		b = t;
+		if (QC_TasprojSeg(&t, "parts", false) || (t = b, QC_TasprojSeg(&t, "evidence", false)))
+			return true;
+	}
+	t = s;
+	if (QC_TasprojSeg(&t, "crash", false) && QC_TasprojSeg(&t, "error.txt", false))
+		return true;
+	for (b = s; *b == '/' || *b == '\\' || *b == ' '; b++)
+		;
+	for (e = b; *e && *e != '/' && *e != '\\'; e++)
+		;
+	return e - b >= 9 && !Q_strncasecmp(b, "glslwarm.", 9);	//.txt, .bak and its temp files
+}
+#endif
+
+/*Patch 1086: CSQC is whatever the server sent, and cfg/ is exec'd at local level
+  (cfg/default.cfg every boot), so CSQC may read cfg/ but not write, copy into,
+  rename or remove it.  Ours never writes there; menu QC owns settings/server.cfg.
+  P1099: nor the menu's map tables (QC_MenuTable).*/
+static qboolean QC_CfgChangeDenied(pubprogfuncs_t *prinst, const char *fixedname)
+{
+#if defined(CSQC_DAT) && !defined(SERVERONLY)
+	extern world_t csqc_world;
+	if (prinst == csqc_world.progs && !strnicmp(fixedname, "cfg/", 4))
+	{
+		Con_Printf("qcfopen(\"%s\"): csqc may not change cfg/\n", fixedname);
+		return true;
+	}
+	if (prinst == csqc_world.progs && fixedname && QC_MenuTable(fixedname))
+	{
+		Con_Printf("qcfopen(\"%s\"): csqc may not change the menu's files (map tables, consent)\n", fixedname);
+		return true;
+	}
+	if (prinst == csqc_world.progs && fixedname && QC_EngineOwned(fixedname))
+	{	//FTESurf P1978
+		Con_Printf("qcfopen(\"%s\"): csqc may not change the engine's or this PC's game server's own files\n", fixedname);
+		return true;
+	}
+#endif
+	return false;
+}
+
+/*P1090: TAS projects (data/tasproj/) carry signed credit and CSQC is whatever the server
+  sent: it may not open (reading included), list, locate, copy, rename or remove anything
+  there.  A segment is read as the file system resolves it -- either separator, empty
+  segments and leading spaces dropped (FS_GetCleanPath), case and trailing dots/spaces
+  ignored (Windows) -- and a search pattern's wildcards count as matching.*/
+static qboolean QC_TasprojSeg(const char **s, const char *word, qboolean pattern)
+{
+	char seg[256];
+	const char *b, *e;
+	while (**s == '/' || **s == '\\' || **s == ' ')
+		(*s)++;
+	for (b = *s; **s && **s != '/' && **s != '\\'; (*s)++)
+		;
+	for (e = *s; e > b && (e[-1] == '.' || e[-1] == ' '); e--)
+		;
+	if (e - b >= (int)sizeof(seg))
+		return pattern;	/*no real segment is that long; a pattern that long may still match*/
+	memcpy(seg, b, e - b);
+	seg[e - b] = 0;
+	return pattern ? wildcmp(seg, word) : !Q_strcasecmp(seg, word);
+}
+/*FTESurf Patch 1746: what the menu's map upload may read beyond data/ -- the gamedir's own loose maps/<name>.bsp
+  and screenshots/ pictures, to hash (FILE_READSTREAM) and send (uri_postfile). Never CSQC: a server's code must not.*/
+static qboolean QC_MenuUploadPath(pubprogfuncs_t *prinst, const char *name)
+{
+#if defined(MENU_DAT) && !defined(SERVERONLY)
+	extern world_t menu_world;
+	const char *ext;
+	if (!name || prinst != menu_world.progs || strchr(name, ':') || strchr(name, '\\') || strstr(name, "..") || *name == '/')
+		return false;
+	ext = COM_GetFileExtension(name, NULL);
+	if (!strncmp(name, "maps/", 5) && !strchr(name+5, '/') && !Q_strcasecmp(ext, ".bsp"))
+		return true;
+	if (!strncmp(name, "screenshots/", 12) && !strchr(name+12, '/')
+		&& (!Q_strcasecmp(ext, ".png") || !Q_strcasecmp(ext, ".jpg") || !Q_strcasecmp(ext, ".jpeg") || !Q_strcasecmp(ext, ".tga")))
+		return true;
+	if (!strncmp(name, "dropped/", 8) && !strchr(name+8, '/'))	//pr_menu.c MP_FileDropped's spool
+		return true;
+#endif
+	return false;
+}
+
+
+static qboolean QC_TasprojDenied(pubprogfuncs_t *prinst, const char *name, qboolean pattern)
+{
+#if defined(CSQC_DAT) && !defined(SERVERONLY)
+	extern world_t csqc_world;
+	const char *s = name;
+	if (prinst == csqc_world.progs && name && QC_TasprojSeg(&s, "data", pattern) && QC_TasprojSeg(&s, "tasproj", pattern))
+	{
+		Con_Printf("qcfopen(\"%s\"): csqc may not use data/tasproj/\n", name);
+		return true;
+	}
+	//FTESurf Patch 1746: nor the menu's drop spool, dropped/ (or data/dropped/, which QC_FixFileName makes of it): a
+	//server's code must not read an admin's files or plant ones an upload signs. Every file builtin asks this.
+	s = name;
+	if (prinst == csqc_world.progs && name && QC_TasprojSeg(&s, "dropped", pattern))
+		return true;
+	s = name;
+	if (prinst == csqc_world.progs && name && QC_TasprojSeg(&s, "data", pattern) && QC_TasprojSeg(&s, "dropped", pattern))
+		return true;
+#endif
+	return false;
+}
+
 void QCBUILTIN PF_fopen (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	const char *name = PR_GetStringOfs(prinst, OFS_PARM0);
@@ -2662,6 +3146,9 @@ void QCBUILTIN PF_fopen (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 	const char *fallbackread;
 	int i;
 	size_t insize;
+#if defined(CSQC_DAT) && !defined(SERVERONLY)
+	qboolean localgsindex = !strcmp(name, "downloads/" FS_GOLDSRC_LOCAL_INDEX);
+#endif
 
 	Con_DPrintf("qcfopen(\"%s\", %i) called\n", name, fmode);
 
@@ -2711,6 +3198,36 @@ void QCBUILTIN PF_fopen (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 		Con_Printf("qcfopen(\"%s\"): Access denied\n", name);
 		return;
 	}
+	if (fmode != FRIK_FILE_READ && fmode != FRIK_FILE_READNL && fmode != FRIK_FILE_MMAP_READ
+	    && fmode != FRIK_FILE_READ_DELAY && fmode != FRIK_FILE_READSTREAM && QC_CfgChangeDenied(prinst, name))
+		return;
+	if (QC_TasprojDenied(prinst, name, false) || QC_TasprojDenied(prinst, fallbackread, false))
+		return;
+#if defined(CSQC_DAT) && !defined(SERVERONLY)
+	//ftesurf (P1102): any VM reads a map table only from the gamedir's own loose files, and
+	//only as FILE_READ or FILE_READSTREAM: a package, downloads/ or a server's path could hold one.
+	if ((QC_MenuTable(name) || localgsindex) &&
+	    (fmode == FRIK_FILE_READ || fmode == FRIK_FILE_READ_DELAY || fmode == FRIK_FILE_READSTREAM
+	                           || fmode == FRIK_FILE_READNL || fmode == FRIK_FILE_MMAP_READ || fmode == FRIK_FILE_MMAP_RW))
+	{
+		if (fmode != FRIK_FILE_READ && fmode != FRIK_FILE_READ_DELAY && fmode != FRIK_FILE_READSTREAM)
+			return;
+		Q_strncpyz(pf_fopen_files[i].name, name, sizeof(pf_fopen_files[i].name));
+		pf_fopen_files[i].accessmode = fmode == FRIK_FILE_READSTREAM ? FRIK_FILE_READSTREAM : FRIK_FILE_READ_DELAY;
+		if (localgsindex)
+			pf_fopen_files[i].file = FS_OpenVFS(FS_GOLDSRC_LOCAL_INDEX, "rb", FS_GAMEDOWNLOADS);
+		else
+			pf_fopen_files[i].file = FS_OpenTableVFS(name, fmode == FRIK_FILE_READSTREAM);
+		pf_fopen_files[i].ofs = 0;
+		if (pf_fopen_files[i].file)
+		{
+			pf_fopen_files[i].len = VFS_GETLEN(pf_fopen_files[i].file);
+			G_FLOAT(OFS_RETURN) = i + FIRST_QC_FILE_INDEX;
+			pf_fopen_files[i].prinst = prinst;
+		}
+		return;
+	}
+#endif
 
 	Q_strncpyz(pf_fopen_files[i].name, name, sizeof(pf_fopen_files[i].name));
 
@@ -2752,6 +3269,21 @@ void QCBUILTIN PF_fopen (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 			pf_fopen_files[i].prinst = prinst;
 		}
 		break;
+	case FRIK_FILE_READSTREAM:
+		//Loose writable gamedir only: never enter packed/decompression backends or file: URIs.
+		if (!strncmp(name, "file:", 5))
+			break;
+		//FTESurf Patch 1746: an upload path is the real file, never its data/ twin (which CSQC can write)
+		if (QC_MenuUploadPath(prinst, fallbackread))
+			pf_fopen_files[i].file = FS_OpenVFS(fallbackread, "rbn", FS_GAMEONLY);
+		else
+			pf_fopen_files[i].file = FS_OpenVFS(name, "rbn", FS_GAMEONLY);
+		if (pf_fopen_files[i].file)
+		{
+			G_FLOAT(OFS_RETURN) = i + FIRST_QC_FILE_INDEX;
+			pf_fopen_files[i].prinst = prinst;
+		}
+		break;
 	case FRIK_FILE_READ:
 	case FRIK_FILE_READ_DELAY:
 		{
@@ -2762,6 +3294,7 @@ void QCBUILTIN PF_fopen (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 				Q_strncpyz(pf_fopen_files[i].name, fallbackread, sizeof(pf_fopen_files[i].name));
 				pf_fopen_files[i].file = FS_OpenVFS(pf_fopen_files[i].name, "rb", FS_GAME);
 			}
+			pf_fopen_files[i].file = PF_Pack_Open(pf_fopen_files[i].name, pf_fopen_files[i].file);	//FTESurf Patch 2727
 			pf_fopen_files[i].ofs = 0;
 			if (pf_fopen_files[i].file)
 			{
@@ -2809,6 +3342,28 @@ void QCBUILTIN PF_fopen (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 		G_FLOAT(OFS_RETURN) = i + FIRST_QC_FILE_INDEX;
 		pf_fopen_files[i].prinst = prinst;
 		break;
+
+	//FTESurf Patch 316: write-only, straight to disk -- see pr_common.h.
+	//Mirrors COM_WriteFile's own two lines (FS_CreatePath then "wb" under
+	//FS_GAMEONLY), because that is exactly what the buffered modes do at
+	//fclose and a stream that landed somewhere else would be a second rule.
+	//FS_CreatePath matters more here than it looks: the buffered modes get
+	//it for free at close, and without it the first recording into a map
+	//directory that does not exist yet would fail at OPEN -- which reads as
+	//"recording is broken" rather than "the folder was not there".
+	case FRIK_FILE_WRITESTREAM:
+		PF_Pack_Forget(pf_fopen_files[i].name);
+		FS_CreatePath(pf_fopen_files[i].name, FS_GAMEONLY);
+		pf_fopen_files[i].file = FS_OpenVFS(pf_fopen_files[i].name, "wb", FS_GAMEONLY);
+		if (!pf_fopen_files[i].file)
+			break;			//leaves accessmode set but prinst NULL, i.e. the slot stays free
+		pf_fopen_files[i].data = NULL;
+		pf_fopen_files[i].bufferlen = 0;
+		pf_fopen_files[i].len = 0;
+		pf_fopen_files[i].ofs = 0;
+		G_FLOAT(OFS_RETURN) = i + FIRST_QC_FILE_INDEX;
+		pf_fopen_files[i].prinst = prinst;
+		break;
 	case FRIK_FILE_INVALID:
 		pf_fopen_files[i].bufferlen = 0;
 		pf_fopen_files[i].data = "";
@@ -2849,6 +3404,32 @@ int PR_QCFile_From_VFS (pubprogfuncs_t *prinst, const char *name, vfsfile_t *f, 
 	}
 	else
 		return -1;
+}
+int PR_QCFile_From_WriteStream(pubprogfuncs_t *prinst, const char *name, vfsfile_t *f)
+{
+	int handle;
+	if (!prinst || !name || !f) return -1;
+	handle = PR_QCFile_From_VFS(prinst, name, f, true);
+	if (handle >= FIRST_QC_FILE_INDEX)
+		pf_fopen_files[handle - FIRST_QC_FILE_INDEX].accessmode = FRIK_FILE_WRITESTREAM;
+	return handle;
+}
+/* Native recorder fence: return only a currently VM-owned, named stream.
+ * The caller checks its own VFS subtype/ticket; no pointer saved before fclose
+ * may be dereferenced after the VM has released that stream. */
+vfsfile_t *PR_QCFile_StreamVFS(pubprogfuncs_t *prinst, int handle, const char *name)
+{
+	int i;
+	if (!prinst || !name || !*name || handle < FIRST_QC_FILE_INDEX)
+		return NULL;
+	i = handle - FIRST_QC_FILE_INDEX;
+	if (i >= MAX_QC_FILES)
+		return NULL;
+	if (pf_fopen_files[i].prinst != prinst || strcmp(pf_fopen_files[i].name, name))
+		return NULL;
+	if (pf_fopen_files[i].accessmode != FRIK_FILE_STREAM && pf_fopen_files[i].accessmode != FRIK_FILE_WRITESTREAM)
+		return NULL;
+	return pf_fopen_files[i].file;
 }
 int PR_QCFile_From_Buffer (pubprogfuncs_t *prinst, const char *name, void *buffer, size_t ofs, size_t len)
 {
@@ -2915,6 +3496,252 @@ static int PF_fopen_search (pubprogfuncs_t *prinst, const char *name, flocation_
 		return -1;
 }
 
+#if defined(CSQC_DAT) && !defined(SERVERONLY) && defined(AVAIL_GZDEC)
+/*
+FTESurf Patch 2727: a save's line and camera files, gzipped once they are written.
+
+Every save keeps the whole run up to it as text, and a long session reached 1.9 GB of them. fclose writes the plain file
+as it always has. The same bytes then go to a thread, which writes the small file beside it and sees that onto the disk;
+the main thread puts it in the plain one's place in one step (FS_Swap), so a crash, a power cut or a full disk leaves one
+of the two whole. PF_Pack_Open unpacks it for every script that opens it; FILE_APPEND, FILE_READNL and the
+mapped modes do not, and nothing opens a save's files so. All the rest runs on the main thread; whatever
+writes, renames or removes a file first drops its job. A quit drops them all: those files stay plain. An engine from
+before finds neither file's header in a packed one: a load there has no line, and no camera from before the save.
+*/
+#define PACK_MINSIZE	16384
+#define PACK_MAXQUEUE	(96*1024*1024)
+typedef struct packjob_s
+{
+	struct packjob_s *next;
+	char name[MAX_QPATH];	//empty: dropped
+	qbyte *data;
+	size_t len;
+	qbyte *packed;
+	size_t packedlen;
+	char ospath[MAX_OSPATH], ostemp[MAX_OSPATH];
+	qboolean written;	//ostemp is there, whole
+	volatile qboolean stop;
+	volatile qboolean done;
+} packjob_t;
+static packjob_t *pf_pack;	//the first is the one the thread has
+static void *pf_packthread;
+static size_t pf_packqueued;
+
+typedef struct packname_s
+{
+	struct packname_s *next;
+	char name[1];
+} packname_t;
+static packname_t *pf_compact;	//what saves_compact still has to look at
+static qboolean pf_compacting;
+static unsigned int pf_compactfiles, pf_compactseen;
+static double pf_compactfrom, pf_compactto;
+
+static qboolean PF_Pack_Allowed(const char *name)
+{
+	return !strncmp(name, "data/saves/", 11) && strlen(name) + 5 < MAX_QPATH;
+}
+static int PF_Pack_Thread(void *arg)
+{
+	packjob_t *j = arg;
+	j->packed = FS_GZ_Pack(j->data, j->len, &j->packedlen, &j->stop);
+	if (j->packed && !j->stop)
+		j->written = FS_SwapWrite(j->ostemp, j->packed, j->packedlen);
+	j->done = true;
+	return 0;
+}
+static void PF_Pack_Free(packjob_t *j)
+{
+	pf_packqueued -= j->len;
+	if (j->written)
+		Sys_remove(j->ostemp);	//dropped while it was being made
+	BZ_Free(j->data);
+	if (j->packed)
+		BZ_Free(j->packed);
+	Z_Free(j);
+}
+static void PF_Pack_Forget(const char *name)
+{
+	packjob_t **link = &pf_pack, *j;
+	while ((j = *link))
+	{
+		if (Q_strcasecmp(j->name, name))
+			link = &j->next;
+		else if (j == pf_pack && pf_packthread)
+		{	//the thread still reads it: PF_Pack_Frame frees it
+			j->stop = true;
+			*j->name = 0;
+			link = &j->next;
+		}
+		else
+		{
+			*link = j->next;
+			PF_Pack_Free(j);
+		}
+	}
+}
+//takes data over
+static void PF_Pack_Queue(const char *name, void *data, size_t len)
+{
+	packjob_t **link, *j;
+	if (len < PACK_MINSIZE || pf_packqueued + len > PACK_MAXQUEUE)
+	{
+		BZ_Free(data);
+		return;
+	}
+	j = Z_Malloc(sizeof(*j));
+	Q_strncpyz(j->name, name, sizeof(j->name));
+	j->data = data;
+	j->len = len;
+	pf_packqueued += len;
+	if (!FS_SwapPaths(name, FS_GAMEONLY, j->ospath, j->ostemp, sizeof(j->ospath)))
+	{
+		PF_Pack_Free(j);
+		return;
+	}
+	for (link = &pf_pack; *link; link = &(*link)->next)
+		;
+	*link = j;
+}
+static void PF_Pack_Store(packjob_t *j)
+{
+	vfsfile_t *f = FS_OpenVFS(j->name, "rb", FS_GAMEONLY);
+	qofs_t len = f?VFS_GETLEN(f):0;
+	if (f)
+		VFS_CLOSE(f);
+	if (len != j->len)
+		return;	//someone else wrote it since
+	j->written = false;	//FS_Swap leaves no temp behind either way
+	if (!FS_Swap(j->name, FS_GAMEONLY, j->ospath, j->ostemp))
+		return;	//someone is reading it, on Windows
+	if (!pf_compacting)
+		Con_DPrintf("%s: %u KB kept as %u\n", j->name, (unsigned int)(j->len>>10), (unsigned int)(j->packedlen>>10));
+	pf_compactfiles++;
+	pf_compactfrom += j->len;
+	pf_compactto += j->packedlen;
+}
+static void PF_Compact_Next(void)
+{	//one file a frame: a look at its first bytes, and all of it when it is plain
+	packname_t *n = pf_compact;
+	vfsfile_t *f;
+	qbyte *data;
+	size_t len;
+
+	if (!n)
+	{
+		pf_compacting = false;
+		Con_Printf("saves_compact: done. %u of %u files made smaller, %.1f MB to %.1f\n", pf_compactfiles, pf_compactseen, pf_compactfrom/1e6, pf_compactto/1e6);
+		return;
+	}
+	pf_compact = n->next;
+	f = FS_OpenVFS(n->name, "rb", FS_GAMEONLY);	//the file as it is, not unpacked
+	if (f)
+	{
+		len = VFS_GETLEN(f);
+		if (len >= PACK_MINSIZE && len <= PACK_MAXQUEUE)
+		{
+			data = BZ_Malloc(len);
+			if (VFS_READ(f, data, 2) == 2 && !(data[0] == 0x1f && data[1] == 0x8b) && VFS_READ(f, data+2, len-2) == (int)(len-2))
+				PF_Pack_Queue(n->name, data, len);
+			else
+				BZ_Free(data);
+		}
+		VFS_CLOSE(f);
+	}
+	if (!(++pf_compactseen % 500))
+		Con_Printf("saves_compact: %u files, %.1f MB to %.1f\n", pf_compactseen, pf_compactfrom/1e6, pf_compactto/1e6);
+	Z_Free(n);
+}
+void PF_Pack_Frame(void)
+{
+	packjob_t *j = pf_pack;
+	if (!j)
+	{
+		if (pf_compacting)
+			PF_Compact_Next();
+		return;
+	}
+	if (!pf_packthread)
+	{
+		pf_packthread = Sys_CreateThread("savepack", PF_Pack_Thread, j, THREADP_IDLE, 0);
+		if (pf_packthread)
+			return;
+	}
+	else if (!j->done)
+		return;
+	else
+	{
+		Sys_WaitOnThread(pf_packthread);
+		pf_packthread = NULL;
+		if (*j->name && j->written)
+			PF_Pack_Store(j);
+	}
+	pf_pack = j->next;
+	PF_Pack_Free(j);
+}
+void PF_Pack_Shutdown(void)
+{
+	packjob_t *j;
+	packname_t *n;
+	if (pf_packthread)
+	{
+		pf_pack->stop = true;
+		Sys_WaitOnThread(pf_packthread);
+		pf_packthread = NULL;
+	}
+	while ((j = pf_pack))
+	{
+		pf_pack = j->next;
+		PF_Pack_Free(j);
+	}
+	while ((n = pf_compact))
+	{
+		pf_compact = n->next;
+		Z_Free(n);
+	}
+	pf_compacting = false;
+}
+static int QDECL PF_Compact_Found(const char *fname, qofs_t fsize, time_t mtime, void *parm, searchpathfuncs_t *spath)
+{
+	packname_t *n;
+	if (fsize < PACK_MINSIZE || !PF_Pack_Allowed(fname))
+		return true;
+	n = Z_Malloc(sizeof(*n) + strlen(fname));
+	strcpy(n->name, fname);
+	n->next = pf_compact;
+	pf_compact = n;
+	return true;
+}
+void PF_SavesCompact_f(void)
+{
+	static const char *const pattern[] = {"data/saves/*/*/trail.txt", "data/saves/*/*/run.view", "data/saves/*/*/*/trail.txt", "data/saves/*/*/*/run.view"};
+	size_t i;
+	if (pf_compacting)
+	{
+		Con_Printf("saves_compact: %u files, %.1f MB to %.1f so far\n", pf_compactseen, pf_compactfrom/1e6, pf_compactto/1e6);
+		return;
+	}
+	pf_compactfiles = pf_compactseen = 0;
+	pf_compactfrom = pf_compactto = 0;
+	for (i = 0; i < countof(pattern); i++)
+		COM_EnumerateFiles(pattern[i], PF_Compact_Found, NULL);
+	pf_compacting = true;
+	Con_Printf("saves_compact: working through your saves. Play on; it says when it is done.\n");
+}
+//float(filestream f): before fclose of a FILE_WRITE file under data/saves/. True: it will be kept gzipped.
+void QCBUILTIN PF_file_pack (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	int fnum = G_FLOAT(OFS_PARM0) - FIRST_QC_FILE_INDEX;
+	G_FLOAT(OFS_RETURN) = false;
+	if (fnum < 0 || fnum >= MAX_QC_FILES || pf_fopen_files[fnum].prinst != prinst || pf_fopen_files[fnum].accessmode != FRIK_FILE_WRITE)
+		return;
+	if (!PF_Pack_Allowed(pf_fopen_files[fnum].name))
+		return;
+	pf_fopen_files[fnum].pack = true;
+	G_FLOAT(OFS_RETURN) = true;
+}
+#endif
+
 void PF_fclose_i (int fnum)
 {
 	if (fnum < 0 || fnum >= MAX_QC_FILES)
@@ -2932,6 +3759,7 @@ void PF_fclose_i (int fnum)
 	switch(pf_fopen_files[fnum].accessmode)
 	{
 	case FRIK_FILE_MMAP_RW:
+		PF_Pack_Forget(pf_fopen_files[fnum].name);
 		COM_WriteFile(pf_fopen_files[fnum].name, FS_GAMEONLY, pf_fopen_files[fnum].data, pf_fopen_files[fnum].len);
 		/*fall through*/
 	case FRIK_FILE_MMAP_READ:
@@ -2939,8 +3767,18 @@ void PF_fclose_i (int fnum)
 		break;
 
 	case FRIK_FILE_STREAM:
+	case FRIK_FILE_READSTREAM:
 	case FRIK_FILE_READ_DELAY:
 		VFS_CLOSE(pf_fopen_files[fnum].file);
+		break;
+
+	//FTESurf Patch 316.  The bytes are already on disk; what is left is the
+	//bookkeeping COM_WriteFile does for the buffered modes and a socket must
+	//not -- tell the filesystem hash the file now exists, or the very next
+	//fopen-for-read of a file this VM just wrote can miss it.
+	case FRIK_FILE_WRITESTREAM:
+		VFS_CLOSE(pf_fopen_files[fnum].file);
+		FS_FlushFSHashWritten(pf_fopen_files[fnum].name);
 		break;
 
 	case FRIK_FILE_READ:
@@ -2949,15 +3787,24 @@ void PF_fclose_i (int fnum)
 		break;
 	case FRIK_FILE_APPEND:
 	case FRIK_FILE_WRITE:
+		PF_Pack_Forget(pf_fopen_files[fnum].name);
+#if defined(CSQC_DAT) && !defined(SERVERONLY) && defined(AVAIL_GZDEC)
+		if (COM_WriteFile(pf_fopen_files[fnum].name, FS_GAMEONLY, pf_fopen_files[fnum].data, pf_fopen_files[fnum].len) && pf_fopen_files[fnum].pack)
+		{	//FTESurf Patch 2727
+			PF_Pack_Queue(pf_fopen_files[fnum].name, pf_fopen_files[fnum].data, pf_fopen_files[fnum].len);
+			break;
+		}
+#else
 		COM_WriteFile(pf_fopen_files[fnum].name, FS_GAMEONLY, pf_fopen_files[fnum].data, pf_fopen_files[fnum].len);
+#endif
 		BZ_Free(pf_fopen_files[fnum].data);
 		break;
 	case FRIK_FILE_INVALID:
 		break;
 	}
-	pf_fopen_files[fnum].file = NULL;
-	pf_fopen_files[fnum].data = NULL;
-	pf_fopen_files[fnum].prinst = NULL;
+	if (pf_fopen_files[fnum].sha256context)
+		BZ_Free(pf_fopen_files[fnum].sha256context);
+	memset(&pf_fopen_files[fnum], 0, sizeof(pf_fopen_files[fnum]));
 }
 
 void QCBUILTIN PF_fclose (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
@@ -2985,9 +3832,62 @@ void QCBUILTIN PF_fclose (pubprogfuncs_t *prinst, struct globalvars_s *pr_global
 	PF_fclose_i(fnum);
 }
 
-void QCBUILTIN PF_fgets (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+//one line of a file held in memory, without its \n and any \r. false: there is no more.
+static qboolean PF_fgets_internal (pf_fopen_files_t *f, char *out, size_t outsize)
 {
 	char c, *s, *o, *max, *eof;
+
+	o = out;
+	max = o + outsize-1;
+	s = f->data+f->ofs;
+	eof = f->data+f->len;
+
+	*o = 0;
+	if (s >= eof)
+		return false;	//EOF
+
+	{	//FTESurf Patch 2749: a plain line at once
+		char *nl = memchr(s, '\n', eof-s);
+		size_t len = (nl?nl:eof) - s;
+		if (len < outsize-1 && !memchr(s, '\r', len) && !memchr(s, 0, len))
+		{
+			memcpy(o, s, len);
+			o[len] = 0;
+			f->ofs += len + (nl?1:0);
+			return true;
+		}
+	}
+
+	while(s < eof)
+	{
+		c = *s++;
+		if (c == '\n')
+			break;
+		if (c == '\r')
+			continue;
+
+		if (c == 0)
+		{	//modified utf-8, woo. but don't double-encode other chars.
+			if (o+1 >= max)
+				break;
+			*o++ = 0xc0;
+			*o++ = 0x80;
+		}
+		else
+		{
+			if (o == max)
+				break;
+			*o++ = c;
+		}
+	}
+	*o = '\0';
+
+	f->ofs = s - f->data;
+	return true;
+}
+
+void QCBUILTIN PF_fgets (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
 	int fnum = G_FLOAT(OFS_PARM0) - FIRST_QC_FILE_INDEX;
 	char pr_string_temp[4096];
 
@@ -3011,8 +3911,9 @@ void QCBUILTIN PF_fgets (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 		return;	//this just isn't ours.
 	}
 
-	if (pf_fopen_files[fnum].accessmode == FRIK_FILE_STREAM)
+	if (pf_fopen_files[fnum].accessmode == FRIK_FILE_STREAM || pf_fopen_files[fnum].accessmode == FRIK_FILE_READSTREAM)
 	{
+		PF_FileHashInterrupt(&pf_fopen_files[fnum]);
 		if (VFS_GETS(pf_fopen_files[fnum].file, pr_string_temp, sizeof(pr_string_temp)))
 			RETURN_TSTRING(pr_string_temp);
 		else
@@ -3045,44 +3946,10 @@ void QCBUILTIN PF_fgets (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 	else
 	{
 		//read up to the next \n, ignoring any \rs.
-		o = pr_string_temp;
-		max = o + sizeof(pr_string_temp)-1;
-		s = pf_fopen_files[fnum].data+pf_fopen_files[fnum].ofs;
-		eof = pf_fopen_files[fnum].data+pf_fopen_files[fnum].len;
-		
-		if (s >= eof)
-		{
+		if (!PF_fgets_internal(&pf_fopen_files[fnum], pr_string_temp, sizeof(pr_string_temp)))
 			G_INT(OFS_RETURN) = 0;	//EOF
-			return;
-		}
-
-		while(s < eof)
-		{
-			c = *s++;
-			if (c == '\n' && pf_fopen_files[fnum].accessmode != FRIK_FILE_READNL)
-				break;
-			if (c == '\r' && pf_fopen_files[fnum].accessmode != FRIK_FILE_READNL)
-				continue;
-
-			if (c == 0)
-			{	//modified utf-8, woo. but don't double-encode other chars.
-				if (o+1 >= max)
-					break;
-				*o++ = 0xc0;
-				*o++ = 0x80;
-			}
-			else
-			{
-				if (o == max)
-					break;
-				*o++ = c;
-			}
-		}
-		*o = '\0';
-
-		pf_fopen_files[fnum].ofs = s - pf_fopen_files[fnum].data;
-
-		RETURN_TSTRING(pr_string_temp);
+		else
+			RETURN_TSTRING(pr_string_temp);
 	}
 }
 
@@ -3137,7 +4004,12 @@ static int PF_fwrite_internal (pubprogfuncs_t *prinst, int fnum, const char *msg
 		return 0;	//this just isn't ours.
 	}
 
-	if (pf_fopen_files[fnum].accessmode == FRIK_FILE_STREAM)
+	//FTESurf Patch 316 adds WRITESTREAM here, which is the whole of its write
+	//path: no buffer to grow, no size-overflow test below to reach, just the
+	//bytes going out.  Everything else in this function exists to manage a
+	//buffer these two modes do not have.
+	if (pf_fopen_files[fnum].accessmode == FRIK_FILE_STREAM ||
+		pf_fopen_files[fnum].accessmode == FRIK_FILE_WRITESTREAM)
 		return VFS_WRITE(pf_fopen_files[fnum].file, msg, len);
 
 	if (pf_fopen_files[fnum].ofs + len < pf_fopen_files[fnum].ofs)
@@ -3184,8 +4056,11 @@ static int PF_fread_internal (pubprogfuncs_t *prinst, int fnum, char *buf, size_
 		return 0;	//this just isn't ours.
 	}
 
-	if (pf_fopen_files[fnum].accessmode == FRIK_FILE_STREAM)
+	if (pf_fopen_files[fnum].accessmode == FRIK_FILE_STREAM || pf_fopen_files[fnum].accessmode == FRIK_FILE_READSTREAM)
+	{
+		PF_FileHashInterrupt(&pf_fopen_files[fnum]);
 		return VFS_READ(pf_fopen_files[fnum].file, buf, len);
+	}
 	if (pf_fopen_files[fnum].accessmode == FRIK_FILE_READ_DELAY)
 	{	//on first read, convert into a regular file.
 		pf_fopen_files[fnum].accessmode = FRIK_FILE_READ;
@@ -3284,7 +4159,10 @@ void QCBUILTIN PF_fseek64 (pubprogfuncs_t *prinst, struct globalvars_s *pr_globa
 	{
 		G_INT64(OFS_RETURN) = VFS_TELL(pf_fopen_files[fnum].file);
 		if (prinst->callargc>1 && G_INT64(OFS_PARM1) >= 0)
+		{
+			PF_FileHashInterrupt(&pf_fopen_files[fnum]);
 			VFS_SEEK(pf_fopen_files[fnum].file, G_INT64(OFS_PARM1));
+		}
 	}
 	else
 	{
@@ -3301,6 +4179,16 @@ void QCBUILTIN PF_fseek32 (pubprogfuncs_t *prinst, struct globalvars_s *pr_globa
 	PF_fseek64(prinst, pr_globals);
 	G_INT(OFS_RETURN) = G_INT64(OFS_RETURN);
 }
+//FTESurf Patch 375: the OS truncate for the file types QC write streams use.
+#if defined(_WIN32) && !defined(FTE_SDL) && !defined(WINRT) && !defined(_XBOX)
+qboolean VFSW32_TruncateOS(vfsfile_t *file, qofs_t len);
+#define VFS_TRUNCATEOS VFSW32_TruncateOS
+#elif !defined(_WIN32) && !defined(FTE_TARGET_WEB)
+qboolean VFSSTDIO_TruncateOS(vfsfile_t *file, qofs_t len);
+#define VFS_TRUNCATEOS VFSSTDIO_TruncateOS
+#else
+#define VFS_TRUNCATEOS(f,l) false
+#endif
 void QCBUILTIN PF_fsize64 (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	int fnum = G_FLOAT(OFS_PARM0) - FIRST_QC_FILE_INDEX;
@@ -3333,6 +4221,26 @@ void QCBUILTIN PF_fsize64 (pubprogfuncs_t *prinst, struct globalvars_s *pr_globa
 
 	if (pf_fopen_files[fnum].file)
 	{
+		//FTESurf Patch 375: a write stream flushes first, so the size is what is on disk,
+		//and can be cut back (a lobby save-load rewinds its streamed recording).
+		if (pf_fopen_files[fnum].accessmode == FRIK_FILE_WRITESTREAM)
+		{
+			VFS_FLUSH(pf_fopen_files[fnum].file);
+			if (prinst->callargc>1 && G_INT64(OFS_PARM1) >= 0)
+			{
+				qboolean resized;
+#ifndef CLIENTONLY
+				int native = SV_HeldFileResize(pf_fopen_files[fnum].file, G_INT64(OFS_PARM1));
+				resized = native < 0 ? VFS_TRUNCATEOS(pf_fopen_files[fnum].file, G_INT64(OFS_PARM1)) : native != 0;
+#else
+				resized = VFS_TRUNCATEOS(pf_fopen_files[fnum].file, G_INT64(OFS_PARM1));
+#endif
+				if (!resized)
+					PF_Warningf(prinst, "PF_fsize: cannot truncate %s\n", pf_fopen_files[fnum].name);
+				G_INT64(OFS_RETURN) = VFS_GETLEN(pf_fopen_files[fnum].file);
+				return;
+			}
+		}
 		G_INT64(OFS_RETURN) = VFS_GETLEN(pf_fopen_files[fnum].file);
 		if (prinst->callargc>1 && G_INT64(OFS_PARM1) >= 0)
 			PF_Warningf(prinst, "PF_fsize: truncation/extension is not supported for stream file types\n");
@@ -3367,6 +4275,7 @@ void PF_fcloseall (pubprogfuncs_t *prinst)
 		switch(pf_fopen_files[i].accessmode)
 		{
 		case FRIK_FILE_STREAM:
+		case FRIK_FILE_WRITESTREAM:	//FTESurf Patch 316
 		case FRIK_FILE_APPEND:
 		case FRIK_FILE_WRITE:
 		case FRIK_FILE_MMAP_RW:
@@ -3393,24 +4302,35 @@ void QCBUILTIN PF_fcopy (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 	char buffer[65536];
 	int sz;
 	G_FLOAT(OFS_RETURN) = -1;
-	if (QC_FixFileName(srcname, &srcname, &fallbackread))
+	if (QC_FixFileName(srcname, &srcname, &fallbackread) && !QC_TasprojDenied(prinst, srcname, false)
+		&& !QC_TasprojDenied(prinst, fallbackread, false))
 	{
-		if (QC_FixFileName(dstname, &dstname, &fallbackwrite))
+		if (QC_FixFileName(dstname, &dstname, &fallbackwrite) && !QC_CfgChangeDenied(prinst, dstname)
+			&& !QC_TasprojDenied(prinst, dstname, false))
 		{
 			src = FS_OpenVFS(srcname, "rb", FS_GAME);
 			if (!src)
 				src = FS_OpenVFS(fallbackread, "rb", FS_GAME);
+			src = PF_Pack_Open(srcname, src);	//FTESurf Patch 2727: appended to as text, maybe
 			if (src)
 			{
-				dst = FS_OpenVFS(srcname, "wbp", FS_GAMEONLY);	//lets mark it as persistent. this is probably profile data after all.
+				//FTESurf Patch 143: this said srcname, so fcopy(a,b) opened
+				//A for writing -- truncating the file it was asked to copy and
+				//then reading its own empty output. dstname is the whole point
+				//of the builtin.
+				PF_Pack_Forget(dstname);
+				dst = FS_OpenVFS(dstname, "wbp", FS_GAMEONLY);	//lets mark it as persistent. this is probably profile data after all.
 				if (dst)
 				{
+					G_FLOAT(OFS_RETURN) = 0;	//success, unless a write says otherwise below
 					while ((sz = VFS_READ(src, buffer, sizeof(buffer)))>0)
 					{
 						if (sz != VFS_WRITE(dst, buffer, sz))
 							G_FLOAT(OFS_RETURN) = -3;	//weird errors...
 					}
-					G_FLOAT(OFS_RETURN) = 0;	//success...
+					//FTESurf Patch 143: the success assignment was AFTER the
+					//loop, so it overwrote the -3 a short write had just set
+					//and a truncated copy reported success.
 					VFS_CLOSE(dst);
 				}
 				else
@@ -3420,15 +4340,97 @@ void QCBUILTIN PF_fcopy (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 		}
 	}
 }
+/* FTESurf Patch 375: a byte range of one file onto another (fcopyrange) or onto an
+   open write stream (fappendrange).  A lobby streams its recordings: a save copies
+   the stream's prefix a chunk per frame, and a load that cannot truncate rebuilds
+   the stream from that copy.  The source is read by OS path (FS_GAMEONLY), not the
+   name hash, because another lobby process may have written it.  Both return the
+   bytes moved, or -1. */
+static int PF_CopyRange_Internal(vfsfile_t *src, qofs_t ofs, int len, vfsfile_t *dst)
+{
+	char buffer[65536];
+	int got, want, done = 0;
+	if (!VFS_SEEK(src, ofs))
+		return -1;
+	while (done < len)
+	{
+		want = len - done;
+		if (want > (int)sizeof(buffer))
+			want = sizeof(buffer);
+		got = VFS_READ(src, buffer, want);
+		if (got <= 0)
+			break;
+		if (VFS_WRITE(dst, buffer, got) != got)
+			return -1;
+		done += got;
+	}
+	return done;
+}
+void QCBUILTIN PF_fcopyrange (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const char *srcname = PR_GetStringOfs(prinst, OFS_PARM0);
+	int ofs = G_INT(OFS_PARM1), len = G_INT(OFS_PARM2);
+	const char *dstname = PR_GetStringOfs(prinst, OFS_PARM3);
+	qboolean append = G_FLOAT(OFS_PARM4) != 0;
+	const char *fallback;
+	vfsfile_t *src, *dst;
+	G_INT(OFS_RETURN) = -1;
+	if (ofs < 0 || len < 0 || !QC_FixFileName(srcname, &srcname, &fallback) || !QC_FixFileName(dstname, &dstname, &fallback)
+	    || QC_CfgChangeDenied(prinst, dstname) || QC_TasprojDenied(prinst, srcname, false) || QC_TasprojDenied(prinst, dstname, false))
+		return;
+	src = FS_OpenVFS(srcname, "rb", FS_GAMEONLY);
+	if (!src)
+	{
+		Con_DPrintf("fcopyrange: cannot read %s\n", srcname);
+		return;
+	}
+	FS_CreatePath(dstname, FS_GAMEONLY);
+	dst = FS_OpenVFS(dstname, append ? "ab" : "wb", FS_GAMEONLY);
+	if (dst)
+	{
+		G_INT(OFS_RETURN) = PF_CopyRange_Internal(src, ofs, len, dst);
+		VFS_CLOSE(dst);
+	}
+	else
+		Con_DPrintf("fcopyrange: cannot write %s\n", dstname);
+	VFS_CLOSE(src);
+}
+void QCBUILTIN PF_fappendrange (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	int fnum = G_FLOAT(OFS_PARM0) - FIRST_QC_FILE_INDEX;
+	const char *srcname = PR_GetStringOfs(prinst, OFS_PARM1);
+	int ofs = G_INT(OFS_PARM2), len = G_INT(OFS_PARM3);
+	const char *fallback;
+	vfsfile_t *src;
+	G_INT(OFS_RETURN) = -1;
+	if (fnum < 0 || fnum >= MAX_QC_FILES || pf_fopen_files[fnum].prinst != prinst
+	    || pf_fopen_files[fnum].accessmode != FRIK_FILE_WRITESTREAM || !pf_fopen_files[fnum].file)
+	{
+		PF_Warningf(prinst, "PF_fappendrange: not an open write stream\n");
+		return;
+	}
+	if (ofs < 0 || len < 0 || !QC_FixFileName(srcname, &srcname, &fallback) || QC_TasprojDenied(prinst, srcname, false))
+		return;
+	src = FS_OpenVFS(srcname, "rb", FS_GAMEONLY);
+	if (!src)
+	{
+		Con_DPrintf("fappendrange: cannot read %s\n", srcname);
+		return;
+	}
+	G_INT(OFS_RETURN) = PF_CopyRange_Internal(src, ofs, len, pf_fopen_files[fnum].file);
+	VFS_CLOSE(src);
+}
 void QCBUILTIN PF_frename (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	const char *srcname = PR_GetStringOfs(prinst, OFS_PARM0);
 	const char *dstname = PR_GetStringOfs(prinst, OFS_PARM1);
 	const char *fallbackread, *fallbackwrite; //not actually used, but present because QC_FixFileName wants a fallback
 	G_FLOAT(OFS_RETURN) = -1; //some kind of dodgy path problem
-	if (QC_FixFileName(srcname, &srcname, &fallbackread))
-		if (QC_FixFileName(dstname, &dstname, &fallbackwrite))
+	if (QC_FixFileName(srcname, &srcname, &fallbackread) && !QC_CfgChangeDenied(prinst, srcname) && !QC_TasprojDenied(prinst, srcname, false))
+		if (QC_FixFileName(dstname, &dstname, &fallbackwrite) && !QC_CfgChangeDenied(prinst, dstname) && !QC_TasprojDenied(prinst, dstname, false))
 		{
+			PF_Pack_Forget(srcname);
+			PF_Pack_Forget(dstname);
 			if (FS_Rename(srcname, dstname, FS_GAMEONLY))
 				G_FLOAT(OFS_RETURN) = 0;
 			else
@@ -3440,20 +4442,70 @@ void QCBUILTIN PF_fremove (pubprogfuncs_t *prinst, struct globalvars_s *pr_globa
 	const char *fname = PR_GetStringOfs(prinst, OFS_PARM0);
 	const char *fallbackread; //not actually used, but present because QC_FixFileName wants a fallback
 	G_FLOAT(OFS_RETURN) = -1; //some kind of dodgy path problem
-	if (QC_FixFileName(fname, &fname, &fallbackread))
+	if (QC_FixFileName(fname, &fname, &fallbackread) && !QC_CfgChangeDenied(prinst, fname) && !QC_TasprojDenied(prinst, fname, false))
 	{
+		PF_Pack_Forget(fname);
 		if (FS_Remove(fname, FS_GAMEONLY))
 			G_FLOAT(OFS_RETURN) = 0;
 		else
 			G_FLOAT(OFS_RETURN) = -5; //random, but whatever
 	}
 }
+/* P1140: the write namespace, not the filename hash or a package census.
+ * Only confirmed OS absence permits a later write. This is not an atomic
+ * reservation: callers must exclude external writers for their transaction. */
+void QCBUILTIN PF_fwritepathstatus (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	extern qboolean com_homepathenabled;
+	const char *name = PR_GetStringOfs(prinst, OFS_PARM0), *fallback;
+	char path[MAX_OSPATH];
+	G_FLOAT(OFS_RETURN) = -1;
+	// Home-enabled writes can fall back to base: one inspected root cannot
+	// prove absence. The default FTESurf manifest disables home already.
+	if (com_homepathenabled)
+		return;
+	if (!QC_FixFileName(name, &name, &fallback) || QC_CfgChangeDenied(prinst, name)
+	    || QC_TasprojDenied(prinst, name, false) || !FS_SystemPath(name, FS_GAMEONLY, path, sizeof(path)))
+		return;
+#if defined(_WIN32)
+	{
+		DWORD attributes, error;
+		// Match VFSOS_Open: dedicated argv/paths are ANSI; NT clients use UTF8.
+#ifndef FTE_SDL
+		if (!WinNT)
+			attributes = GetFileAttributesA(path);
+		else
+#endif
+		{
+			wchar_t wide[MAX_OSPATH];
+			attributes = GetFileAttributesW(widen(wide, sizeof(wide), path));
+		}
+		if (attributes != INVALID_FILE_ATTRIBUTES)
+			G_FLOAT(OFS_RETURN) = 1;
+		else
+		{
+			error = GetLastError();
+			if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+				G_FLOAT(OFS_RETURN) = 0;
+		}
+	}
+#elif defined(__unix__) || defined(__APPLE__)
+	{
+		struct stat st;
+		if (!lstat(path, &st))
+			G_FLOAT(OFS_RETURN) = 1; // includes unreadable files and dangling symlinks
+		else if (errno == ENOENT)
+			G_FLOAT(OFS_RETURN) = 0;
+	}
+#endif
+}
+
 void QCBUILTIN PF_fexists (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	const char *srcname = PR_GetStringOfs(prinst, OFS_PARM0);
 	flocation_t loc;
 
-	int depth = FS_FLocateFile(srcname, FSLF_DEPTH_INEXPLICIT, &loc);
+	int depth = QC_TasprojDenied(prinst, srcname, false) ? 0 : FS_FLocateFile(srcname, FSLF_DEPTH_INEXPLICIT, &loc);
 
 	if (depth == 1)
 		G_FLOAT(OFS_RETURN) = true;		//exists and should be in the writable path.
@@ -3482,7 +4534,7 @@ void QCBUILTIN PF_whichpack (pubprogfuncs_t *prinst, struct globalvars_s *pr_glo
 	unsigned int flags = prinst->callargc>1?G_FLOAT(OFS_PARM1):WP_REFERENCE;
 	flocation_t loc;
 
-	if (FS_FLocateFile(srcname, FSLF_IFFOUND, &loc))
+	if (!QC_TasprojDenied(prinst, srcname, false) && FS_FLocateFile(srcname, FSLF_IFFOUND, &loc))
 	{
 		srcname = FS_WhichPackForLocation(&loc, flags);
 		if (srcname == NULL)
@@ -3520,6 +4572,8 @@ typedef struct prvmsearch_s {
 		time_t mtime;
 		searchpathfuncs_t *package;
 	} *entry;
+	unsigned int *index;		//FTESurf Patch 2784: entry+1 by name while it is filled, or NULL
+	unsigned int indexsize;		//a power of two, at least twice the entries
 	char *pattern;
 	unsigned int flags;
 	unsigned int fsflags;
@@ -3589,19 +4643,39 @@ static int QDECL search_name_sort(const void *av, const void *bv)
 	return ret;
 }
 
+unsigned int Hash_KeyInsensitive(const char *name, unsigned int modulus);
+/*FTESurf Patch 2784: whether the name is in the list already, and if not, where its place in the index is. Each name was
+  compared with every one before it: a search for maps/ *.bsp on the lobbies (2,400 maps) was 2.9 million compares, 75 ms
+  in one frame, on each map's first !maps.*/
+static qboolean search_known(prvmsearch_t *s, const char *name)
+{
+	unsigned int i;
+	if ((unsigned int)s->entries*2 >= s->indexsize)
+	{
+		unsigned int size = s->indexsize?s->indexsize*4:256, j;
+		unsigned int *index = Z_Malloc(sizeof(*index)*size);
+		for (j = 0; j < (unsigned int)s->entries; j++)
+		{
+			for (i = Hash_KeyInsensitive(s->entry[j].name, size); index[i]; i = (i+1)&(size-1))
+				;
+			index[i] = j+1;
+		}
+		Z_Free(s->index);
+		s->index = index;
+		s->indexsize = size;
+	}
+	for (i = Hash_KeyInsensitive(name, s->indexsize); s->index[i]; i = (i+1)&(s->indexsize-1))
+		if (!Q_strcasecmp(name, s->entry[s->index[i]-1].name))
+			return true;
+	s->index[i] = s->entries+1;	//the caller adds it
+	return false;
+}
 static int QDECL search_enumerate(const char *name, qofs_t fsize, time_t mtime, void *parm, searchpathfuncs_t *spath)
 {
 	prvmsearch_t *s = parm;
 
-	size_t i;
-	if (!(s->flags & QCSEARCH_ALLOWDUPES))
-	{
-		for (i = 0; i < s->entries; i++)
-		{
-			if (!Q_strcasecmp(name, s->entry[i].name))
-				return true;	//already in the list, apparently. try to avoid dupes.
-		}
-	}
+	if (!(s->flags & QCSEARCH_ALLOWDUPES) && search_known(s, name))
+		return true;	//already in the list, apparently. try to avoid dupes.
 
 	s->entry = BZ_Realloc(s->entry, ((s->entries+64)&~63) * sizeof(*s->entry));
 	s->entry[s->entries].name = BZ_Malloc(strlen(name)+1);
@@ -3631,6 +4705,35 @@ void QCBUILTIN PF_search_begin (pubprogfuncs_t *prinst, struct globalvars_s *pr_
 		G_FLOAT(OFS_RETURN) = -1;
 		return;
 	}
+	if (QC_TasprojDenied(prinst, pattern, true))
+	{
+		G_FLOAT(OFS_RETURN) = -1;
+		return;
+	}
+	if (flags & QCSEARCH_MULTISEARCH)
+	{
+		/*P1090 review 2: a multisearch is ':'-separated patterns (FS_EnumerateFilesEach),
+		  so each is checked on its own; a cut-off part keeps the segments that matter.*/
+		char part[MAX_OSPATH];
+		const char *b, *e;
+		size_t n;
+		for (b = pattern; ; b = e + 1)
+		{
+			e = strchr(b, ':');
+			n = e ? (size_t)(e - b) : strlen(b);
+			if (n >= sizeof(part))
+				n = sizeof(part) - 1;
+			memcpy(part, b, n);
+			part[n] = 0;
+			if (QC_TasprojDenied(prinst, part, true))
+			{
+				G_FLOAT(OFS_RETURN) = -1;
+				return;
+			}
+			if (!e)
+				break;
+		}
+	}
 
 	for (j = 0; j < numpr_searches; j++)
 		if (!pr_searches[j].fromprogs)
@@ -3656,6 +4759,9 @@ void QCBUILTIN PF_search_begin (pubprogfuncs_t *prinst, struct globalvars_s *pr_
 
 	Q_strncpyz(s->searchinfo.purepath, package?package:"", sizeof(s->searchinfo.purepath));
 	s->searchinfo.handle = COM_EnumerateFilesPackage(s->pattern, package?s->searchinfo.purepath:NULL, s->fsflags, search_enumerate, s);
+	Z_Free(s->index);	//P2784: the list is whole
+	s->index = NULL;
+	s->indexsize = 0;
 
 	if (flags&QCSEARCH_NAMESORT)
 		qsort(s->entry, s->entries, sizeof(*s->entry), search_name_sort);
@@ -3802,7 +4908,7 @@ void QCBUILTIN PF_search_fopen (pubprogfuncs_t *prinst, struct globalvars_s *pr_
 	}
 	s = &pr_searches[handle];
 
-	if (num < 0 || num >= s->entries)
+	if (num < 0 || num >= s->entries || QC_TasprojDenied(prinst, s->entry[num].name, false))
 		return;
 	if (PF_search_getloc(&loc, s, num))
 		G_FLOAT(OFS_RETURN) = PF_fopen_search (prinst, s->entry[num].name, &loc);
@@ -3845,7 +4951,7 @@ void QCBUILTIN PF_callfunction (pubprogfuncs_t *prinst, struct globalvars_s *pr_
 void QCBUILTIN PF_loadfromfile (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	const char	*filename = PR_GetStringOfs(prinst, OFS_PARM0);
-	const char *file = COM_LoadTempFile(filename, 0, NULL);
+	const char *file = QC_TasprojDenied(prinst, filename, false) ? NULL : COM_LoadTempFile(filename, 0, NULL);
 
 	size_t size;
 
@@ -4366,10 +5472,11 @@ void QCBUILTIN PF_infoadd (pubprogfuncs_t *prinst, struct globalvars_s *pr_globa
 	const char *key = PR_GetStringOfs(prinst, OFS_PARM1);
 	const char *value = PF_VarString(prinst, 2, pr_globals);
 	char temp[8192];
+	int size = min(MAXTEMPBUFFERLEN, (int)sizeof(temp));	//pr_tempstringsize is only a setting
 
-	Q_strncpyz(temp, info, MAXTEMPBUFFERLEN);
+	Q_strncpyz(temp, info, size);
 
-	Info_SetValueForStarKey(temp, key, value, MAXTEMPBUFFERLEN);
+	Info_SetValueForStarKey(temp, key, value, size);
 
 	RETURN_TSTRING(temp);
 }
@@ -4535,8 +5642,8 @@ void QCBUILTIN PF_strconv (pubprogfuncs_t *prinst, struct globalvars_s *pr_globa
 
 	//UTF-8-FIXME: cope with utf+^U etc
 
-	if (len >= MAXTEMPBUFFERLEN)
-		len = MAXTEMPBUFFERLEN-1;
+	if (len >= min(MAXTEMPBUFFERLEN, (int)sizeof(resbuf)))	//pr_tempstringsize is only a setting
+		len = min(MAXTEMPBUFFERLEN, (int)sizeof(resbuf))-1;
 
 	for (i = 0; i < len; i++, string++, result++)	//should this be done backwards?
 	{
@@ -4657,13 +5764,71 @@ void QCBUILTIN PF_stof (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 }
 
 //tstring(float input) ftos
+/*FTESurf Patch 2810: the numbers scripts print most, with the C library's digits at a tenth of its cost. A float times a
+  power of ten up to 10^9 is exact in a double (24 + 21 bits), so rounding that product half to even is what printf does.
+  o needs room for 32. NULL: not one of these, ask the C library.*/
+static const unsigned int pf_pow10[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000};
+static char *PF_PutUInt(char *o, quint64_t n, int digits)
+{	//at least digits of them
+	char tmp[24], *t = tmp+sizeof(tmp);
+	while (n || digits > 0)
+	{
+		*--t = '0' + n%10;
+		n /= 10;
+		digits--;
+	}
+	memcpy(o, t, tmp+sizeof(tmp) - t);
+	return o + (tmp+sizeof(tmp) - t);
+}
+static char *PF_PutFloat(char *o, float v, qboolean general, int decimals)
+{	//general: %g. otherwise %.*f
+	double a = fabs(v), r;
+	quint64_t n;
+	if (!(a < 1e9) || decimals > 6)
+		return NULL;	//or not a number
+	if (general)
+	{
+		if (a == (unsigned int)a && a < 1000000)
+			decimals = 0;
+		else if (a < 0.0001 || a >= 999999.5)
+			return NULL;	//with an exponent
+		else
+		{	//six digits
+			for (decimals = 5; decimals > 0 && a*pf_pow10[decimals] >= 1000000; decimals--)
+				;
+			for (; a*pf_pow10[decimals] < 100000; decimals++)
+				;
+		}
+	}
+	r = a*pf_pow10[decimals];
+	n = (quint64_t)r;
+	r -= n;
+	if (r > 0.5 || (r == 0.5 && (n & 1)))
+		n++;
+	if (general)
+		while (decimals && !(n%10))
+			n /= 10, decimals--;
+	if (signbit(v))
+		*o++ = '-';
+	o = PF_PutUInt(o, n/pf_pow10[decimals], 1);
+	if (decimals)
+	{
+		*o++ = '.';
+		o = PF_PutUInt(o, n%pf_pow10[decimals], decimals);
+	}
+	*o = 0;
+	return o;
+}
+
 void QCBUILTIN PF_ftos (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	float	v;
 	char pr_string_temp[64];
 	v = G_FLOAT(OFS_PARM0);
 
-	if (v == (int)v)
+	if (v == (int)v && v >= 0)
+		*PF_PutUInt(pr_string_temp, (unsigned int)v, 1) = 0;	//FTESurf Patch 2810
+	else if (v == (int)v)
 		sprintf (pr_string_temp, "%d",(int)v);
 	else if (pr_brokenfloatconvert.value)
 		sprintf (pr_string_temp, "%5.1f",v);
@@ -5121,7 +6286,8 @@ void QCBUILTIN PF_strftime (pubprogfuncs_t *prinst, struct globalvars_s *pr_glob
 	else if (!strcmp(in, "%F"))
 		in = "%Y-%m-%d";
 
-	strftime(result, sizeof(result), in, tm);
+	if (!tm || !strftime(result, sizeof(result), in, tm))
+		*result = 0;	//didn't fit (or no time): the buffer's contents are undefined
 
 	RETURN_TSTRING(result);
 }
@@ -5512,7 +6678,7 @@ void QCBUILTIN PF_bufstr_set  (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 			return;
 		}
 		oldcount = strbuflist[bufno].allocated;
-		strbuflist[bufno].allocated = (index + 256);
+		strbuflist[bufno].allocated = (index + 256 + index/2);	//FTESurf Patch 2749: 256 at a time was a thousand copies for a long run's rows
 		strbuflist[bufno].strings = BZ_Realloc(strbuflist[bufno].strings, strbuflist[bufno].allocated*sizeof(char*));
 		memset(strbuflist[bufno].strings+oldcount, 0, (strbuflist[bufno].allocated - oldcount) * sizeof(char*));
 	}
@@ -5546,7 +6712,7 @@ static size_t PF_bufstr_add_internal(int bufno, const char *string, int appendon
 	{
 		int oldcount;
 		oldcount = strbuflist[bufno].allocated;
-		strbuflist[bufno].allocated = (index + 256);
+		strbuflist[bufno].allocated = (index + 256 + index/2);	//FTESurf Patch 2749: 256 at a time was a thousand copies for a long run's rows
 		strbuflist[bufno].strings = BZ_Realloc(strbuflist[bufno].strings, strbuflist[bufno].allocated*sizeof(char*));
 		memset(strbuflist[bufno].strings+oldcount, 0, (strbuflist[bufno].allocated - oldcount) * sizeof(char*));
 	}
@@ -5673,6 +6839,61 @@ static qboolean domatch(const char *str, const char *pattern, enum matchmethod_e
 		return wildcmp(pattern, str);
 	}
 }
+//string(strbuf buf, float first, float count, string word, float cols, float a, float b, float n) buf_diffcols
+//FTESurf Patch 2749: of the rows that begin with word and have cols words: "how many, the last, how many whose words a..a+n-1
+//and b..b+n-1 differ as numbers, the first of those"; -1 for a row there is none of. A row that tokenize might split
+//otherwise than at its blanks (a quote, a comment) makes the answer "": the caller has to read them itself.
+void QCBUILTIN PF_buf_diffcols (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	size_t bufno = G_FLOAT(OFS_PARM0)-BUFSTRBASE;
+	size_t first = max(0, G_FLOAT(OFS_PARM1)), count = max(0, G_FLOAT(OFS_PARM2)), i, len;
+	const char *word = PR_GetStringOfs(prinst, OFS_PARM3), *row, *s, *col[32];
+	int cols = G_FLOAT(OFS_PARM4), a = G_FLOAT(OFS_PARM5), b = G_FLOAT(OFS_PARM6), n = G_FLOAT(OFS_PARM7), c, k;
+	int rows = 0, last = -1, differ = 0, firstdiffer = -1;
+
+	G_INT(OFS_RETURN) = 0;
+	if (bufno >= strbufmax || strbuflist[bufno].prinst != prinst)
+		return;
+	if (cols < 1 || cols > countof(col) || a < 0 || b < 0 || n < 0 || n > cols || a > cols-n || b > cols-n)
+		return;
+	first = min(first, strbuflist[bufno].used);
+	count = min(count, strbuflist[bufno].used - first);
+	len = strlen(word);
+	for (i = first; i < first+count; i++)
+	{
+		row = strbuflist[bufno].strings[i];
+		if (!row || strncmp(row, word, len))
+			continue;
+		for (c = 0, s = row; *s; )
+		{
+			if (*s == ' ')
+			{
+				s++;
+				continue;
+			}
+			if (c < cols)
+				col[c] = s;
+			c++;
+			for (; *s && *s != ' '; s++)
+				if (!((*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'z') || *s == '.' || *s == '-' || *s == '+'))
+					return;
+		}
+		if (c != cols)
+			continue;
+		rows++;
+		last = i;
+		for (k = 0; k < n; k++)
+		{
+			if ((float)atof(col[a+k]) != (float)atof(col[b+k]))
+			{
+				if (!differ++)
+					firstdiffer = i;
+				break;
+			}
+		}
+	}
+	RETURN_TSTRING(va("%i %i %i %i", rows, last, differ, firstdiffer));
+}
 void QCBUILTIN PF_bufstr_find  (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	size_t bufno = G_FLOAT(OFS_PARM0)-BUFSTRBASE;
@@ -5709,8 +6930,10 @@ void QCBUILTIN PF_buf_loadfile  (pubprogfuncs_t *prinst, struct globalvars_s *pr
 	const char *fname = PR_GetStringOfs(prinst, OFS_PARM0);
 	size_t bufno = G_FLOAT(OFS_PARM1)-BUFSTRBASE;
 	vfsfile_t *file;
-	char line[8192];
+	char line[8192], readbuf[65536];
 	const char *fallback;
+	size_t linelen = 0;
+	int got, i;
 
 	G_FLOAT(OFS_RETURN) = 0;
 
@@ -5724,15 +6947,37 @@ void QCBUILTIN PF_buf_loadfile  (pubprogfuncs_t *prinst, struct globalvars_s *pr
 		Con_Printf("qcfopen: Access denied: %s\n", fname);
 		return;
 	}
+	if (QC_TasprojDenied(prinst, fname, false) || QC_TasprojDenied(prinst, fallback, false))
+		return;
 
 	file = FS_OpenVFS(fname, "rb", FS_GAME);
 	if (!file && fallback)
 		file = FS_OpenVFS(fallback, "rb", FS_GAME);
+	file = PF_Pack_Open(fname, file);	//FTESurf Patch 2727
 	if (!file)
 		return;
 
-	while(VFS_GETS(file, line, sizeof(line)))
+	// Keep VFS_GETS's line-size and CR/EOF rules without a backend read per byte.
+	while ((got = VFS_READ(file, readbuf, sizeof(readbuf))) > 0)
 	{
+		for (i = 0; i < got; i++)
+		{
+			if (readbuf[i] != '\n')
+			{
+				line[linelen++] = readbuf[i];
+				if (linelen < sizeof(line)-1)
+					continue;
+			}
+			if (linelen && line[linelen-1] == '\r')
+				linelen--;
+			line[linelen] = 0;
+			PF_bufstr_add_internal(bufno, line, true);
+			linelen = 0;
+		}
+	}
+	if (linelen)
+	{
+		line[linelen] = 0;
 		PF_bufstr_add_internal(bufno, line, true);
 	}
 	VFS_CLOSE(file);
@@ -5745,7 +6990,7 @@ void QCBUILTIN PF_buf_writefile  (pubprogfuncs_t *prinst, struct globalvars_s *p
 	size_t fnum = G_FLOAT(OFS_PARM0) - FIRST_QC_FILE_INDEX;
 	size_t bufno = G_FLOAT(OFS_PARM1)-BUFSTRBASE;
 	char **strings;
-	int idx, midx;
+	int idx, midx, i;
 
 	G_FLOAT(OFS_RETURN) = 0;
 
@@ -5769,6 +7014,30 @@ void QCBUILTIN PF_buf_writefile  (pubprogfuncs_t *prinst, struct globalvars_s *p
 		midx = strbuflist[bufno].used - idx;
 	idx = bound(0, idx, (int)strbuflist[bufno].used);
 	midx = min(midx, (int)strbuflist[bufno].used);
+	if (pf_fopen_files[fnum].accessmode == FRIK_FILE_WRITE || pf_fopen_files[fnum].accessmode == FRIK_FILE_APPEND)
+	{	//FTESurf Patch 2749: a save writes every row of its run (285,000 in a 25 minute one). The room once, then the rows.
+		pf_fopen_files_t *f = &pf_fopen_files[fnum];
+		size_t total = 0, len;
+		char *o;
+		for (strings = strbuflist[bufno].strings, i = idx; i < midx; i++)
+			if (strings[i])
+				total += strlen(strings[i])+1;
+		if (f->ofs + total >= f->ofs && PF_fresizebuffer_internal(f, f->ofs + total))
+		{
+			for (o = f->data + f->ofs; idx < midx; idx++)
+			{
+				if (!strings[idx])
+					continue;
+				len = strlen(strings[idx]);
+				memcpy(o, strings[idx], len);
+				o += len;
+				*o++ = '\n';
+			}
+			f->ofs += total;
+			if (f->len < f->ofs)
+				f->len = f->ofs;
+		}
+	}
 	for(strings = strbuflist[bufno].strings; idx < midx; idx++)
 	{
 		if (strings[idx])
@@ -5778,6 +7047,229 @@ void QCBUILTIN PF_buf_writefile  (pubprogfuncs_t *prinst, struct globalvars_s *p
 		}
 	}
 	G_FLOAT(OFS_RETURN) = 1;
+}
+
+/*FTESurf Patch 2749: what the scripts did to each row of a run, for all of them at once.  A run is some 13,000 rows a
+  minute, and a load or a save in one went through every row two to four times, a builtin call and a copied string each.*/
+
+//float(filestream fh, strbuf buf, float max, optional float limit) buf_readlines
+//Appends lines of a file opened FILE_READ, as fgets gives them, blank ones too; max (0: all) at the most. With a limit, up to
+//the first line that is blank or whose number (stof) is above it, which counts as read. Returns how many were added.
+void QCBUILTIN PF_buf_readlines (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	size_t fnum = G_FLOAT(OFS_PARM0) - FIRST_QC_FILE_INDEX;
+	size_t bufno = G_FLOAT(OFS_PARM1)-BUFSTRBASE;
+	float max = G_FLOAT(OFS_PARM2);
+	qboolean limited = prinst->callargc > 3;
+	float limit = limited?G_FLOAT(OFS_PARM3):0;
+	pf_fopen_files_t *f;
+	char line[4096];
+	int count = 0;
+
+	G_FLOAT(OFS_RETURN) = 0;
+	if (bufno >= strbufmax || strbuflist[bufno].prinst != prinst)
+		return;
+	if (fnum >= MAX_QC_FILES || pf_fopen_files[fnum].prinst != prinst)
+		return;
+	f = &pf_fopen_files[fnum];
+	if (f->accessmode == FRIK_FILE_READ_DELAY)
+		PF_fread_internal(prinst, fnum, line, 0);	//the whole file into memory
+	if (f->accessmode != FRIK_FILE_READ)
+		return;
+	while (!(max > 0) || count < max)
+	{
+		if (!PF_fgets_internal(f, line, sizeof(line)))
+			break;
+		if (!*line && (limited || f->ofs >= f->len))
+			break;
+		if (limited && (float)atof(line) > limit)
+			break;
+		PF_bufstr_add_internal(bufno, line, true);
+		count++;
+	}
+	G_FLOAT(OFS_RETURN) = count;
+}
+
+//float(string filename, strbuf buf, float count) buf_matchfile
+//true when the file is exactly the buffer's first count rows: what buf_loadfile into another buffer and a compare of each would find.
+void QCBUILTIN PF_buf_matchfile (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const char *fname = PR_GetStringOfs(prinst, OFS_PARM0);
+	size_t bufno = G_FLOAT(OFS_PARM1)-BUFSTRBASE;
+	size_t count = max(0, G_FLOAT(OFS_PARM2)), i, len, done;
+	const char *fallback, *row;
+	vfsfile_t *file;
+	char readbuf[65536];
+	int got = 0, at = 0, n;
+	qboolean match = true;
+
+	G_FLOAT(OFS_RETURN) = 0;
+	if (bufno >= strbufmax || strbuflist[bufno].prinst != prinst || count > strbuflist[bufno].used)
+		return;
+	if (!QC_FixFileName(fname, &fname, &fallback))
+		return;
+	if (QC_TasprojDenied(prinst, fname, false) || QC_TasprojDenied(prinst, fallback, false))
+		return;
+	file = FS_OpenVFS(fname, "rb", FS_GAME);
+	if (!file && fallback)
+		file = FS_OpenVFS(fallback, "rb", FS_GAME);
+	file = PF_Pack_Open(fname, file);
+	if (!file)
+		return;
+	for (i = 0; i < count && match; i++)
+	{
+		row = strbuflist[bufno].strings[i];
+		len = row?strlen(row):0;
+		if (!row || len >= 8191 || (len && row[len-1] == '\r') || memchr(row, '\n', len))
+		{	//not a line that reads back as it was
+			match = false;
+			break;
+		}
+		for (done = 0; done <= len; )
+		{
+			if (at == got)
+			{
+				at = 0;
+				got = VFS_READ(file, readbuf, sizeof(readbuf));
+				if (got <= 0)
+				{
+					got = 0;
+					match = false;
+					break;
+				}
+			}
+			if (done == len)
+			{
+				match = readbuf[at++] == '\n';
+				break;
+			}
+			n = min(got-at, (int)min(len-done, sizeof(readbuf)));
+			if (memcmp(readbuf+at, row+done, n))
+			{
+				match = false;
+				break;
+			}
+			at += n;
+			done += n;
+		}
+	}
+	if (match && at == got && VFS_READ(file, readbuf, 1) <= 0)
+		G_FLOAT(OFS_RETURN) = 1;
+	VFS_CLOSE(file);
+}
+
+//string(strbuf buf, float first, float count, string words) buf_tally
+//How many of the rows begin with each of words (one a line; a row counts for the first that fits), and the last such row's
+//index or -1: "n last n last ...". Up to 32 words.
+void QCBUILTIN PF_buf_tally (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	size_t bufno = G_FLOAT(OFS_PARM0)-BUFSTRBASE;
+	size_t first = max(0, G_FLOAT(OFS_PARM1)), count = max(0, G_FLOAT(OFS_PARM2)), i;
+	const char *words = PR_GetStringOfs(prinst, OFS_PARM3), *row;
+	struct {const char *text; size_t len; int n, last;} word[32];
+	int next[32], start[256], numwords = 0, w;
+	char out[32*24+1];
+	size_t o = 0;
+
+	G_INT(OFS_RETURN) = 0;
+	if (bufno >= strbufmax || strbuflist[bufno].prinst != prinst)
+		return;
+	first = min(first, strbuflist[bufno].used);	//rows past the end are empty, as bufstr_get has them
+	count = min(count, strbuflist[bufno].used - first);
+	for (i = 0; i < countof(start); i++)
+		start[i] = -1;
+	while (*words && numwords < countof(word))
+	{
+		word[numwords].text = words;
+		word[numwords].len = strcspn(words, "\n");
+		word[numwords].n = 0;
+		word[numwords].last = -1;
+		words += word[numwords].len;
+		if (*words)
+			words++;
+		numwords++;
+	}
+	for (w = numwords; w-- > 0; )
+	{	//by first letter, in their order: most rows begin with none of them
+		next[w] = start[(qbyte)*word[w].text];
+		start[(qbyte)*word[w].text] = w;
+	}
+	for (i = first; i < first+count; i++)
+	{
+		row = strbuflist[bufno].strings[i];
+		if (!row)
+			continue;
+		for (w = start[(qbyte)*row]; w >= 0; w = next[w])
+		{
+			if (!strncmp(row, word[w].text, word[w].len))
+			{
+				word[w].n++;
+				word[w].last = i;
+				break;
+			}
+		}
+	}
+	for (*out = 0, w = 0; w < numwords; w++)
+	{
+		Q_snprintfz(out+o, sizeof(out)-o, "%s%i %i", w?" ":"", word[w].n, word[w].last);
+		o += strlen(out+o);
+	}
+	RETURN_TSTRING(out);
+}
+
+//string(strbuf buf, float first, float count, string h, optional strbuf marks, optional float step) buf_digestchain
+//h = digest_hex("SHA256", h, "\n", row) for each row in turn. marks[n/step] gets it after every row n that is a multiple of step.
+void QCBUILTIN PF_buf_digestchain (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	size_t bufno = G_FLOAT(OFS_PARM0)-BUFSTRBASE;
+	size_t first = max(0, G_FLOAT(OFS_PARM1)), count = max(0, G_FLOAT(OFS_PARM2)), i, h, at;
+	const char *seed = PR_GetStringOfs(prinst, OFS_PARM3), *row;
+	size_t marks = (prinst->callargc > 5)?(size_t)(G_FLOAT(OFS_PARM4)-BUFSTRBASE):strbufmax;
+	size_t step = (prinst->callargc > 5)?max(0, G_FLOAT(OFS_PARM5)):0;
+	static const char hexdigit[] = "0123456789abcdef";
+	qbyte digest[DIGEST_MAXSIZE];
+	char hex[65];
+	void *ctx;
+
+	G_INT(OFS_RETURN) = 0;
+	if (bufno >= strbufmax || strbuflist[bufno].prinst != prinst)
+		return;
+	if (first+count > strbuflist[bufno].used || strlen(seed) != 64)
+		return;
+	if (marks >= strbufmax || strbuflist[marks].prinst != prinst || marks == bufno)
+		step = 0;
+	memcpy(hex, seed, 65);
+	ctx = alloca(hash_sha2_256.contextsize);
+	for (i = first; i < first+count; i++)
+	{
+		row = strbuflist[bufno].strings[i];
+		hash_sha2_256.init(ctx);
+		hash_sha2_256.process(ctx, hex, 64);
+		hash_sha2_256.process(ctx, "\n", 1);
+		if (row)
+			hash_sha2_256.process(ctx, row, strlen(row));
+		hash_sha2_256.terminate(digest, ctx);
+		for (h = 0; h < 32; h++)
+		{
+			hex[h*2+0] = hexdigit[digest[h]>>4];
+			hex[h*2+1] = hexdigit[digest[h]&15];
+		}
+		if (step && (i+1)%step == 0)
+		{
+			at = (i+1)/step;
+			while (strbuflist[marks].used < at)	//the ones before it: not known, as bufstr_set leaves them
+				PF_bufstr_add_internal(marks, "", true);
+			if (at < strbuflist[marks].used)
+			{
+				if (strbuflist[marks].strings[at])
+					Z_Free(strbuflist[marks].strings[at]);
+				strbuflist[marks].strings[at] = Z_StrDup(hex);
+			}
+			else
+				PF_bufstr_add_internal(marks, hex, true);
+		}
+	}
+	RETURN_TSTRING(hex);
 }
 
 //515's String functions
@@ -5956,6 +7448,7 @@ void QCBUILTIN PF_uri_unescape  (pubprogfuncs_t *prinst, struct globalvars_s *pr
 }
 
 #ifdef WEBCLIENT
+#define URI_GET_MAXREPLY (64u<<20)	//FTESurf: a reply given to QC as one string (and its download size limit)
 typedef struct
 {
 	world_t *w;
@@ -5995,14 +7488,28 @@ static void PR_uri_get_callback2(int iarg, void *data)
 			G_INT(OFS_PARM3) = 0;
 
 			if (ctx->file)
-			{
-				len = VFS_GETLEN(ctx->file);
-				G_INT(OFS_PARM2) = prinst->AllocTempString(prinst, &buffer, len+1);
-				len = VFS_READ(ctx->file, buffer, len);
-				if (len < 0)
-					len = 0;
-				buffer[len] = 0;
-				G_INT(OFS_PARM3) = len;
+			{	//FTESurf: the length is the reply's (a gzip one decodes to what the server says): qofs_t, at most
+				//URI_GET_MAXREPLY, and read whole or not at all (as int it could go negative or wrap the allocation)
+				qofs_t flen = VFS_GETLEN(ctx->file);
+				buffer = NULL;
+				len = -1;
+				if (flen <= URI_GET_MAXREPLY)
+				{
+					G_INT(OFS_PARM2) = prinst->AllocTempString(prinst, &buffer, (unsigned int)flen+1);
+					if (G_INT(OFS_PARM2) && buffer)
+						len = VFS_READ(ctx->file, buffer, (int)flen);
+				}
+				if (len < 0 || (qofs_t)len != flen)
+				{
+					Con_Printf("uri_get: reply of %"PRIu64" bytes not delivered (at most %u)\n", (quint64_t)flen, (unsigned int)URI_GET_MAXREPLY);
+					G_FLOAT(OFS_PARM1) = 413;
+					G_INT(OFS_PARM2) = 0;
+				}
+				else
+				{
+					buffer[len] = 0;
+					G_INT(OFS_PARM3) = len;
+				}
 			}
 
 			PR_ExecuteProgram(prinst, func);
@@ -6021,6 +7528,8 @@ static void PR_uri_get_callback(struct dl_download *dl)
 	ctx.selfnum = dl->user_num;
 	ctx.spawncount = dl->user_sequence;
 	ctx.response = dl->replycode;
+	if (ctx.response == 404 && *dl->redir)
+		ctx.response = 502;	//FTESurf: the address asked does know it, the host it pointed to doesn't: not the asked server's own "no such thing"
 	ctx.file = dl->file;
 	dl->file = NULL;	//steal the file pointer, so the download code can't close it before we can read it.
 
@@ -6032,6 +7541,75 @@ static void PR_uri_get_callback(struct dl_download *dl)
 // uri_get() gets content from an URL and calls a callback "uri_get_callback" with it set as string; an unique ID of the transfer is returned
 // returns 1 on success, and then calls the callback with the ID, 0 or the HTTP status code, and the received data in a string
 //float(string uril, float id) uri_get = #513;
+/*
+  FTESurf Patch 3042: NOTHING FROM A TRIAL LEAVES THE PC.  On a map with pm_mover_trial on, no game code reaches the web,
+  whatever it asks for; and what such a map left on disk (a TAS run, a project) is refused later by the mover number in its
+  pin line.  The evidence has its own stop in cl_receipt.c.  With the setting off nothing here says no.
+*/
+qboolean PM_TrialMap(void)
+{
+#ifndef CLIENTONLY
+	if (SV_MoverTrialOn())
+		return true;
+#endif
+#ifndef SERVERONLY
+	if (cls.state >= ca_connected && *InfoBuf_ValueForKey(&cl.serverinfo, "*pmtrial"))
+		return true;
+#endif
+	return false;
+}
+#ifdef WEBCLIENT
+static qboolean PR_TrialHeld(void)
+{
+	static double said;
+	if (!PM_TrialMap())
+		return false;
+	if (!said || realtime - said > 60)
+	{
+		said = realtime;
+		Con_Printf("This map tries out a movement (pm_mover_trial): the game sends and fetches nothing here.\n");
+	}
+	return true;
+}
+//a pin line of a trial: "pmsrcver=1024", also as a form writes it ("pmsrcver%3D1024")
+static qboolean PR_TrialPinned(const char *text)
+{
+	while ((text = strstr(text, "pmsrcver")))
+	{
+		text += 8;
+		if (!strncmp(text, "%3D", 3) || !strncmp(text, "%3d", 3))
+			text += 3;
+		else
+			text += strspn(text, "=:\" ");
+		if (PMSRC_IS_TRIAL(atoi(text)))
+		{
+			Con_Printf("Not sent: a run from a map that tried out a movement (pm_mover_trial). It never counts.\n");
+			return true;
+		}
+	}
+	return false;
+}
+static qboolean PR_TrialPinnedFile(vfsfile_t *file)
+{
+	char buf[65536+1];
+	size_t keep = 0;
+	int got;
+	qboolean held = false;
+	while (!held && (got = VFS_READ(file, buf + keep, sizeof(buf)-1 - keep)) > 0)
+	{
+		size_t i, len = keep + got;
+		buf[len] = 0;
+		for (i = 0; i < len; i++)
+			if (!buf[i])
+				buf[i] = ' ';	//read on past a zero
+		held = PR_TrialPinned(buf);
+		keep = min(len, 32);	//a number across two reads
+		memmove(buf, buf + len - keep, keep);
+	}
+	VFS_SEEK(file, 0);
+	return held;
+}
+#endif
 void QCBUILTIN PF_uri_get  (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 #ifndef WEBCLIENT
@@ -6051,6 +7629,12 @@ void QCBUILTIN PF_uri_get  (pubprogfuncs_t *prinst, struct globalvars_s *pr_glob
 	if (!pr_enable_uriget.ival)
 	{
 		Con_Printf("%s: blocking \"%s\"\n", pr_enable_uriget.name, url);
+		G_FLOAT(OFS_RETURN) = 0;
+		return;
+	}
+
+	if (PR_TrialHeld())	//Patch 3042
+	{
 		G_FLOAT(OFS_RETURN) = 0;
 		return;
 	}
@@ -6108,14 +7692,16 @@ void QCBUILTIN PF_uri_get  (pubprogfuncs_t *prinst, struct globalvars_s *pr_glob
 
 				//add the null and send it
 				data[datalen] = 0;
-				dl = HTTP_CL_Put(url, mimetype, data, strlen(data), PR_uri_get_callback);
+				if (!PR_TrialPinned(data))
+					dl = HTTP_CL_Put(url, mimetype, data, strlen(data), PR_uri_get_callback);
 				free(data);
 			}
 		}
 		else
 		{
 			//simple data post.
-			dl = HTTP_CL_Put(url, mimetype, dataorsep, strlen(dataorsep), PR_uri_get_callback);
+			if (!PR_TrialPinned(dataorsep))
+				dl = HTTP_CL_Put(url, mimetype, dataorsep, strlen(dataorsep), PR_uri_get_callback);
 		}
 	}
 	else
@@ -6130,6 +7716,7 @@ void QCBUILTIN PF_uri_get  (pubprogfuncs_t *prinst, struct globalvars_s *pr_glob
 		dl->user_num = *w->g.self;
 		dl->user_sequence = w->spawncount;
 		dl->isquery = true;
+		dl->sizelimit = URI_GET_MAXREPLY;	//FTESurf: no more than the callback hands to QC (was 2 GiB)
 
 #ifdef MULTITHREAD
 		DL_CreateThread(dl, NULL, NULL);
@@ -6138,6 +7725,311 @@ void QCBUILTIN PF_uri_get  (pubprogfuncs_t *prinst, struct globalvars_s *pr_glob
 	}
 	else
 		G_FLOAT(OFS_RETURN) = 0;
+#endif
+}
+#ifdef WEBCLIENT
+/*FTESurf Patch 1746: uploads the menu can watch (uri_progress), cleared when the reply is queued.*/
+static struct {pubprogfuncs_t *prinst; int spawncount; float id; struct dl_download *dl;} uri_posts[8];
+static void PR_uri_postfile_callback(struct dl_download *dl)
+{
+	int i;
+	for (i = 0; i < countof(uri_posts); i++)
+		if (uri_posts[i].dl == dl)
+			memset(&uri_posts[i], 0, sizeof(uri_posts[i]));
+	PR_uri_get_callback(dl);
+}
+#endif
+/*FTESurf Patch 1746: float(string url, float id, string mimetype, string head, string path, float flags) uri_postfile
+  POSTs head's bytes then the file's (a loose file QC may stream: data/, or the menu's maps/ and screenshots/).
+  flags 1 gzips the file first, on the download thread. The reply comes to URI_Get_Callback as uri_post's does.*/
+void QCBUILTIN PF_uri_postfile(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+#ifndef WEBCLIENT
+	G_FLOAT(OFS_RETURN) = 0;
+#else
+	world_t *w = prinst->parms->user;
+	const char *url = PR_GetStringOfs(prinst, OFS_PARM0);
+	float id = G_FLOAT(OFS_PARM1);
+	const char *mimetype = PR_GetStringOfs(prinst, OFS_PARM2);
+	const char *head = PR_GetStringOfs(prinst, OFS_PARM3);
+	const char *name = PR_GetStringOfs(prinst, OFS_PARM4);
+	int flags = (prinst->callargc >= 6)?G_FLOAT(OFS_PARM5):0;
+	const char *fallbackread;
+	struct dl_download *dl;
+	vfsfile_t *file = NULL;
+	qofs_t len;
+	size_t headlen = strlen(head);
+	int slot;
+
+	G_FLOAT(OFS_RETURN) = 0;
+	if (!pr_enable_uriget.ival || (strncmp(url, "https://", 8) && strncmp(url, "http://", 7)) || !*mimetype
+		|| strlen(mimetype) >= sizeof(dl->postmimetype) || headlen > 4096)
+		return;
+	if (PR_TrialHeld())	//Patch 3042
+		return;
+	for (slot = 0; slot < countof(uri_posts); slot++)
+		if (!uri_posts[slot].dl)
+			break;
+	if (slot == countof(uri_posts) || HTTP_CL_GetActiveDownloads() > 32)
+	{
+		Con_Printf("uri_postfile: too many uploads\n");
+		return;
+	}
+	if (strncmp(name, "file:", 5) && QC_FixFileName(name, &name, &fallbackread)
+		&& !QC_TasprojDenied(prinst, name, false) && !QC_TasprojDenied(prinst, fallbackread, false))
+	{
+		if (QC_MenuUploadPath(prinst, fallbackread))	//the real file, never its data/ twin
+			file = FS_OpenVFS(fallbackread, "rbn", FS_GAMEONLY);
+		else
+			file = FS_OpenVFS(name, "rbn", FS_GAMEONLY);
+	}
+	if (!file)
+	{
+		Con_Printf("uri_postfile: cannot read \"%s\"\n", PR_GetStringOfs(prinst, OFS_PARM4));
+		return;
+	}
+	len = VFS_GETLEN(file);
+	if (len == qofs_ErrorValue() || len <= 0 || len > (qofs_t)1<<30)
+	{
+		Con_Printf("uri_postfile: \"%s\" is empty or over 1 GiB\n", PR_GetStringOfs(prinst, OFS_PARM4));
+		VFS_CLOSE(file);
+		return;
+	}
+	if (PR_TrialPinned(head) || (!QC_MenuUploadPath(prinst, fallbackread) && PR_TrialPinnedFile(file)))	//Patch 3042
+	{
+		VFS_CLOSE(file);
+		return;
+	}
+	dl = HTTP_CL_Get(url, NULL, PR_uri_postfile_callback);	//linked into the reaped list (DL_Create alone is not)
+	if (!dl)
+	{
+		VFS_CLOSE(file);
+		return;
+	}
+	Q_strncpyz(dl->postmimetype, mimetype, sizeof(dl->postmimetype));
+	dl->postdata = BZ_Malloc(headlen+1);
+	memcpy(dl->postdata, head, headlen+1);
+	dl->postlen = headlen;
+	dl->postfile = file;
+	dl->postfilelen = len;
+	dl->postgzip = !!(flags & 1);
+	dl->posttotal = headlen + len;
+	dl->redircount = 11;	//the client's redirect guard refuses the first: a body never follows one
+	dl->sizelimit = URI_GET_MAXREPLY;	//FTESurf: its reply goes to the same callback
+	dl->user_ctx = w;
+	dl->user_float = id;
+	dl->user_num = *w->g.self;
+	dl->user_sequence = w->spawncount;
+	dl->isquery = true;
+	uri_posts[slot].prinst = prinst;
+	uri_posts[slot].spawncount = w->spawncount;	//a restarted menu does not see the old one's upload
+	uri_posts[slot].id = id;
+	uri_posts[slot].dl = dl;
+#ifdef MULTITHREAD
+	DL_CreateThread(dl, NULL, NULL);
+#endif
+	G_FLOAT(OFS_RETURN) = 1;
+#endif
+}
+
+#if defined(MENU_DAT) && !defined(SERVERONLY) && defined(WEBCLIENT)
+static qboolean UI_ReviewTokenValid(const char *t)
+{	//gametoken.py's shape: wosr1_ and 43 url-safe characters
+	size_t i, n = strlen(t);
+	if (n != 49 || strncmp(t, "wosr1_", 6))
+		return false;
+	for (i = 6; i < n; i++)
+		if (!isalnum((unsigned char)t[i]) && t[i] != '-' && t[i] != '_')
+			return false;
+	return true;
+}
+static qboolean UI_ReviewOriginValid(const char *o)
+{	//https://host[:port], or http:// to loopback only; nothing after the authority
+	const char *h;
+	if (!strncmp(o, "https://", 8))
+		h = o + 8;
+	else if (!strncmp(o, "http://127.0.0.1:", 17) || !strncmp(o, "http://localhost:", 17))
+		h = o + 7;
+	else
+		return false;
+	if (!*h || strlen(h) > 200)
+		return false;
+	for (; *h; h++)
+		if (!isalnum((unsigned char)*h) && *h != '.' && *h != '-' && *h != ':')
+			return false;
+	return true;
+}
+/*FTESurf Patch 2398: the game review token is not a cvar: a cvar is reachable by `$` expansion, vstr, set_calc,
+  aliases, cvarlist and resets, and a server or its CSQC drives all of those. It lives here, is set only by the
+  ui_review_token command from the player's own console (never a server, CSQC or other insecure line, never before
+  the game files are up), and is kept in FS_ROOT's review_token: outside every game path, so no VM can open it
+  whatever the name is spelt as.*/
+#define UI_REVIEW_FILE "review_token"
+static char ui_review_tok[64];
+static qboolean ui_review_loaded;
+static void UI_ReviewToken_Load(void)
+{
+	char line[64];
+	int len;
+	vfsfile_t *f;
+	if (ui_review_loaded || !FS_GameIsInitialised())
+		return;
+	ui_review_loaded = true;
+	f = FS_OpenVFS(UI_REVIEW_FILE, "rb", FS_ROOT);
+	if (!f)
+		return;
+	len = VFS_READ(f, line, sizeof(line) - 1);
+	VFS_CLOSE(f);
+	if (len <= 0)
+		return;
+	line[len] = 0;
+	while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r' || line[len-1] == ' '))
+		line[--len] = 0;
+	if (UI_ReviewTokenValid(line))
+		Q_strncpyz(ui_review_tok, line, sizeof(ui_review_tok));
+	memset(line, 0, sizeof(line));
+}
+static void UI_ReviewToken_f(void)
+{
+	char line[64];
+#ifndef _WIN32
+	char native[MAX_OSPATH];
+#endif
+	const char *t;
+	if (Cmd_IsInsecure() || Cmd_FromGamecode())
+	{
+		Con_Printf("ui_review_token: only from your own console\n");
+		return;
+	}
+	if (!FS_GameIsInitialised())
+	{
+		Con_Printf("ui_review_token: the game files are not up yet; set it from the console\n");
+		return;
+	}
+	UI_ReviewToken_Load();
+	if (Cmd_Argc() < 2)
+	{
+		Con_Printf("ui_review_token: %s\n", *ui_review_tok ? "set" : "not set");
+		return;
+	}
+	t = Cmd_Argv(1);
+	if (!*t)
+	{
+		memset(ui_review_tok, 0, sizeof(ui_review_tok));
+		FS_Remove(UI_REVIEW_FILE, FS_ROOT);
+		Con_Printf("ui_review_token: forgotten\n");
+		return;
+	}
+	if (!UI_ReviewTokenValid(t))
+	{
+		Con_Printf(CON_WARNING "ui_review_token: that is not a game review token (wosr1_...): not kept\n");
+		return;
+	}
+	Q_strncpyz(ui_review_tok, t, sizeof(ui_review_tok));
+	Q_snprintfz(line, sizeof(line), "%s\n", t);
+#ifndef _WIN32
+	{	//created 0600, and narrowed before a byte is written if it already existed wider
+		int fd = -1;
+		size_t len = strlen(line);
+		if (FS_SystemPath(UI_REVIEW_FILE, FS_ROOT, native, sizeof(native)))
+			fd = open(native, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		if (fd < 0 || fchmod(fd, 0600) || write(fd, line, len) != (ssize_t)len)
+			Con_Printf(CON_WARNING "ui_review_token: could not write it to disk; it lasts until you quit\n");
+		if (fd >= 0)
+			close(fd);
+	}
+#else
+	if (!FS_WriteFile(UI_REVIEW_FILE, line, strlen(line), FS_ROOT))
+		Con_Printf(CON_WARNING "ui_review_token: could not write it to disk; it lasts until you quit\n");
+#endif
+	memset(line, 0, sizeof(line));
+	Con_Printf("ui_review_token: kept for the Review tab\n");
+}
+/*FTESurf Patch 2398: float(string path, float id, optional string mimetype, optional string data) uri_review
+  The menu's admin review requests: ui_review_origin + path (only /admin/api/game/...), carrying
+  "Authorization: Bearer <the token>" (UI_ReviewToken_f), never followed through a redirect. The menu never sees it.
+  path "" sends nothing and answers 1 when a token is set. Replies reach URI_Get_Callback as uri_get's do.*/
+void QCBUILTIN PF_uri_review(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	world_t *w = prinst->parms->user;
+	const char *path = PR_GetStringOfs(prinst, OFS_PARM0);
+	float id = G_FLOAT(OFS_PARM1);
+	const char *mimetype = (prinst->callargc >= 3)?PR_GetStringOfs(prinst, OFS_PARM2):"";
+	const char *data = (prinst->callargc >= 4)?PR_GetStringOfs(prinst, OFS_PARM3):"";
+	char url[1024], bearer[64];
+	struct dl_download *dl;
+	size_t datalen = strlen(data);
+	const char *c;
+
+	G_FLOAT(OFS_RETURN) = 0;
+	UI_ReviewToken_Load();
+	if (!UI_ReviewTokenValid(ui_review_tok))
+		return;
+	if (!*path)
+	{
+		G_FLOAT(OFS_RETURN) = 1;
+		return;
+	}
+	if (!pr_enable_uriget.ival || strncmp(path, "/admin/api/game/", 16) || strstr(path, "..") || datalen > 4096
+		|| strlen(mimetype) >= sizeof(dl->postmimetype) || HTTP_CL_GetActiveDownloads() > 32)
+		return;
+	for (c = path; *c; c++)
+		if (*c <= ' ' || *c == '#' || *c == '\\' || *c >= 0x7f)
+			return;
+	if (!UI_ReviewOriginValid(ui_review_origin.string))
+	{
+		Con_Printf("uri_review: ui_review_origin must be https://host or http://127.0.0.1:port\n");
+		return;
+	}
+	if (Q_snprintfz(url, sizeof(url), "%s%s", ui_review_origin.string, path))
+		return;		//truncated
+	dl = HTTP_CL_Get(url, NULL, PR_uri_get_callback);
+	if (!dl)
+		return;
+	Q_snprintfz(bearer, sizeof(bearer), "Bearer %s", ui_review_tok);
+	dl->authorization = Z_StrDup(bearer);
+	memset(bearer, 0, sizeof(bearer));
+	dl->redircount = 11;	//the client's redirect guard refuses the first one
+	dl->sizelimit = URI_GET_MAXREPLY;
+	if (*mimetype)
+	{
+		Q_strncpyz(dl->postmimetype, mimetype, sizeof(dl->postmimetype));
+		dl->postdata = BZ_Malloc(datalen+1);
+		memcpy(dl->postdata, data, datalen+1);
+		dl->postlen = datalen;
+	}
+	dl->user_ctx = w;
+	dl->user_float = id;
+	dl->user_num = *w->g.self;
+	dl->user_sequence = w->spawncount;
+	dl->isquery = true;
+#ifdef MULTITHREAD
+	DL_CreateThread(dl, NULL, NULL);
+#endif
+	G_FLOAT(OFS_RETURN) = 1;
+}
+#endif
+/*FTESurf Patch 1746: vector(float id) uri_progress -- an upload's KiB sent, KiB to send, and its phase
+  (0 waiting, 1 compressing, 2 sending, 3 sent, waiting for the reply); '0 0 -1' when no upload has that id.*/
+void QCBUILTIN PF_uri_progress(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float id = G_FLOAT(OFS_PARM0);
+	world_t *w = prinst->parms->user;
+	int i;
+	G_VECTOR(OFS_RETURN)[0] = 0;
+	G_VECTOR(OFS_RETURN)[1] = 0;
+	G_VECTOR(OFS_RETURN)[2] = -1;
+#ifdef WEBCLIENT
+	for (i = 0; i < countof(uri_posts); i++)
+		if (uri_posts[i].dl && uri_posts[i].prinst == prinst && uri_posts[i].spawncount == w->spawncount && uri_posts[i].id == id)
+		{
+			struct dl_download *dl = uri_posts[i].dl;
+			qofs_t sent = dl->postsent, total = dl->posttotal;
+			G_VECTOR(OFS_RETURN)[0] = (float)(sent / 1024);
+			G_VECTOR(OFS_RETURN)[1] = (float)(total / 1024);
+			G_VECTOR(OFS_RETURN)[2] = dl->postphase;
+			break;
+		}
 #endif
 }
 void QCBUILTIN PF_netaddress_resolve(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
@@ -6744,6 +8636,7 @@ void QCBUILTIN PF_changeyaw (pubprogfuncs_t *prinst, struct globalvars_s *pr_glo
 	ent = PROG_TO_WEDICT(prinst, *w->g.self);
 
 	World_changeyaw(ent);
+	ED_WRITTEN(prinst, ent);
 }
 
 //void() changepitch = #63;
@@ -6784,6 +8677,7 @@ void QCBUILTIN PF_changepitch (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	}
 
 	ent->v->angles[0] = anglemod (current + move);
+	ED_WRITTEN(prinst, ent);
 }
 
 //float vectoyaw(vector, optional entity reference)
@@ -7268,7 +9162,15 @@ void QCBUILTIN PF_gettimed (pubprogfuncs_t *prinst, struct globalvars_s *pr_glob
 	case 1:		//actual time, ish. we round to milliseconds to reduce spectre exposure
 		G_DOUBLE(OFS_RETURN) = (qint64_t)Sys_Milliseconds()/1000.0;
 		break;
-	//case 2:	//highres.. looks like time into the frame
+	case 2:		//FTESurf Patch 1488: seconds since this frame's first gettime(2), 0.1 ms steps -- small, so a float keeps them
+		{	//(gettime(1) is whole ms and loses even those past ~2.3 h as a float); for per-frame time budgets
+			static double base, baseframe = -1;
+			double now = Sys_DoubleTime();
+			if (realtime != baseframe)
+				baseframe = realtime, base = now;
+			G_DOUBLE(OFS_RETURN) = floor((now - base) * 10000) / 10000;
+		}
+		break;
 	//case 3:	//uptime
 	//case 4:	//cd track
 #ifndef SERVERONLY
@@ -7533,6 +9435,27 @@ nolength:
 
 				if(thisarg < 0)
 					thisarg = argpos++;
+
+				if (o < end - 32 && !is64bit && !flags && width < 0)
+				{	//FTESurf Patch 2810
+					char *n = NULL;
+					if (isfloat && (*s == 'g' || *s == 'f') && (precision < 0 || *s == 'f'))
+						n = PF_PutFloat(o, GETARG_FLOAT(thisarg), *s == 'g', precision < 0 ? 6 : precision);
+					else if ((*s == 'd' || *s == 'i') && precision < 0 && (!isfloat || fabs(GETARG_FLOAT(thisarg)) < 1e15))
+					{
+						qint64_t i = GETARG_SNUMERIC(qint64_t, thisarg);
+						n = o;
+						if (i < 0)
+							*n++ = '-';
+						n = PF_PutUInt(n, i < 0 ? -i : i, 1);
+					}
+					if (n)
+					{
+						o = n;
+						s++;
+						continue;
+					}
+				}
 
 				if(o < end - 1)
 				{
@@ -7826,6 +9749,7 @@ void QCBUILTIN PF_putentityfieldstring (pubprogfuncs_t *prinst, struct globalvar
 	{
 		eval = (eval_t *)&((float *)ent->v)[fdef[fidx].ofs];
 		G_FLOAT(OFS_RETURN) = prinst->ParseEval(prinst, eval, fdef[fidx].type, str);
+		ED_WRITTEN(prinst, ent);
 	}
 	else
 		G_FLOAT(OFS_RETURN) = 0;
@@ -8238,6 +10162,73 @@ static qboolean check_pext2_vrinputs		(extcheck_t *extcheck) {return !!(extcheck
 static qboolean check_notrerelease		(extcheck_t *extcheck) {return !extcheck->world->remasterlogic;}
 //static qboolean check_rerelease			(extcheck_t *extcheck) {return !!extcheck->world->remasterlogic;}
 
+#ifdef HAVE_CLIENT
+static qboolean check_2d_coverage(extcheck_t *extcheck)
+{
+	(void)extcheck;
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+		return true;	//vk_backend.c PERMUTATION_BEM_COVERAGE, with its CSQC 2D targets
+#endif
+#ifdef GLQUAKE
+	return GLBE_CoverageSupported();
+#else
+	return false;
+#endif
+}
+static qboolean check_rendertargets_2d(extcheck_t *extcheck)
+{	//OpenGL has always had them; Vulkan since vk_backend.c's VKBE_RenderToTextureUpdate2d
+	(void)extcheck;
+	return qrenderer == QR_OPENGL || qrenderer == QR_VULKAN;
+}
+static qboolean check_rendertargets_3d(extcheck_t *extcheck)
+{	//OpenGL has always had them; Vulkan since vk_backend.c's VKBE_RT3D_Bind
+	(void)extcheck;
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+		return VK_RenderTargets3DSupported();
+#endif
+	return qrenderer == QR_OPENGL;
+}
+static qboolean check_vk_snow(extcheck_t *extcheck)
+{
+	(void)extcheck;
+	return qrenderer == QR_VULKAN;
+}
+static qboolean check_source_floor_snow(extcheck_t *extcheck)
+{
+	const model_t *m = extcheck->world ? extcheck->world->worldmodel : NULL;
+	return (qrenderer == QR_OPENGL || qrenderer == QR_VULKAN) && m && m->loadstate == MLS_LOADED &&
+		(m->engineflags & MDLF_SOURCEBSP);
+}
+#if defined(HAVE_CLIENT) && defined(CSQC_DAT)
+static qboolean check_mapeffects(extcheck_t *extcheck)	//FTESurf Patch 3055: the plugin makes them; without it the builtins do nothing
+{
+	(void)extcheck;
+	return CSQC_HasMapEffects();
+}
+#endif
+static qboolean check_floor_snow(extcheck_t *extcheck)	//FTESurf Patch 2848: GoldSrc's walls take it on Vulkan too
+{
+	const model_t *m = extcheck->world ? extcheck->world->worldmodel : NULL;
+	return check_source_floor_snow(extcheck) || (qrenderer == QR_VULKAN && m && m->loadstate == MLS_LOADED && m->fromgame == fg_halflife);
+}
+static qboolean check_source_floor_lightmap(extcheck_t *extcheck)
+{
+	return check_source_floor_snow(extcheck) && extcheck->world->worldmodel->LightPointLightmap != NULL;
+}
+static qboolean check_hl2_waterbudget(extcheck_t *extcheck)
+{
+	(void)extcheck;
+	return R_HL2WaterBudgetSupported();
+}
+static qboolean check_hl2_waterscreen(extcheck_t *extcheck)
+{
+	(void)extcheck;
+	return R_HL2WaterScreenSupported();
+}
+#endif
+
 #define NOBI NULL, 0,{NULL},
 qc_extension_t QSG_Extensions[] = {
 	//these don't have well-defined names...
@@ -8401,9 +10392,41 @@ qc_extension_t QSG_Extensions[] = {
 	{"FTE_CSQC_SKELETONOBJECTS",		NULL,	15,{"skel_create", "skel_build", "skel_get_numbones", "skel_get_bonename", "skel_get_boneparent", "skel_find_bone",
 													"skel_get_bonerel", "skel_get_boneabs", "skel_set_bone", "skel_premul_bone", "skel_premul_bones", "skel_copybones",
 													"skel_delete", "frameforname", "frameduration"}, "Provides container objects for skeletal bone data, which can be modified on a per bone basis if needed. This allows you to dynamically generate animations (or just blend them with greater customisation) instead of being limited to a single animation or two."},
+	{"FTESURF_DECAL_SOURCE",			NULL,	1,{"adddecal_static"}, "adddecal_static with srange_z 1 also clips to displacements and brush entities at rest, as a Source decal does (FTESurf Patch 772)."},
 	{"FTE_CSQC_RAWIMAGES",				NULL,	2,{"r_uploadimage","r_readimage"}, "Provides raw rgba image access to csqc. With this, the csprogs can read textures into qc-accessible memory, modify it, and then upload it to the renderer."},
 	{"FTE_CSQC_RENDERTARGETS",			NULL,	0,{NULL}, "VF_RT_DESTCOLOUR exists and can be used to redirect any rendering to a texture instead of the screen."},
 	{"FTE_CSQC_REVERB",					NULL,	1,{"setup_reverb"}, "Specifies that the mod can create custom reverb effects. Whether they will actually be used or not depends upon the sound driver."},
+#if defined(HAVE_CLIENT) && defined(WEBCLIENT)
+	{"FTESURF_HID_HTTP", NULL, 0,{NULL}, "Armed raw input journals use fixed-origin HTTPS only with separate default-off rec_hid_upload consent. Legacy raw uploads are disabled (FTESurf Patch 774)."},
+#endif
+#ifdef HAVE_CLIENT
+	{"FTESURF_RENDERTARGETS_2D", check_rendertargets_2d, 0,{NULL}, "setproperty(VF_RT_DESTCOLOUR, ...) works for 2D drawing on the active renderer (OpenGL, and Vulkan since FTESurf's Vulkan render targets). 3D views into a target: FTESURF_RENDERTARGETS_3D."},
+	{"FTESURF_RENDERTARGETS_3D", check_rendertargets_3d, 0,{NULL}, "renderscene() after setproperty(VF_RT_DESTCOLOUR, ...) draws its 3D view into that RGBA8/RGBA16F target, with a same-size setproperty(VF_RT_DEPTH, ...) texture as its depth, and r_scenedepth 1 keeps the screen view's depth as rt/$lastgameviewdepth (r_scenedepth_drawn 1 when this frame's view wrote it). OpenGL and Vulkan; under vid_multisample Vulkan keeps the depth's sample 0 there as one 32-bit float channel (read .r). Vulkan compiles no inline glslprogram: it embeds the inventory aura's as programs ftesurf_aura_mask (#DEPTH: drops what rt/$lastgameviewdepth, mapped in pass 0, hides) and ftesurf_aura_comp. Vulkan's targets keep the view's top row first, so its programs read the scene's depth unflipped."},
+	{"FTESURF_2D_COVERAGE", check_2d_coverage, 0,{NULL}, "setproperty(VF_RT_COVERAGE (226), 1) while a 2D render target is bound: a blend over the target adds to its alpha and an additive one leaves it, and drawsetcliparea is not mirrored there, so the target composites exactly with blendfunc gl_one gl_one_minus_src_alpha (FTESurf Patch 871)."},
+	{"FTESURF_SNOW_TIERS", check_source_floor_snow, 0,{NULL}, "Supports quarter-sized snow fields, with density intervals in glowmod.x."},
+	{"FTESURF_SNOW_LIGHTMAP", check_source_floor_lightmap, 0,{"getlight"}, "The active Source map has a floor lightmap reader. getlight(org, 3, scale) scales only lightmap hits. Unlit points fall back to ordinary getlight."},
+#ifdef CSQC_DAT
+	{"FTESURF_MAPEFFECTS", check_mapeffects, 3,{"mapfx_load", "mapfx_row", "mapfx_looks"}, "The current map's own particle systems, converted from the .pcf files in its pak: float mapfx_load() returns the number of rows (0 none, -1 no map yet), string mapfx_row(float) one of them, float mapfx_looks() queues their r_part blocks (FTESurf Patch 3055)."},
+#endif
+	{"FTESURF_SNOW_TILES", check_source_floor_snow, 0,{"snowtilecache"}, "Bounded session cache for unmarked Source floor tiles, plus CSQCRF_PVSBOX."},
+	{"FTESURF_VK_SNOW2", check_vk_snow, 0,{NULL}, "Vulkan supports the two-texel rolling roof mask in ftesurf_snow and the pressure/light grids of ftesurf_snowpatch2."},
+	{"FTESURF_VK_AURASHELL", check_vk_snow, 0,{NULL}, "Vulkan has a program for cl_inventory.qc's inline OpenGL aura shell: ftesurf_aura_shell (the body pushed out along its normals by colormod's red, ice blue at the entity's alpha). FTESurf Patch 2472."},
+	{"FTESURF_VK_GAMEFX2", check_vk_snow, 0,{NULL}, "FTESurf Patch 2854: Vulkan has ftesurf_playerfade#NEAR=#FAR= (cl_playerfade.qc) and ftesurf_trail[#SOFT] (cl_ptrail.qc)."},
+	{"FTESURF_VK_GAMEFX", check_vk_snow, 0,{NULL}, "Vulkan has programs for the csprogs' inline OpenGL ones: ftesurf_motes#GAIN= (func_dustmotes), ftesurf_flame (env_fire's sheet), ftesurf_smoke#FOUT=..#VISTA= (its smoke), ftesurf_psnow (func_precipitation snow) and ftesurf_raceghost#ALPHA=#NEAR=[#BLEND=1] (the race ghost)."},
+	{"FTESURF_SOURCE_FLOOR_SNOW", check_floor_snow, 0,{NULL}, "r_snowcover affects Source lightmapped and transition floors, and on Vulkan GoldSrc walls, in the current world. Does not imply support for deformable snow patches."},
+	{"FTESURF_GETLIGHT_LIGHTMAP", NULL, 1,{"getlight"}, "CSQC getlight(org, 1): the world lightmap of the first lit face up to 96 units straight below org (style 0, getlight's 0..255 scale), as that floor is drawn. Elsewhere the usual getlight: no lit face there, or not a Source map (a Quake-format map's usual answer already comes from the lightmap below) (FTESurf P2293)."},
+	{"FTESURF_SOURCE_RAGDOLL", NULL, 0,{NULL}, "skel_ragupdate(e, \"dollsource [interp]\", pose) builds the ragdoll a Source model's .phy describes (solid boxes, ragdollconstraint limits) and returns 0 when it has none; quake_player_physics(1) starts the client physics without the Quake model preference (FTESurf Patch 2309)."},
+	{"FTESURF_MOTIONVEL", NULL, 0,{NULL}, "setproperty(VF_MOTIONVEL (229), velocity) gives this frame's main view the camera's velocity in units a second, for r_speedblur. Unset, the renderer estimates it from the camera's movement (FTESurf P2276)."},
+	{"FTESURF_VIEWMODEL_FOV", NULL, 0,{NULL}, "setproperty(VF_VIEWMODEL_AFOV (227), degrees) changes only this scene's weapon projection: 0 restores normal settings, -1 inherits world FOV. No archived cvar or input change (FTESurf P970)."},
+	{"FTE_CSQC_HL2_WATER_BUDGET", check_hl2_waterbudget, 0,{NULL}, "Local programmable OpenGL renderer has the live hl2_water policy and a loaded material loader providing vmt/waterbudget. Mode 4 needs no scene captures; availability is not a driver-compilation guarantee."},
+	{"FTE_CSQC_HL2_WATER_SCREEN", check_hl2_waterscreen, 0,{NULL}, "FTESurf Patch 1020: hl2_water 5 (screen-space Source water) works here: GL with $currentdepth and a material loader whose vmt/water has the SCREEN branch."},
+	{"FTESURF_PREDICT_BVSET", NULL, 0,{NULL}, "FTESurf Patch 1025: CSQC_PredictPlayerMove may write predmove_bvset/predmove_bvsetflag, an AddOutput basevelocity the next predicted command pays exactly, as the server's carrier does."},
+#endif
+#ifdef HAVE_SERVER
+	{"FTESURF_PORTAL_PRACTICE2", NULL, 0,{NULL}, "Owner-scoped practice gates use a hull-contact aperture in player movement only (FTESurf P1929)."},
+	{"FTESURF_PORTAL_SHARE_OWN", NULL, 0,{NULL}, "A portal share guest keeps its own practice gun gates beside the shared pair, and a sharer may itself be a guest (FTESurf P2466)."},
+#endif
+	{"FTESURF_SV_GRAVITY_PERCMD", NULL, 0,{NULL}, "FTESurf Patch 1211: a player's .gravity reaches the mover on the next command, not the next network send, and svc_entgravity rides every frame. SSQC publishes it so CSQC predicts gravity only against a server that does this."},
 	{"FTE_CSQC_WINDOWCAPTION",			NULL,	1,{"setwindowcaption"}, "Provides csqc with the ability to change the window caption as displayed when running windowed or in the task bar when switched out."},
 	{"FTE_ENT_SKIN_CONTENTS",			NULL,	0,{NULL}, "self.skin = CONTENTS_WATER; makes a brush entity into water. use -16 for a ladder."},
 	{"FTE_ENT_UNIQUESPAWNID"},
@@ -8438,6 +10461,7 @@ qc_extension_t QSG_Extensions[] = {
 #endif
 #ifdef PSET_SCRIPT
 	{"FTE_PART_SCRIPT",					NULL,	0,{NULL}, "Specifies that the r_particledesc cvar can be used to select a list of particle effects to load from particles/foo.cfg, the format of which is documented elsewhere."},
+	{"FTE_PART_TEXANIM",					NULL,	0,{NULL}, "The scripted particle backend supports bounded single-channel arbitrary UV texframe duration/rectangle tables and texanim static/lifetime/loop/clamp [rate]. This is syntax availability, not a claim that the scripted backend is currently selected."},
 	{"FTE_PART_NAMESPACES",				NULL,	0,{NULL}, "Specifies that the engine can use foo.bar to load effect foo from particle description bar. When used via ssqc, this should cause the client to download whatever effects as needed."},
 #ifdef HAVE_LEGACY
 	{"FTE_PART_NAMESPACE_EFFECTINFO",	NULL,	0,{NULL}, "Specifies that effectinfo.bar can load effects from effectinfo.txt for DP compatibility."},
@@ -8467,6 +10491,7 @@ qc_extension_t QSG_Extensions[] = {
 
 
 	{"FTE_QC_BASEFRAME",				NULL,	0,{NULL}, "Specifies that .basebone and .baseframe exist in ssqc. These fields affect all bones in the entity's model with a lower index than the .basebone field, allowing you to give separate control to the legs of a skeletal model, without affecting the torso animations, from ssqc."},
+	{"FTESURF_QC_FILESTREAM_HASH", NULL, 2, {"fopen", "file_sha256_step"}, "Provides loose writable-gamedir-only FILE_READSTREAM=10 (no packed files, file: URIs or fallback roots) and bounded SHA256 steps on the same VM-owned handle. Hash budgets are strictly 1..65536 bytes; lengths above 2147483647 bytes are terminal errors. No whole-file QC buffer or immutable snapshot is created."},
 	{"FTE_QC_FILE_BINARY",				NULL,	4,{"fread","fwrite","fseek","fsize"}, "Extends FRIK_FILE with binary read+write, as well as allowing seeking. Requires pointers."},
 	{"FTE_QC_CHANGELEVEL_HUB",			NULL,	0,{NULL}, "Adds an extra argument to changelevel which is carried over to the next map in the 'startspot' global. Maps will be saved+reloaded until the extra argument is omitted again, purging all saved maps. Saved games will contain a copy of each preserved map. parm1-parm64 globals can be used, giving more space to transfer more player data."},
 	{"FTE_QC_CHECKCOMMAND",				NULL,	1,{"checkcommand"}, "Provides a way to test if a console command exists, and whether its a command/alias/cvar. Does not say anything about the expected meanings of any arguments or values."},
@@ -8485,6 +10510,7 @@ qc_extension_t QSG_Extensions[] = {
 	{"FTE_QC_MATCHCLIENTNAME",			NULL,	1,{"matchclientname"}},
 	{"FTE_QC_MULTICAST",				NULL,	1,{"multicast"}, "QuakeWorld's multicast builtin works along with MSG_MULTICAST, but also with unicast support."},
 //	{"FTE_QC_MESHOBJECTS",				NULL,	0,{"mesh_create", "mesh_build", "mesh_getvertex", "mesh_getindex", "mesh_setvertex", "mesh_setindex", "mesh_destroy"}, "Provides qc with the ability to create its own meshes."},
+	{"FTE_ANGLECAUSE_V1", NULL, 0, {NULL}, "Optional idle-VM SV_RecAngleOperation callback for QW absolute wire operations."},
 	{"FTE_QC_PAUSED"},
 #ifdef QCGC
 	{"FTE_QC_PERSISTENTTEMPSTRINGS",	NOBI	 "Supersedes DP_QC_MULTIPLETEMPSTRINGS. Temp strings are garbage collected automatically, and do not expire while they're still in use. This makes strzone redundant."},

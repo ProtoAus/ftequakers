@@ -24,6 +24,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #endif
 
 #include <signal.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <sys/types.h>
 #include <dlfcn.h>
 #include "quakedef.h"
@@ -993,6 +996,16 @@ static int Sys_CheckChRoot(void)
 }
 
 #ifdef _POSIX_C_SOURCE
+/*FTESurf Patch 2164: systemd stops a lobby with SIGTERM (ftesurf@.service KillSignal) and nothing caught it, so
+  the default action killed the server before SV_Shutdown -> PR_PreShutdown: the QC never parked runs for resume
+  (sv_resume.qc SV_MsShutdown) or flushed its state. The handler only sets a flag; the main loop then quits like
+  the console `quit`. No SA_RESTART, so the signal also cuts NET_Sleep's wait short.*/
+static volatile sig_atomic_t sys_quitsignal;
+static void Sys_QuitSignal(int sig)
+{
+	sys_quitsignal = sig;
+}
+
 static void SigCont(int code)
 {	//lets us know when we regained foreground focus.
 	int fl = fcntl (STDIN_FILENO, F_GETFL, 0);
@@ -1015,6 +1028,10 @@ int main(int argc, char *argv[])
 //	extern	int		net_socket;
 	char bindir[MAX_OSPATH];
 
+#ifdef __GLIBC__
+	mallopt(M_MXFAST, 0);	//FTESurf Patch 2774: small frees join at once, on the worker that frees a collection's 65,000
+							//strings; gathered in fastbins they were all joined by the main thread's next large malloc, 5-8 ms
+#endif
 	signal(SIGPIPE, SIG_IGN);
 	tcgetattr(STDIN_FILENO, &orig);
 	changes = orig;
@@ -1104,6 +1121,14 @@ int main(int argc, char *argv[])
 	TL_InitLanguages(parms.basedir);
 
 	SV_Init (&parms);
+	{	//after SV_Init (console ready); not inside _POSIX_C_SOURCE, which this build need not define (P2164 test)
+		struct sigaction qa;
+		memset(&qa, 0, sizeof(qa));
+		qa.sa_handler = Sys_QuitSignal;
+		sigemptyset(&qa.sa_mask);
+		if (!sigaction(SIGTERM, &qa, NULL) && !sigaction(SIGINT, &qa, NULL) && !sigaction(SIGHUP, &qa, NULL))
+			Con_DPrintf("SIGTERM, SIGINT and SIGHUP quit cleanly\n");
+	}
 
 // run one frame immediately for first heartbeat
 	maxsleep = SV_Frame();
@@ -1124,6 +1149,12 @@ int main(int argc, char *argv[])
 		{
 			NET_Sleep(maxsleep, false);
 			stdin_ready = false;
+		}
+
+		if (sys_quitsignal)
+		{
+			Con_Printf("signal %i: shutting down (runs are parked)\n", (int)sys_quitsignal);
+			Sys_Quit();
 		}
 
 		maxsleep = SV_Frame();

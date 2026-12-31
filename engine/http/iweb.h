@@ -106,6 +106,14 @@ struct dl_download
 	char postmimetype[64];
 	char *postdata;			/*if set, this is a post and not a get*/
 	size_t postlen;
+	//FTESurf Patch 1746: a body read from a file after postdata (uri_postfile); the thread owns and closes it.
+	//postgzip compresses it to a temp file on the download thread first. postsent/posttotal: request bytes written.
+	struct vfsfile_s *postfile;
+	char *authorization;		/*FTESurf Patch 2398: an Authorization header value (Z_Malloc'd); sent only to dl->url, never after a redirect*/
+	qofs_t postfilelen;
+	qboolean postgzip;
+	volatile int postphase;		/*0 waiting, 1 compressing, 2 sending, 3 sent*/
+	volatile qofs_t postsent, posttotal;
 
 	/*stream status*/
 	enum
@@ -122,6 +130,9 @@ struct dl_download
 	size_t			completed; /*ammount correctly received so far*/
 
 	size_t			sizelimit;
+	//P774: optional request-local bounds; zero/false retain legacy behaviour.
+	size_t			headerlimit;
+	qboolean		identityonly;
 
 	/*internals*/
 #ifdef MULTITHREAD
@@ -136,6 +147,11 @@ struct dl_download
 	struct dl_download *next;
 	qboolean (*notifystarted) (struct dl_download *dl, char *mimetype);	//mime can be null for some protocols, read dl->totalsize for size. false if the mime just isn't acceptable.
 	void (*notifycomplete) (struct dl_download *dl);	//lets the requester know that the download context is complete and the handle is no longer valid.
+
+	//FTESurf Patch 1114: time its frame polls took on the main thread (printed at DL_Close, developer).
+	double mainpolltime, mainpollmax;
+	unsigned int mainpolls;
+	qboolean reaponframe;	//threaded by HTTP_CL_Thread: reaped by the frame's HTTP_CL_Think only
 };
 
 vfsfile_t *VFSPIPE_Open(int refs, qboolean seekable);	//refs should be 1 or 2, to say how many times it must be closed before its actually closed, so both ends can close separately
@@ -148,6 +164,7 @@ struct dl_download *HTTP_CL_Put(const char *url, const char *mime, const char *d
 
 struct dl_download *DL_Create(const char *url);
 qboolean DL_CreateThread(struct dl_download *dl, vfsfile_t *file, void (*NotifyFunction)(struct dl_download *dl));
+qboolean HTTP_CL_Thread(struct dl_download *dl);	//FTESurf Patch 1114
 void DL_Close(struct dl_download *dl);
 void DL_DeThread(void);
 

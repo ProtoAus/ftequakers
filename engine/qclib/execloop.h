@@ -544,6 +544,7 @@ reeval:
 
 		ptr = (eval_t *)(((int *)edvars(ed)) + i);
 		ptr->_int = OPC->_int;
+		progfuncs->funcs.entwritten[OPA->edict] = true;	//FTESurf Patch 2830
 		break;
 	case OP_STOREF_I64:
 		errorif ((unsigned)OPA->edict >= (unsigned)num_edicts)
@@ -586,6 +587,7 @@ reeval:
 
 		ptr = (eval_t *)(((int *)edvars(ed)) + i);
 		ptr->i64 = OPC->i64;
+		progfuncs->funcs.entwritten[OPA->edict] = true;
 		break;
 	case OP_STOREF_V:
 		errorif ((unsigned)OPA->edict >= (unsigned)num_edicts)
@@ -630,6 +632,7 @@ reeval:
 		ptr->_vector[0] = OPC->_vector[0];
 		ptr->_vector[1] = OPC->_vector[1];
 		ptr->_vector[2] = OPC->_vector[2];
+		progfuncs->funcs.entwritten[OPA->edict] = true;
 		break;
 
 
@@ -639,6 +642,7 @@ reeval:
 		{
 			if (PR_ExecRunWarning (&progfuncs->funcs, st-pr_statements, "OP_ADDRESS references invalid entity in %s\n", PR_StringToNative(&progfuncs->funcs, prinst.pr_xfunction->s_name)))
 				return prinst.pr_xstatement;
+			OPC->_int = ~0;	//FTESurf Patch 2936: as below, never whatever the slot last held
 			break;
 		}
 		ed = PROG_TO_EDICT_PB(progfuncs, OPA->edict);
@@ -685,6 +689,7 @@ reeval:
 #endif
 
 		OPC->_int = ENGINEPOINTER((((int *)edvars(ed)) + i));
+		progfuncs->funcs.entwritten[OPA->edict] = true;	//what the pointer is for, and at once
 		break;
 
 	//load a field to a value

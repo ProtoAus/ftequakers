@@ -552,7 +552,9 @@ LONG WINAPI MainWndProc (
 		// Its delta is either positive or neg, and we generate the proper
 		// Event.
 		case WM_MOUSEWHEEL: 
+			if (INS_LegacyWheel())	//FTESurf Patch 2289: not the raw path's copy
 			{
+				INS_PointerSource(1);	//FTESurf Patch 1576: counted, never dropped (Patch 2289)
 				if ((short) HIWORD(wParam) > 0)
 				{
 					Key_Event(0, K_MWHEELUP, 0, true);
@@ -569,7 +571,12 @@ LONG WINAPI MainWndProc (
 			// raw input handling
 			INS_RawInput_Read((HANDLE)lParam);
 			break;
+		case WM_INPUT_DEVICE_CHANGE:	//FTESurf Patch 2289: a raw input device arrived or left
+			INS_RawInput_DeviceChange(wParam, (HANDLE)lParam);
+			lRet = 0;
+			break;
 		case WM_DEVICECHANGE:
+			INS_RawInput_DevicesChanged();	//FTESurf Patch 2289: before the main thread hears of it
 			COM_AddWork(WG_MAIN, INS_DeviceChanged, NULL, NULL, uMsg, 0);
 			lRet = TRUE;
 			break;

@@ -35,9 +35,13 @@ extern cvar_t r_lightmap_average;
 extern cvar_t r_waterripple;
 extern cvar_t r_waterripple_tess;
 extern cvar_t r_waterripple_react;
+extern cvar_t r_hlwater_hidesides;
 cvar_t mod_loadentfiles						= CVAR("sv_loadentfiles", "1");
 cvar_t mod_loadentfiles_dir					= CVAR("sv_loadentfiles_dir", "");
+cvar_t sv_entfix								= CVARD("sv_entfix", "1", "Apply a map's object fix-up file when it loads. 1 on, 0 off.");
 cvar_t mod_external_vis						= CVARD("mod_external_vis", "1", "Attempt to load .vis patches for quake maps, allowing transparent water to work properly.");
+//FTESurf Patch 1625: CSQC's missing-content banner lists these beside the hl2 plugin's materials.
+static cvar_t mod_unresolved				= CVARFD("mod_unresolved", "", CVAR_NOSAVE|CVAR_NOSET, "Set by the game; leave it alone. Lists models that failed to load.");
 cvar_t mod_warnmodels						= CVARD("mod_warnmodels", "1", "Warn if any models failed to load. Set to 0 if your mod is likely to lack optional models (like its in development).");	//set to 0 for hexen2 and its otherwise-spammy-as-heck demo.
 //nettest Patch 102: read by Mod_SkipCollisionHulls (com_mesh.c) on the LOADER WORKER, so it MUST be
 //registered here on the main thread. A lazy Cvar_Get from the worker CRASHED every prop map: Cvar_Get
@@ -51,6 +55,34 @@ cvar_t mod_warnmodels						= CVARD("mod_warnmodels", "1", "Warn if any models fa
 //cvar_set would Z_Free the old ->string out from under a worker mid-read -- the same crash shape again.
 //It is plain CVAR_ARCHIVE: set it in a cfg, reload the map to apply.
 cvar_t mod_prop_hull_exclude				= CVARFD("sv_prop_hull_exclude", "models/player/;models/gibs/;models/nature/grass;models/nature/fern;models/nature/wheat", CVAR_ARCHIVE, "Semicolon-separated model-path prefixes that skip collision-hull + convex-decomposition construction at load. Pure load-time cost for models that are never SOLID_PHYSICS_TRIMESH/BOX props (player models, gibs, debris, foliage) - a player model is highly concave, so it pays the full recursive ACD for nothing, and grass/fern/wheat are spawned SOLID_NOT yet were each building THIRTY-TWO convex pieces. Prefix match, so 'models/nature/grass' covers grass_2.iqm etc. A model listed here that IS used as a prop degrades to the normal alias trace rather than losing collision (the hull trace is gated on numhullplanes>=4). Empty = build hulls for every model (the old behaviour). Read at model LOAD - reload the map to apply.");
+/* FTESurf Patch 222: the other two halves of Patch 102's crash.
+
+   Mod_ParseIQMMeshModel ran `Cvar_Get("sv_prop_decomp", ...)` and
+   `Cvar_Get("sv_prop_decomp_concavity", ...)` inline (com_mesh.c), and Cvar_Get
+   REGISTERS a cvar on its first call.  That happens on a LOADER WORKER, and for a
+   CVAR_SERVERINFO cvar registration goes Cvar_Register -> Cvar_SetCore ->
+   InfoBuf_SetStarBlobKey -> ZF_ReallocElements -> BZ_Realloc, i.e. it reallocates
+   the global serverinfo buffer off the main thread.  gdb caught exactly that stack
+   crashing surf_kitsune at load.
+
+   Patch 102 already found this and fixed it for sv_prop_hull_exclude above, but
+   left these two, on the reasoning recorded at com_mesh.c:3314 -- that they "get
+   away with the same shape ONLY because that cvar is already in the mod's
+   server.cfg, so it is registered on the main thread long before any model loads".
+   That is true for the nettest game at C:\FTEQuake.  IT IS NOT TRUE FOR FTESURF:
+   neither cvar appears in any of its configs, so every single IQM load here hit the
+   first-ever Cvar_Get, on a worker, and raced the main thread's heap.
+
+   CVAR_SERVERINFO is KEPT rather than dropped as it was for sv_prop_hull_exclude
+   above.  The race was in REGISTRATION, which now happens once at Mod_Init on the
+   main thread, and these two are read as ->ival/->value rather than ->string, so
+   the live-serverinfo-set hazard that argued against the flag there does not apply.
+   Dropping it would stop the value reaching clients, and the description below says
+   why that matters: the hulls are collision geometry, so a client predicting props
+   must agree with the server.  Behaviour is unchanged; only the thread that first
+   registers them is. */
+cvar_t mod_prop_decomp						= CVARFD("sv_prop_decomp", "0", CVAR_SERVERINFO, "Prop convex-DECOMPOSITION method for sv_prop_collision 3, read at model LOAD (reload to apply): 0=per-submesh (one hull per mesh part), 1=geometric ACD (splits concavity within a single mesh: hollow pipe, arch), 2=offline-baked .acd sidecar if present else 1. Builds the collision geometry, so for client-PREDICTED props the client and server must use the SAME value (a content constant — set it server-side; a listen server shares one cvar).");
+cvar_t mod_prop_decomp_concavity			= CVARFD("sv_prop_decomp_concavity", "0.06", CVAR_SERVERINFO, "Geometric-ACD concavity threshold as a fraction of the model extent (clamped 0.01..0.5); smaller = more/finer pieces. Read at model load.");
 cvar_t mod_litsprites_force					= CVARFD("mod_litsprites_force", "0", CVAR_RENDERERLATCH, "If set to 1, sprites will be lit according to world lighting (including rtlights), like Tenebrae. Ideally use EF_ADDITIVE or EF_FULLBRIGHT to make emissive sprites instead.");
 cvar_t mod_loadmappackages					= CVARD ("mod_loadmappackages", "1", "Load additional content embedded within bsp files.");
 cvar_t mod_lightscale_broken				= CVARFD("mod_lightscale_broken", "0", CVAR_RENDERERLATCH, "When active, replicates a bug from vanilla - the radius of r_dynamic lights is scaled by per-surface texture scale rather than using actual distance.");
@@ -95,6 +127,11 @@ void Mod_LoadDoomSprite (model_t *mod);
 #endif
 
 #define	MAX_MOD_KNOWN	8192
+//FTESurf Patch 2778: mod_known by name. A map names each of its brush models, 1,400 on a trick map, and each name was compared
+//with every one before it (30 ms of the load). index+1; written under com_resourcemutex, read without it.
+static unsigned short mod_hash[2048], mod_hashnext[MAX_MOD_KNOWN];
+static unsigned short mod_freeslots;	//Patch 2780: index+1 of the first slot to use again; the next in mod_hashnext
+static void Mod_ForgetNames (void);
 model_t	*mod_known;
 int		mod_numknown;
 char mod_modifier[MAX_QPATH];	//postfix for ent files
@@ -175,6 +212,120 @@ static void Mod_BatchList_f(void)
 			}
 			Con_Printf("^h(%u batches, lm %i*%i, lux %s)\n", count, mod->lightmaps.width, mod->lightmaps.height, mod->lightmaps.deluxemapping?"true":"false");
 		}
+	}
+}
+
+//nettest: read the BUILT lightmap atlas back, per surface, for a brush model.
+//
+//Everything upstream of this has been measured and is fine: the wad decode, the
+//palette, the shader, the lightmap ALLOCATION, and the lightstyle values (styles
+//32/47 on th_ep1_01 both report 264 via r_lightstyles).  Yet masked '{' faces on
+//brush entities shade to an exact zero.  Between "the atlas really is black
+//here" and "the atlas is fine and the surface samples the wrong place" there is
+//no way to tell from inside the fragment shader, and they need opposite fixes.
+//
+//So print, per surface: the styles actually kept, the page it landed on, its
+//light_s/light_t origin in that page, its luxel extent, whether it has bsp
+//samples at all, and the mean/peak of the texels Surf_BuildLightMap actually
+//wrote there.  A masked face reading mean=0 next to a sibling face on the SAME
+//page reading mean>0 is a data fault; both reading mean>0 means the data is
+//there and the texcoord is the liar.
+static void Mod_SurfLM_f(void)
+{
+	const char *want = Cmd_Argv(1);
+	const char *wanttex = Cmd_Argv(2);	//optional: only surfaces whose texture name contains this
+	int m, i, matched, black, nopage;
+	double grand;
+	model_t *mod;
+	msurface_t *surf;
+
+	if (!*want)
+	{
+		Con_Printf("r_surflm <model name substring> [texture substring]\n"
+		           "  e.g. r_surflm *538          - one brush entity, every face\n"
+		           "       r_surflm maps/ {stripeh - one texture across the whole world\n");
+		return;
+	}
+
+	for (m = 0, mod = mod_known; m < mod_numknown; m++, mod++)
+	{
+		if (mod->type != mod_brush || mod->loadstate != MLS_LOADED)
+			continue;
+		if (!strstr(mod->name, want))
+			continue;
+		Con_Printf("^1%s^7: %i surfaces, atlas %i*%i, %i pages loaded\n",
+			mod->name, mod->nummodelsurfaces,
+			mod->lightmaps.width, mod->lightmaps.height, numlightmaps);
+		matched = black = nopage = 0;
+		grand = 0;
+		for (i = 0; i < mod->nummodelsurfaces; i++)
+		{
+			int lmn, smax, tmax, s, t, c, peak = 0, cnt = 0;
+			double sum = 0;
+			const char *tname;
+			surf = mod->surfaces + mod->firstmodelsurface + i;
+			tname = surf->texinfo->texture?surf->texinfo->texture->name:"?";
+			if (*wanttex && !strstr(tname, wanttex))
+				continue;
+			matched++;
+			lmn = surf->lightmaptexturenums[0];
+			smax = (surf->extents[0]>>surf->lmshift)+1;
+			tmax = (surf->extents[1]>>surf->lmshift)+1;
+
+			if (matched <= 24)
+			Con_Printf("  %-14s styles=%3i,%3i,%3i,%3i lm=%-4i st=%4i,%-4i %2ix%-2i bspsamples=%-4s",
+				tname,
+				(int)surf->styles[0], (int)surf->styles[1],
+				(int)surf->styles[2], (int)surf->styles[3],
+				lmn, surf->light_s[0], surf->light_t[0], smax, tmax,
+				surf->samples?"yes":"^1NULL^7");
+
+			if (lmn >= 0 && lmn < numlightmaps && lightmap[lmn] && lightmap[lmn]->lightmaps)
+			{
+				lightmapinfo_t *lm = lightmap[lmn];
+				for (t = 0; t < tmax; t++)
+				{
+					if (surf->light_t[0]+t >= lm->height)
+						break;
+					for (s = 0; s < smax; s++)
+					{
+						qbyte *px;
+						if (surf->light_s[0]+s >= lm->width)
+							break;
+						px = lm->lightmaps + ((surf->light_t[0]+t)*(size_t)lm->width + (surf->light_s[0]+s))*lm->pixbytes;
+						for (c = 0; c < 3 && c < lm->pixbytes; c++)
+						{
+							sum += px[c];
+							cnt++;
+							if (px[c] > peak)
+								peak = px[c];
+						}
+					}
+				}
+				if (cnt)
+				{
+					grand += sum/cnt;
+					if (!peak)
+						black++;
+					if (matched <= 24)
+						Con_Printf(" built mean=%5.1f peak=%3i%s", sum/cnt, peak, peak?"":" ^1<-- BLACK^7");
+				}
+				else if (matched <= 24)
+					Con_Printf(" ^1built: rect outside page^7");
+			}
+			else
+			{
+				nopage++;
+				if (matched <= 24)
+					Con_Printf(" ^1built: no page^7");
+			}
+			if (matched <= 24)
+				Con_Printf("\n");
+		}
+		if (matched > 24)
+			Con_Printf("  ^h(%i more surfaces not listed)\n", matched-24);
+		Con_Printf("^2  %i surface(s) matched: %i built BLACK, %i with no lightmap page, mean of means %.1f\n",
+			matched, black, nopage, matched?grand/matched:0);
 	}
 }
 
@@ -326,14 +477,52 @@ void Mod_RebuildLightmaps (void)
 }
 
 #ifdef HAVE_CLIENT
+// Stable bottom-up merge: restore the initial descending BSP creation order,
+// independently of which old shader bands a reload merged or split.
+static batch_t *Mod_SortBatchSequence(batch_t *head)
+{
+	batch_t *p, *q, *b, *tail;
+	size_t width = 1, merges, left, right, i;
+	for (;;)
+	{
+		p = head;
+		head = tail = NULL;
+		merges = 0;
+		while (p)
+		{
+			merges++;
+			q = p;
+			for (left = 0; left < width && q; left++) q = q->next;
+			right = width;
+			while (left || (right && q))
+			{
+				if (!left) { b = q; q = q->next; right--; }
+				else if (!right || !q || p->user.bmodel.sortsequence >= q->user.bmodel.sortsequence)
+				{ b = p; p = p->next; left--; }
+				else { b = q; q = q->next; right--; }
+				if (tail) tail->next = b;
+				else head = b;
+				tail = b;
+			}
+			p = q;
+		}
+		if (tail) tail->next = NULL;
+		if (merges <= 1) return head;
+		i = width;
+		width = i * 2;
+	}
+}
+
+unsigned int r_batchgeneration;	//FTESurf Patch 1905: bumped wherever model batch lists are relinked in place
 void Mod_ResortShaders(void)
 {
 	//called when some shader changed its sort key.
 	//this means we have to hunt down all models and update their batches.
 	//really its only bsps that need this.
-	batch_t *oldlists[SHADER_SORT_COUNT], *b;
+	batch_t *oldlists[SHADER_SORT_COUNT], **tails[SHADER_SORT_COUNT], *b;
 	int i, j, bs;
 	model_t	*mod;
+	r_batchgeneration++;
 	for (i=0, mod=mod_known ; i<mod_numknown ; i++, mod++)
 	{
 		if (mod->loadstate != MLS_LOADED)
@@ -342,7 +531,9 @@ void Mod_ResortShaders(void)
 		memcpy(oldlists, mod->batches, sizeof(oldlists));
 		memset(mod->batches, 0, sizeof(oldlists));
 		mod->numbatches = 0;	//this is a bit of a misnomer. clearing this will cause it to be recalculated, with everything renumbered as needed.
-	
+		for (j = 0; j < SHADER_SORT_COUNT; j++)
+			tails[j] = &mod->batches[j];
+
 		for (j = 0; j < SHADER_SORT_COUNT; j++)
 		{
 			while((b=oldlists[j]))
@@ -350,16 +541,26 @@ void Mod_ResortShaders(void)
 				oldlists[j] = b->next;
 				bs = b->shader?b->shader->sort:j;
 
-				b->next = mod->batches[bs];
-				mod->batches[bs] = b;
+				// A reload with unchanged sort keys must not reverse alpha draw order.
+				b->next = NULL;
+				*tails[bs] = b;
+				tails[bs] = &b->next;
 			}
 		}
+		if (mod->type == mod_brush)
+			for (j = 0; j < SHADER_SORT_COUNT; j++)
+			{
+				// Other brush producers have no BSP sequence: retain stable traversal.
+				for (b = mod->batches[j]; b && b->user.bmodel.sortsequence; b = b->next) {}
+				if (!b) mod->batches[j] = Mod_SortBatchSequence(mod->batches[j]);
+			}
 	}
 
 	Surf_ClearSceneCache();	//make sure their caches are updated.
 }
 #endif
 
+unsigned int mod_entitiesgen;	//FTESurf Patch 2720: goes up whenever some model's entity text is made or dropped
 const char *Mod_GetEntitiesString(model_t *mod)
 {
 	size_t vl;
@@ -374,6 +575,7 @@ const char *Mod_GetEntitiesString(model_t *mod)
 	{
 		if (mod->loadstate != MLS_LOADED)
 			return NULL;
+		mod_entitiesgen++;
 		mod->entities_raw = FS_LoadMallocFile(va("%s.ent", mod->name), NULL);
 		if (!mod->entities_raw)
 			mod->entities_raw = FS_LoadMallocFile(va("%s.ent", mod->name), NULL);
@@ -410,6 +612,7 @@ const char *Mod_GetEntitiesString(model_t *mod)
 	}
 	o[sz+0] = 0;
 
+	mod_entitiesgen++;
 	mod->entities_raw = o;
 	return mod->entities_raw;
 }
@@ -423,6 +626,7 @@ void Mod_SetEntitiesString(model_t *mod, const char *str, qboolean docopy)
 	mod->entityinfo = NULL;
 	Z_Free((char*)mod->entities_raw);
 	mod->entities_raw = NULL;
+	mod_entitiesgen++;
 
 	if (str)
 	{
@@ -514,7 +718,13 @@ void Mod_LoadMapArchive(model_t *mod, void *archivedata, size_t archivesize)
 			VFS_WRITE(f, archivedata, archivesize);
 			mod->archive = FSZIP_LoadArchive(f, NULL, mod->name, mod->name, NULL);
 			if (mod->archive)
+			{
 				FS_LoadMapPackFile(mod->name, mod->archive);	//give it to the filesystem to use.
+#ifndef SERVERONLY
+				if (qrenderer != QR_NONE)
+					FSZIP_AheadStart(mod->archive);
+#endif
+			}
 			else
 				VFS_CLOSE(f);	//give up.
 		}
@@ -529,14 +739,39 @@ Mod_ClearAll
 called before new content is loaded.
 */
 static int mod_datasequence;
+#ifdef STATIC_BOX3D
+void Box3D_MapBakeStop(void);	//FTESurf Patch 2718: a worker may be reading the map
+#endif
 void Mod_ClearAll (void)
 {
+#ifdef STATIC_BOX3D
+	Box3D_MapBakeStop();
+#endif
 #ifdef RUNTIMELIGHTING
 	RelightTerminate(NULL);
 #endif
 
 	mod_datasequence++;
 }
+
+#ifndef SERVERONLY
+// P2452: keep render-face bounds beside the engine's model slots, not in the
+// plugin ABI. Inline models share surfaces but have their own window and group.
+static contactbounds_t *contactbounds[MAX_MOD_KNOWN];
+static contactbounds_t **Mod_ContactSlot(const model_t *mod)
+{
+	size_t offset = (size_t)mod - (size_t)mod_known;
+	if (offset >= sizeof(*mod) * MAX_MOD_KNOWN || offset % sizeof(*mod))
+		return NULL;	// not a registered model
+	return &contactbounds[offset / sizeof(*mod)];
+}
+
+const contactbounds_t *Mod_ContactBounds(const model_t *mod)
+{
+	contactbounds_t **slot = Mod_ContactSlot(mod);
+	return slot ? *slot : NULL;
+}
+#endif
 
 qboolean Mod_PurgeModel(model_t	*mod, enum mod_purge_e ptype)
 {
@@ -580,6 +815,13 @@ qboolean Mod_PurgeModel(model_t	*mod, enum mod_purge_e ptype)
 		Mod_DestroyMesh(mod->meshinfo);
 		mod->meshinfo = NULL;
 	}
+#if defined(HALFLIFEMODELS) && !defined(SERVERONLY)
+	if (mod->type == mod_halflife && mod->meshinfo)
+	{
+		extern void R_HalfLife_DestroyStaticVBOs(void *extradata);
+		R_HalfLife_DestroyStaticVBOs(mod->meshinfo);
+	}
+#endif
 
 	Mod_SetEntitiesString(mod, NULL, false);
 
@@ -589,13 +831,41 @@ qboolean Mod_PurgeModel(model_t	*mod, enum mod_purge_e ptype)
 
 	//and obliterate anything else remaining in memory.
 	mod->meshinfo = NULL;
+	if (mod->phyfixed)
+	{	//FTESurf Patch 888: the twin lives in memgroup; its own tree in its own group
+		ZG_FreeGroup(&mod->phyfixed->memgroup);
+		mod->phyfixed = NULL;
+	}
+	if (mod->vphysalt)
+	{	//FTESurf Patch 1713: likewise
+		ZG_FreeGroup(&mod->vphysalt->memgroup);
+		mod->vphysalt = NULL;
+	}
+	mod->farfixbrushes = 0;		//FTESurf Patch 1748: a reload by another loader must not inherit them
+	mod->farfixknown = false;
+	if (mod->scaledtree)
+	{	//FTESurf Patch 2150: the struct is in memgroup; the tree, its twins and their trees in its own group
+		ZG_FreeGroup(&mod->scaledtree->memgroup);
+		mod->scaledtree = NULL;
+	}
+	mod->scaledprops = 0;		//likewise
+	mod->scaledknown = false;
+	mod->LightPointFold = NULL;	//FTESurf Patch 1717: the plugin's
+	mod->SourceRagdoll = NULL;	//FTESurf Patch 2309: likewise
 	if (mod->archive)
 	{
 		FS_CloseMapPackFile(mod->archive);
 		mod->archive = NULL;
 	}
+#ifndef SERVERONLY
+	{
+		contactbounds_t **slot = Mod_ContactSlot(mod);
+		if (slot) *slot = NULL;
+	}
+#endif
 	ZG_FreeGroup(&mod->memgroup);
 	mod->loadstate = MLS_NOTLOADED;
+	BIH_CollisionChanged();	//FTESurf Patch 1266: cached traces may have walked it
 
 	mod->submodelof = NULL;
 	mod->pvs = NULL;
@@ -618,6 +888,9 @@ void Mod_Purge(enum mod_purge_e ptype)
 	model_t	*mod;
 	qboolean unused;
 
+#ifdef STATIC_BOX3D
+	Box3D_MapBakeStop();
+#endif
 	for (i=0 , mod=mod_known ; i<mod_numknown ; i++, mod++)
 	{
 		unused = mod->datasequence != mod_datasequence;
@@ -667,7 +940,7 @@ void Mod_Init (qboolean initial)
 	{
 		Mod_ClearAll();	//shouldn't be needed
 		Mod_Purge(MP_RESET);//shouldn't be needed
-		mod_numknown = 0;
+		Mod_ForgetNames();
 #ifdef Q1BSPS
 		Q1BSP_Init();
 #endif
@@ -675,6 +948,7 @@ void Mod_Init (qboolean initial)
 		Cmd_AddCommand("mod_memlist", Mod_MemList_f);
 #ifndef SERVERONLY
 		Cmd_AddCommand("mod_batchlist", Mod_BatchList_f);
+		Cmd_AddCommand("r_surflm", Mod_SurfLM_f);	//nettest: per-surface built-lightmap readback
 		Cmd_AddCommand("mod_texturelist", Mod_TextureList_f);
 		Cmd_AddCommand("mod_usetexture", Mod_BlockTextureColour_f);
 #endif
@@ -683,10 +957,14 @@ void Mod_Init (qboolean initial)
 	{
 		Cvar_Register(&mod_external_vis, "Graphical Nicaties");
 		Cvar_Register(&mod_warnmodels, "Graphical Nicaties");
+		Cvar_Register(&mod_unresolved, NULL);	//FTESurf Patch 1625
 		Cvar_Register(&mod_prop_hull_exclude, NULL);	//nettest Patch 102 — MUST be registered here (main thread): the loader worker only reads it
+		Cvar_Register(&mod_prop_decomp, NULL);			//FTESurf Patch 222 — same rule, same reason; see the declarations
+		Cvar_Register(&mod_prop_decomp_concavity, NULL);
 		Cvar_Register(&mod_litsprites_force, "Graphical Nicaties");
 		Cvar_Register(&mod_loadentfiles, NULL);
 		Cvar_Register(&mod_loadentfiles_dir, NULL);
+		Cvar_Register(&sv_entfix, NULL);	//FTESurf Patch 890
 		Cvar_Register(&mod_loadmappackages, NULL);
 		Cvar_Register(&mod_lightscale_broken, NULL);
 		Cvar_Register(&mod_lightpoint_distance, NULL);
@@ -777,7 +1055,7 @@ void Mod_Shutdown (qboolean final)
 	}
 	free(mod_known);
 	mod_known = NULL;
-	mod_numknown = 0;
+	Mod_ForgetNames();
 
 #ifndef SERVERONLY
 	r_worldentity.model = NULL;	//just in case.
@@ -834,6 +1112,55 @@ void Mod_FileWritten (const char *filename)
 		}
 }
 
+static unsigned int Mod_HashName (const char *name)
+{
+	unsigned int h = 2166136261u;
+	for (; *name; name++)
+		h = (h ^ (unsigned char)*name) * 16777619u;
+	return (h ^ (h>>15)) & (countof(mod_hash)-1);
+}
+static model_t *Mod_FindKnown (const char *name, unsigned int hash)
+{
+#ifdef __GNUC__
+	unsigned int i = __atomic_load_n(&mod_hash[hash], __ATOMIC_ACQUIRE);
+#else
+	unsigned int i = *(volatile unsigned short*)&mod_hash[hash];
+#endif
+	for (; i; i = mod_hashnext[i-1])
+		if (!strcmp (mod_known[i-1].publicname, name) )
+			return &mod_known[i-1];
+	return NULL;
+}
+static void Mod_ForgetNames (void)
+{
+	mod_numknown = 0;
+	mod_freeslots = 0;
+	memset(mod_hash, 0, sizeof(mod_hash));
+}
+/*FTESurf Patch 2780: the table is full. Each map's brush models ("*12:maps/x.bsp") kept their slots for good, so a server died of
+  it at its 42nd map or so, with everybody on it. Take back those of maps long gone, unloaded since; on a dedicated server, which
+  keeps no model from one map to the next, any such model. Under com_resourcemutex. A thread reading a chain meanwhile can only
+  miss a name, and then looks again under the mutex.*/
+static void Mod_ReclaimSlots (void)
+{
+	unsigned int h, i;
+	unsigned short *link;
+	model_t *mod;
+	for (h = 0; h < countof(mod_hash); h++)
+		for (link = &mod_hash[h]; (i = *link); )
+		{
+			mod = &mod_known[i-1];
+			if (mod->loadstate == MLS_NOTLOADED && mod_datasequence - mod->datasequence >= (isDedicated ? 2 : 6) && (isDedicated || *mod->publicname == '*'))
+			{
+				*link = mod_hashnext[i-1];
+				mod_hashnext[i-1] = mod_freeslots;
+				mod_freeslots = i;
+			}
+			else
+				link = &mod_hashnext[i-1];
+		}
+}
+
 /*
 ==================
 Mod_FindName
@@ -842,8 +1169,16 @@ Mod_FindName
 */
 model_t *Mod_FindName (const char *name)
 {
-	int		i;
+	unsigned int hash;
 	model_t	*mod;
+	char	cut[sizeof(mod->publicname)];
+
+	if (strlen(name) >= sizeof(cut))
+	{	//no file has such a name: a cut one is reported as missing like any other.
+		Con_Printf(CON_WARNING"model name is too long: %.100s...\n", name);
+		Q_strncpyz(cut, name, sizeof(cut));
+		name = cut;
+	}
 	
 //	if (!name[0])
 //		Sys_Error ("Mod_ForName: NULL name");
@@ -851,21 +1186,28 @@ model_t *Mod_FindName (const char *name)
 //
 // search the currently loaded models
 //
-	for (i=0 , mod=mod_known ; i<mod_numknown ; i++, mod++)
-		if (!strcmp (mod->publicname, name) )
-			break;
-			
-	if (i == mod_numknown)
+	hash = Mod_HashName(name);
+	mod = Mod_FindKnown(name, hash);
+	if (!mod)
 	{
 #ifdef LOADERTHREAD
 		Sys_LockMutex(com_resourcemutex);
-		for (i=0 , mod=mod_known ; i<mod_numknown ; i++, mod++)
-			if (!strcmp (mod->publicname, name) )
-				break;
-		if (i == mod_numknown)
+		mod = Mod_FindKnown(name, hash);
+		if (!mod)
 		{
 #endif
-			if (mod_numknown == MAX_MOD_KNOWN)
+			unsigned int slot = mod_numknown;
+			if (slot == MAX_MOD_KNOWN)
+			{
+				if (!mod_freeslots)
+					Mod_ReclaimSlots();
+				if (mod_freeslots)
+				{
+					slot = mod_freeslots - 1;
+					mod_freeslots = mod_hashnext[slot];
+				}
+			}
+			if (slot == MAX_MOD_KNOWN)
 			{
 #ifdef LOADERTHREAD
 				Sys_UnlockMutex(com_resourcemutex);
@@ -873,21 +1215,21 @@ model_t *Mod_FindName (const char *name)
 				Sys_Error ("mod_numknown == MAX_MOD_KNOWN");
 				return NULL;
 			}
-			if (strlen(name) >= sizeof(mod->publicname))
-			{
-#ifdef LOADERTHREAD
-				Sys_UnlockMutex(com_resourcemutex);
-#endif
-				Sys_Error ("model name is too long: %s", name);
-				return NULL;
-			}
+			mod = &mod_known[slot];
 			memset(mod, 0, sizeof(model_t));	//clear the old model as the renderers use the same globals
 			Q_strncpyz (mod->publicname, name, sizeof(mod->publicname));
 			Q_strncpyz (mod->name, name, sizeof(mod->name));
 			mod->loadstate = MLS_NOTLOADED;
-			mod_numknown++;
 			mod->particleeffect = -1;
 			mod->particletrail = -1;
+			mod_hashnext[slot] = mod_hash[hash];
+			if (slot == mod_numknown)
+				mod_numknown++;
+#ifdef __GNUC__
+			__atomic_store_n(&mod_hash[hash], (unsigned short)(slot+1), __ATOMIC_RELEASE);
+#else
+			*(volatile unsigned short*)&mod_hash[hash] = slot+1;
+#endif
 #ifdef LOADERTHREAD
 		}
 		Sys_UnlockMutex(com_resourcemutex);
@@ -921,8 +1263,20 @@ static struct
 	char *ident;
 	qbyte *magic;
 	size_t magicsize;
+	uint64_t artifact_epoch;
 	qboolean (QDECL *load) (model_t *mod, void *buffer, size_t buffersize);
 } modelloaders[64];
+
+static uint64_t Mod_LoaderArtifactEpoch(void *module)
+{
+#ifdef PLUGINS
+	return module ? Plug_ArtifactFingerprint(module,NULL,NULL) : 0;
+#else
+	(void)module;
+	return 0;
+#endif
+}
+
 
 static void Mod_PrintFormats_f(void)
 {
@@ -955,6 +1309,7 @@ int Mod_RegisterModelFormatText(void *module, const char *formatname, char *magi
 	modelloaders[free].magic = NULL;
 	modelloaders[free].magicsize = 0;
 	modelloaders[free].ident = Z_StrDup(magictext);
+	modelloaders[free].artifact_epoch = Mod_LoaderArtifactEpoch(module);
 	modelloaders[free].load = load;
 
 	return free+1;
@@ -982,6 +1337,7 @@ int Mod_RegisterModelFormatMagic(void *module, const char *formatname, qbyte *ma
 	modelloaders[free].magic = magic;
 	modelloaders[free].magicsize = magicsize;
 	modelloaders[free].ident = NULL;
+	modelloaders[free].artifact_epoch = Mod_LoaderArtifactEpoch(module);
 	modelloaders[free].load = load;
 
 	return free+1;
@@ -1004,6 +1360,7 @@ void Mod_UnRegisterModelFormat(void *module, int idx)
 	modelloaders[idx].magic = 0;
 	modelloaders[idx].load = NULL;
 	modelloaders[idx].module = NULL;
+	modelloaders[idx].artifact_epoch = 0;
 
 	//FS_Restart will be needed
 }
@@ -1019,18 +1376,73 @@ void Mod_UnRegisterAllModelFormats(void *module)
 	}
 }
 
+/* The worker hands off only static source identity, never actor observations.
+ * Published/read solely on main; bounded eviction makes old models unavailable. */
+typedef struct
+{
+	model_t *model;
+	void *module, *code;
+	uint64_t loader_epoch, serial;
+	unsigned char bsp[32], plugin[32];
+} mod_source_artifact_t;
+static mod_source_artifact_t mod_source_artifacts[8];
+#ifdef PLUGINS
+static unsigned int mod_source_next;
+static uint64_t mod_source_serial = 1;
+#endif
+static void Mod_SourceArtifactFree(mod_source_artifact_t *source)
+{
+	volatile unsigned char *p;
+	size_t size = sizeof(*source);
+	if (!source) return;
+	p = (volatile unsigned char*)source; while (size--) *p++ = 0;
+	BZ_Free(source);
+}
+static void Mod_SourceArtifactForget(model_t *model)
+{
+	unsigned int i;
+	for (i = 0; i < countof(mod_source_artifacts); ++i)
+		if (mod_source_artifacts[i].model == model) memset(&mod_source_artifacts[i],0,sizeof(mod_source_artifacts[i]));
+}
+uint64_t Mod_HeldWorldArtifacts(model_t *world, unsigned char bsp[32], unsigned char plugin[32])
+{
+#ifdef PLUGINS
+	unsigned char actual[32];
+	unsigned int i;
+#endif
+	if (bsp) memset(bsp,0,32);
+	if (plugin) memset(plugin,0,32);
+	COM_AssertMainThread("Mod_HeldWorldArtifacts");
+	if (!world || !bsp || !plugin || world->loadstate != MLS_LOADED || world->type != mod_brush ||
+		world->submodelof || !(world->engineflags & MDLF_SOURCEBSP)) return 0;
+#ifdef PLUGINS
+	for (i = 0; i < countof(mod_source_artifacts); ++i)
+	{
+		mod_source_artifact_t *source = &mod_source_artifacts[i];
+		if (source->model != world || !source->serial || !source->module) continue;
+		if (Plug_ArtifactFingerprint(source->module,source->code,actual) != source->loader_epoch || memcmp(actual,source->plugin,32)) return 0;
+		memcpy(bsp,source->bsp,32); memcpy(plugin,source->plugin,32);
+		memset(actual,0,sizeof(actual));
+		return source->serial;
+	}
+#endif
+	return 0;
+}
+
 //main thread. :(
 void Mod_ModelLoaded(void *ctx, void *data, size_t a, size_t b)
 {
 	qboolean previouslyfailed;
 	model_t *mod = ctx;
 	enum mlverbosity_e verbose = b;
+	Mod_SourceArtifactForget(mod);
 #ifndef SERVERONLY
 	P_LoadedModel(mod);
 #endif
 
 	previouslyfailed = mod->loadstate == MLS_FAILED;
 	mod->loadstate = a;
+	BIH_CollisionChanged();	//FTESurf Patch 1266: a trace that skipped it while loading is stale now
 
 #ifdef TERRAIN
 	if (mod->terrain)
@@ -1043,7 +1455,7 @@ void Mod_ModelLoaded(void *ctx, void *data, size_t a, size_t b)
 		//into the image/lightmap code with a zeroed sh_config and died.  A headless client has no use
 		//for them either -- Mod_LightmapAllocSurf already bails on isDedicated and stamps
 		//lightmaptexturenums = -1, so the rest of the engine is already expecting none.
-		if (qrenderer != QR_NONE)
+		if (qrenderer != QR_NONE && !Surf_NewMapPaints())	//FTESurf Patch 2721
 			Surf_BuildModelLightmaps(mod);
 	}
 	if (mod->type == mod_sprite)
@@ -1088,11 +1500,36 @@ void Mod_ModelLoaded(void *ctx, void *data, size_t a, size_t b)
 	case MLV_WARN:
 		if (*mod->name != '*' && strcmp(mod->name, "null") && mod_warnmodels.ival && !previouslyfailed)
 			Con_Printf(CON_ERROR "Unable to load %s\n", mod->name);
+		if (!previouslyfailed && !Q_strncasecmp(mod->name, "models/", 7) && strlen(mod_unresolved.string) + strlen(mod->name) + 2 < 1024)
+			Cvar_ForceSet(&mod_unresolved, *mod_unresolved.string ? va("%s %s", mod_unresolved.string, mod->name) : mod->name);	//FTESurf Patch 1625
 		break;
 	case MLV_SILENT:
 	case MLV_SILENTSYNC:
 		break;
 	}
+}
+static void Mod_SourceModelLoaded(void *ctx, void *data, size_t a, size_t b)
+{
+	mod_source_artifact_t source = *(mod_source_artifact_t*)data;
+#ifdef PLUGINS
+	model_t *model = ctx;
+#endif
+	Mod_SourceArtifactFree(data);
+	Mod_ModelLoaded(ctx,NULL,a,b);
+#ifdef PLUGINS
+	if (a == MLS_LOADED && source.model == model && model->type == mod_brush && !model->submodelof &&
+		(model->engineflags & MDLF_SOURCEBSP) && source.module && source.loader_epoch &&
+		Plug_ArtifactFingerprint(source.module,source.code,source.plugin) == source.loader_epoch)
+	{
+		if (mod_source_serial) ++mod_source_serial;
+		if (mod_source_serial)
+		{
+			source.serial = mod_source_serial;
+			mod_source_artifacts[mod_source_next++ % countof(mod_source_artifacts)] = source;
+		}
+	}
+#endif
+	memset(&source,0,sizeof(source));
 }
 void Mod_SubmodelLoaded(model_t *mod, int state)
 {
@@ -1178,11 +1615,26 @@ static qboolean Mod_LoadImageSprite (model_t *mod, void *buffer, size_t fsize)	/
 }
 #endif	//!SERVERONLY
 
+//FTESurf Patch 2778: the map file's hash, beside its load
+typedef struct
+{
+	unsigned char *digest;
+	const unsigned char *data;
+	size_t size;
+	qboolean ok;
+} modfilehash_t;
+static void QDECL Mod_FileHashJob(void *ctx)
+{
+	modfilehash_t *h = ctx;
+	h->ok = CalcHash(&hash_sha2_256, h->digest, 32, h->data, h->size) == 32;
+}
 static void Mod_LoadModelWorker (void *ctx, void *data, size_t a, size_t b)
 {
 	model_t *mod = ctx;
 	enum mlverbosity_e verbose = a;
 	unsigned *buf = NULL;
+	mod_source_artifact_t *source = NULL;
+	qboolean (QDECL *loader)(model_t *mod, void *buffer, size_t buffersize);
 	char mdlbase[MAX_QPATH];
 	char *replstr;
 #ifdef DSPMODELS
@@ -1192,9 +1644,15 @@ static void Mod_LoadModelWorker (void *ctx, void *data, size_t a, size_t b)
 	size_t filesize;
 	char ext[8];
 	int basedepth;
+	//FTESurf Build 7: where does a 50-second map load actually go?  Every BSP,
+	//every static prop and every replacement model comes through here, so one
+	//timer here breaks the load down by file without a bespoke harness.  Costs a
+	//clock read per model when developer is off, and nothing else.
+	double loadstart = Sys_DoubleTime();
 
 	//clear out any old state.
 	memset(&mod->loadstate+1, 0, sizeof(*mod) - (qintptr_t)(&((model_t*)NULL)->loadstate+1));
+	mod->engineflags &= ~(MDLF_SOURCEPITCH|MDLF_SOURCEBSP|MDLF_SOURCEHDR|MDLF_SOURCEHASHDR|MDLF_SOURCEWIDEMEMO|MDLF_GOLDSRCBSP);	//FTESurf Patch 1027: engineflags sits before loadstate; a reload may not be Source (Patch 1764: or HDR)
 
 	if (!*mod->publicname)
 	{
@@ -1409,8 +1867,33 @@ static void Mod_LoadModelWorker (void *ctx, void *data, size_t a, size_t b)
 		}
 		if (i < countof(modelloaders))
 		{
-			if (!modelloaders[i].load(mod, buf, filesize))
+			modfilehash_t hash;
+			void *hashing = NULL;
+			qboolean loaded;
+			loader = modelloaders[i].load;
+			if (modelloaders[i].module && modelloaders[i].artifact_epoch && !memcmp(buf,"VBSP",4))
 			{
+				source = BZF_Malloc(sizeof(*source));
+				if (source)
+				{
+					source->model = mod; source->module = modelloaders[i].module;
+					source->code = (void*)loader; source->loader_epoch = modelloaders[i].artifact_epoch;
+					hash.digest = source->bsp;
+					hash.data = (unsigned char*)buf;
+					hash.size = filesize;
+					hash.ok = false;
+					hashing = COM_AsyncStart(Mod_FileHashJob, &hash);
+					if (!hashing)
+						Mod_FileHashJob(&hash);
+				}
+			}
+			loaded = loader(mod, buf, filesize);
+			COM_AsyncFinish(hashing);
+			if (source && !hash.ok)
+				{Mod_SourceArtifactFree(source); source = NULL;}
+			if (!loaded)
+			{
+				Mod_SourceArtifactFree(source); source = NULL;
 				BZ_Free(buf);
 				continue;
 			}
@@ -1456,7 +1939,17 @@ static void Mod_LoadModelWorker (void *ctx, void *data, size_t a, size_t b)
 
 		BZ_Free(buf);
 
-		COM_AddWork(WG_MAIN, Mod_ModelLoaded, mod, NULL, MLS_LOADED, 0);
+		//Only the slow ones, or the log is thousands of lines of 0ms props and
+		//the two that matter are lost in it.
+		if (developer.ival)
+		{
+			double took = (Sys_DoubleTime() - loadstart) * 1000;
+			if (took >= 20)
+				Con_Printf("^5load^7 %6.0fms  %s\n", took, mod->name);
+		}
+
+		if (source) COM_AddWork(WG_MAIN,Mod_SourceModelLoaded,mod,source,MLS_LOADED,0);
+		else COM_AddWork(WG_MAIN, Mod_ModelLoaded, mod, NULL, MLS_LOADED, 0);
 		return;
 	}
 
@@ -1494,6 +1987,8 @@ model_t *Mod_LoadModel (model_t *mod, enum mlverbosity_e verbose)
 		}
 #endif
 
+		if (!Q_strncasecmp(mod->name, "maps/", 5) && Q_strncasecmp(mod->name, "maps/b_", 7))
+			Cvar_ForceSet(&mod_unresolved, "");	//FTESurf Patch 1625: a world starts the list again (Quake's b_ item bsps do not)
 		mod->loadstate = MLS_LOADING;
 		if (verbose == MLV_ERROR || verbose == MLV_WARNSYNC)
 			COM_InsertWork(WG_LOADER, Mod_LoadModelWorker, mod, NULL, verbose, 0);
@@ -1590,6 +2085,214 @@ static const char *Mod_RemapBuggyTexture(const char *name, const qbyte *data, un
 	return NULL;
 }
 
+//nettest: r_hidetextures - a comma-separated list of BSP texture names to draw as
+//nothing.  Q1/HL BSP textures get one shader each, registered by name just below, so
+//substituting a `surfaceparm nodraw` shader here suppresses that texture everywhere it
+//appears: world faces AND every func_ brush entity, with no per-entity bookkeeping.
+//
+//It exists because a mapper's intended-invisible texture is a per-map NAME, not a
+//property the BSP records - a scan of every map in this corpus found no texture called
+//nodraw, NULL or skip, so there is nothing general to key on.  Use the `surf_info`
+//console command to read the name off the surface, then list it here (a map cfg can
+//set it per map).  Empty by default, so this is inert until someone names something.
+//
+//Matching is case-insensitive and on the WHOLE name, deliberately: substring matching
+//would make "water" also hide "!water", which is the exact distinction a mapper who
+//textured the sides of a water volume differently was drawing.
+cvar_t r_hidetextures = CVARFD("r_hidetextures", "", CVAR_ARCHIVE|CVAR_SHADERSYSTEM, "Comma-separated list of BSP texture names to not draw, e.g. \"nodraw,clip_side\". Applies to world faces and brush entities alike. Names are matched whole and case-insensitively; use the `surf_info` command to read the name off the surface under your crosshair. Empty = draw everything (default).");
+
+//nettest: GoldSrc alpha-tests a '{'-masked texture ONLY when the surface belongs to an
+//ENTITY whose Render Mode is Solid.  On a WORLD brush the engine
+//draws palette index 255 as its literal colour - pure blue (0,0,255) in every sample in
+//this corpus - which is exactly why every mapping guide tells you to tie a '{' brush to
+//a func_wall/func_illusionary before it will go see-through.
+//
+//FTE masks them everywhere (Shader_DefaultBSPQ1 keys purely on the leading '{'), so a
+//world floor textured '{something' becomes a stencil: the index-255 texels are discarded
+//and you look straight through the floor into the sealed void.  That reads as PITCH
+//BLACK, which is what a solid-looking ground texture turns into.
+//
+//Only textures used SOLELY by world faces are un-masked.  Anything a submodel touches
+//keeps the mask, so fences/ladders/hedges - always brush entities in a GoldSrc map - are
+//untouched, and a texture shared by both is left exactly as it was rather than guessed
+//at (css_dust2's '{invisible' is on the world AND on fourteen submodels).
+cvar_t r_goldsrc_worldmask = CVARFD("r_goldsrc_worldmask", "1", CVAR_ARCHIVE|CVAR_SHADERSYSTEM, "GoldSrc BSPs: 1 = draw '{'-masked textures OPAQUE on worldspawn faces, matching GoldSrc (where masking requires an entity with Render Mode Solid). 0 = alpha-test them everywhere, the old behaviour. Only textures that no brush entity uses are affected. Takes effect on the next map load.");
+cvar_t r_texdiag = CVARFD("r_texdiag", "0", CVAR_SHADERSYSTEM, "Print one line per world texture as a map loads: its size, whether its pixels came with the bsp or must be resolved from a wad, and which shader it was given. Diagnostic for GoldSrc textures that render wrong.");
+cvar_t r_hldetail = CVARFD("r_hldetail", "1", CVAR_ARCHIVE|CVAR_SHADERSYSTEM, "Draw detail textures on Half-Life style maps. 1 on, 0 off. Applies on the next map load.");
+
+/*FTESurf Patch 2231: a Half-Life map's detail list, maps/<map>_detail.txt: "<texture> <detail image> <xscale> <yscale>"
+  per line (// comments, CRLF), the image under gfx/ (detail/...), tiled xscale x yscale times per repeat of the texture and
+  multiplied in at 2x. One HL world loads at a time; the table is the last one read.*/
+typedef struct
+{
+	char tex[32];
+	char img[MAX_QPATH];
+	float xs, ys;
+} hldetail_t;
+static struct
+{
+	char model[MAX_QPATH];
+	int count;
+	hldetail_t *e;
+} mod_hldetail;
+static unsigned int Mod_HLDetailHash(const char *s)
+{	//FNV-1a
+	unsigned int h = 2166136261u;
+	while (*s)
+		h = (h ^ (unsigned char)*s++) * 16777619u;
+	return h;
+}
+static const hldetail_t *Mod_HLDetailFindRow(const char *tex)
+{
+	int i;
+	for (i = 0; i < mod_hldetail.count; i++)
+		if (!Q_strcasecmp(mod_hldetail.e[i].tex, tex))
+			return &mod_hldetail.e[i];
+	return NULL;
+}
+static const hldetail_t *Mod_HLDetailFind(model_t *mod, const char *tex)
+{
+	if (mod->fromgame != fg_halflife || !r_hldetail.ival || !*tex)
+		return NULL;
+	if (strcmp(mod_hldetail.model, mod->name))
+	{
+		char path[MAX_QPATH], *file, *line, *next;
+		size_t len;
+		BZ_Free(mod_hldetail.e);
+		mod_hldetail.e = NULL;
+		mod_hldetail.count = 0;
+		Q_strncpyz(mod_hldetail.model, mod->name, sizeof(mod_hldetail.model));
+		COM_StripExtension(mod->name, path, sizeof(path));
+		Q_strncatz(path, "_detail.txt", sizeof(path));
+		file = FS_LoadMallocFile(path, &len);
+		if (file && len > (1<<16))
+		{	//the import writes at most 256 rows; a package's list is untrusted
+			Con_Printf(CON_WARNING"%s: over 64 KiB, ignored\n", path);
+			BZ_Free(file);
+			file = NULL;
+		}
+		for (line = file; line && *line && mod_hldetail.count < 1024; line = next)
+		{
+			char t[4][MAX_QPATH], *c;
+			const char *p = line;
+			int n;
+			size_t il;
+			qboolean bad = false;
+			hldetail_t *d;
+			next = strchr(line, '\n');
+			if (next)
+				*next++ = 0;
+			for (n = 0; n < 4; n++)
+			{
+				while (*p == ' ' || *p == '\t' || *p == '\r')
+					p++;
+				if (!*p || (p[0] == '/' && p[1] == '/'))
+					break;
+				for (c = t[n]; *p && *p != ' ' && *p != '\t' && *p != '\r'; p++)
+				{
+					if (c == t[n] + sizeof(t[n]) - 1)
+						bad = true;	//too long: the row is dropped, not cut
+					else
+						*c++ = *p;
+				}
+				*c = 0;
+			}
+			if (bad || n < 4 || strlen(t[0]) >= sizeof(d->tex) || Q_strncasecmp(t[1], "detail/", 7) || strstr(t[1], "..") ||
+				strspn(t[1], "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-./") != strlen(t[1]))
+				continue;	//only images under gfx/detail/, as the import packs and the package check admits
+			il = strlen(t[1]);
+			if (il > 4 && !Q_strcasecmp(t[1] + il - 4, ".tga"))
+				t[1][il - 4] = 0;	//the name is the image's without its .tga (a dot inside it stays)
+			if (Mod_HLDetailFindRow(t[0]) || !COM_FCheckExists(va("gfx/%s.tga", t[1])))
+				continue;	//a texture listed twice keeps its first row; a missing image would draw the wall black
+			if (!(mod_hldetail.count & 63))
+				mod_hldetail.e = BZ_Realloc(mod_hldetail.e, sizeof(*mod_hldetail.e) * (mod_hldetail.count + 64));
+			d = &mod_hldetail.e[mod_hldetail.count++];
+			Q_strncpyz(d->tex, t[0], sizeof(d->tex));
+			Q_snprintfz(d->img, sizeof(d->img), "gfx/%s", t[1]);
+			d->xs = bound(0.01, atof(t[2]), 1000);
+			d->ys = bound(0.01, atof(t[3]), 1000);
+		}
+		BZ_Free(file);
+		if (mod_hldetail.count)
+			Con_DPrintf("%s: %i detail textures\n", path, mod_hldetail.count);
+	}
+	return Mod_HLDetailFindRow(tex);
+}
+
+static qboolean Mod_TextureIsHidden(const char *name)
+{
+	const char *s = r_hidetextures.string;
+	size_t nlen;
+	if (!s || !*s || !name || !*name)
+		return false;
+	nlen = strlen(name);
+	while (*s)
+	{
+		const char *e;
+		while (*s == ',' || *s == ' ' || *s == '\t')
+			s++;
+		e = s;
+		while (*e && *e != ',')
+			e++;
+		//trim trailing spaces so "a, b" behaves like "a,b"
+		{
+			const char *t = e;
+			while (t > s && (t[-1] == ' ' || t[-1] == '\t'))
+				t--;
+			if ((size_t)(t - s) == nlen && !Q_strncasecmp(s, name, nlen))
+				return true;
+		}
+		s = e;
+		if (*s == ',')
+			s++;
+	}
+	return false;
+}
+
+//nettest: is this '{'-masked texture used ONLY by worldspawn faces?  See
+//r_goldsrc_worldmask above for why that is the question worth asking.
+//
+//Cheap to answer here and nowhere else: for Q1/HL BSPs Mod_FinishTexture runs from the
+//render-batch pass, AFTER the faces and submodels are loaded, so the answer reads
+//straight off the loaded model rather than needing the lumps re-parsed.  Restricted to
+//fg_halflife because '{' means nothing in Quake - a Q1 map that happens to use one is
+//not ours to reinterpret.
+static qboolean Mod_MaskedTextureIsWorldOnly(model_t *mod, const texture_t *tx)
+{
+	int m, f, end;
+	qboolean onworld = false;
+
+	if (!r_goldsrc_worldmask.ival)
+		return false;
+	if (!tx || tx->name[0] != '{')
+		return false;
+	if (mod->fromgame != fg_halflife)
+		return false;
+	if (!mod->surfaces || !mod->submodels || mod->numsubmodels < 1)
+		return false;
+
+	//used by ANY submodel -> that submodel may well be the Render Mode Solid entity the
+	//mapper tied it to, so leave the mask alone.
+	for (m = 1; m < mod->numsubmodels; m++)
+	{
+		end = mod->submodels[m].firstface + mod->submodels[m].numfaces;
+		if (end > mod->numsurfaces)
+			return false;	//malformed; don't start second-guessing the map
+		for (f = mod->submodels[m].firstface; f < end; f++)
+			if (mod->surfaces[f].texinfo && mod->surfaces[f].texinfo->texture == tx)
+				return false;
+	}
+
+	end = mod->submodels[0].firstface + mod->submodels[0].numfaces;
+	if (end > mod->numsurfaces)
+		return false;
+	for (f = mod->submodels[0].firstface; f < end && !onworld; f++)
+		if (mod->surfaces[f].texinfo && mod->surfaces[f].texinfo->texture == tx)
+			onworld = true;
+	return onworld;
+}
+
 static void Mod_FinishTexture(model_t *mod, texture_t *tx, const char *loadname, qboolean safetoloadfromwads)
 {
 	extern cvar_t gl_shadeq1_name;
@@ -1597,6 +2300,23 @@ static void Mod_FinishTexture(model_t *mod, texture_t *tx, const char *loadname,
 	char *star;
 	const char *origname = NULL;
 	const char *shadername = tx->name;
+	const hldetail_t *det;
+
+	//nettest: named in r_hidetextures -> a shader that draws nothing.  Done BEFORE the
+	//normal registration so the texture's own image is never even uploaded.
+	if (Mod_TextureIsHidden(tx->name))
+	{
+		tx->shader = R_RegisterShader(va("nodraw_%s", tx->name), SUF_NONE,
+				"{\n"
+					"surfaceparm nodraw\n"
+					"surfaceparm nodlight\n"
+					"surfaceparm nomarks\n"
+					"surfaceparm noshadows\n"
+				"}\n");
+		BZ_Free(tx->srcdata);
+		tx->srcdata = NULL;
+		return;
+	}
 
 	if (!safetoloadfromwads || !tx->shader)
 	{
@@ -1610,7 +2330,7 @@ static void Mod_FinishTexture(model_t *mod, texture_t *tx, const char *loadname,
 		//find the *
 		if (!*gl_shadeq1_name.string || !strcmp(gl_shadeq1_name.string, "*"))
 			;
-		else if (!(star = strchr(gl_shadeq1_name.string, '*')) || (strlen(gl_shadeq1_name.string)+strlen(tx->name)+1>=sizeof(altname)))	//it's got to fit.
+		else if (!(star = strchr(gl_shadeq1_name.string, '*')) || (strlen(gl_shadeq1_name.string)+strlen(shadername)+1>=sizeof(altname)))	//it's got to fit.
 			shadername = gl_shadeq1_name.string;
 		else
 		{
@@ -1621,7 +2341,55 @@ static void Mod_FinishTexture(model_t *mod, texture_t *tx, const char *loadname,
 			shadername = altname;
 		}
 
-		tx->shader = R_RegisterCustom (mod, shadername, SUF_LIGHTMAP, Shader_DefaultBSPQ1, NULL);
+		//nettest: a '{' texture no brush entity ever uses is a WORLD texture, and GoldSrc
+		//draws those opaque.  Two things have to change together: index 255 has to come
+		//back as its palette colour instead of a hole (the T255 decoder writes RGBA 0,
+		//so leaving the format alone and only dropping the alphatest would paint those
+		//texels transparent BLACK - the same symptom by a different route), and the
+		//shader has to be the ordinary lightmapped wall, which is precisely what
+		//Shader_DefaultBSPQ1 falls through to once its '{' case is skipped.  The
+		//'#'-suffixed name keeps it a separate cache entry while R_BuildDefaultTexnums
+		//still truncates at the '#', so external replacement lookups are unaffected.
+		if (Mod_MaskedTextureIsWorldOnly(mod, tx))
+		{
+			if (tx->srcfmt == TF_MIP4_8PAL24_T255)
+				tx->srcfmt = TF_MIP4_8PAL24;
+			tx->shader = R_RegisterShader_Lightmap (mod, va("%s#HLWORLDOPAQUE", shadername));
+		}
+		else if (!strchr("{!*+~", *tx->name) && Q_strncasecmp(tx->name, "sky", 3) && (det = Mod_HLDetailFind(mod, tx->name)) &&
+			sh_config.progs_supported && (qrenderer == QR_OPENGL || qrenderer == QR_VULKAN))
+		{	//FTESurf Patch 2231: the plain lightmapped wall (Shader_DefaultBSPLM's GLSL script) with its detail image; the name
+			//carries the image's hash, as another map's texture of the same name may list another image
+			tx->shader = R_RegisterShader(va("%s#HLDETAIL=%g,%g#%08x", shadername, det->xs, det->ys, Mod_HLDetailHash(det->img)), SUF_LIGHTMAP, va(
+				"{\n"
+					"fte_program defaultwall#DETAIL=%g,%g\n"
+					"uppermap %s\n"
+					"{\n"
+						"map $diffuse\n"
+					"}\n"
+				"}\n", det->xs, det->ys, det->img));
+		}
+		else
+			tx->shader = R_RegisterCustom (mod, shadername, SUF_LIGHTMAP, Shader_DefaultBSPQ1, NULL);
+
+		//nettest: r_texdiag - say which of the two paths each world texture actually took,
+		//and whether it brought its own pixels or has to be resolved from a wad.  A texture
+		//that renders wrong is otherwise indistinguishable between "decoded wrong", "picked
+		//the wrong shader" and "never resolved at all", and all three have been guessed at
+		//more than once.  Its own cvar rather than `developer`, which cfg/default.cfg resets
+		//to 0 after the command line is applied and so cannot be relied on to be set.
+		if (r_texdiag.ival && *tx->name)
+		{
+			//HASLIGHTMAP is the one that decides whether Mod_LightmapAllocSurf will give this
+			//texture's surfaces a lightmap at all (gl_model.c:3768). A masked world texture
+			//reporting lm=0 renders black no matter how good its pixels are.
+			Con_Printf("[texdiag] %-20s %4dx%-4d src=%-9s lm=%d passes=%d shader=%s\n",
+				tx->name, tx->srcwidth, tx->srcheight,
+				tx->srcdata?"embedded":"wad/repl",
+				(tx->shader && (tx->shader->flags & SHADER_HASLIGHTMAP))?1:0,
+				tx->shader?tx->shader->numpasses:-1,
+				tx->shader?tx->shader->name:"(none)");
+		}
 
 		if (!tx->srcdata && !safetoloadfromwads)
 			return;
@@ -1675,6 +2443,7 @@ void Mod_NowLoadExternal(model_t *loadmodel)
 			continue;
 
 		Mod_FinishTexture(loadmodel, tx, loadname, true);
+		SCR_LoadingPump();	//FTESurf Patch 1244: one texture at a time on the main thread
 	}
 #endif
 }
@@ -2382,6 +3151,11 @@ static void Mod_SaveEntFile_f(void)
 	model_t *mod = NULL;
 	char *n = Cmd_Argv(1);
 	const char *ents;
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
 	if (*n)
 		mod = Mod_ForName(n, MLV_WARN);
 #ifndef CLIENTONLY
@@ -2427,6 +3201,428 @@ static void Mod_SaveEntFile_f(void)
 	}
 	else
 		Con_Printf("Write failed\n");
+}
+
+/*
+FTESurf Patch 890: per-map entity fixes in Stripper:Source's syntax (the files KSF-style servers
+patch maps with), read from cfg/maps/entfix_<map>.cfg.  Applied here, where server and client both
+take a map's entities, so spawns, trigger mirrors and every CSQC lump reader see the same lump.
+Sections filter: (remove: too), add: and modify: (match / replace / delete / insert), in file
+order.  Keys match case-insensitively, values too with ',' equal to the 0x1b output separator; a
+value written /like this/ is a wildcard pattern with '*' (Stripper's regex, cut down), any other is
+exact, so "model" "*12" is model *12.  A block that matches nothing is reported: after a map update
+it is how a stale fix shows.
+*/
+typedef struct
+{
+	int num, max;
+	char **k, **v;
+	qboolean gone;
+} efent_t;
+typedef struct
+{
+	int num, max;
+	efent_t *e;
+} eflist_t;
+
+static char *EF_Dup(const char *s, size_t n)
+{
+	char *d = Z_Malloc(n + 1);
+	memcpy(d, s, n);
+	d[n] = 0;
+	return d;
+}
+static void EF_PairN(efent_t *e, const char *k, size_t kl, const char *v, size_t vl)
+{
+	if (e->num == e->max)
+	{
+		e->max = e->max ? e->max * 2 : 8;
+		e->k = BZ_Realloc(e->k, sizeof(*e->k) * e->max);
+		e->v = BZ_Realloc(e->v, sizeof(*e->v) * e->max);
+	}
+	e->k[e->num] = EF_Dup(k, kl);
+	e->v[e->num] = EF_Dup(v, vl);
+	e->num++;
+}
+static void EF_DropPair(efent_t *e, int i)
+{
+	Z_Free(e->k[i]);
+	Z_Free(e->v[i]);
+	memmove(e->k + i, e->k + i + 1, sizeof(*e->k) * (e->num - i - 1));
+	memmove(e->v + i, e->v + i + 1, sizeof(*e->v) * (e->num - i - 1));
+	e->num--;
+}
+static void EF_FreeEnt(efent_t *e)
+{
+	while (e->num)
+		EF_DropPair(e, e->num - 1);
+	BZ_Free(e->k);
+	BZ_Free(e->v);
+	memset(e, 0, sizeof(*e));
+}
+static efent_t *EF_NewEnt(eflist_t *l)
+{
+	if (l->num == l->max)
+	{
+		l->max = l->max ? l->max * 2 : 256;
+		l->e = BZ_Realloc(l->e, sizeof(*l->e) * l->max);
+	}
+	memset(&l->e[l->num], 0, sizeof(l->e[l->num]));
+	return &l->e[l->num++];
+}
+
+//The next token as a slice of the text: a quoted string, a brace, or a bare word; // ; # comment
+//to the end of a line between tokens.  NULL at the end.  Nothing is copied, so nothing is cut.
+static const char *EF_Token(const char *s, const char **tok, size_t *len, qboolean *quoted)
+{
+	for (;;)
+	{
+		while (*s && (unsigned char)*s <= ' ')
+			s++;
+		if (!*s)
+			return NULL;
+		if ((s[0] == '/' && s[1] == '/') || *s == ';' || *s == '#')
+		{
+			while (*s && *s != '\n')
+				s++;
+			continue;
+		}
+		break;
+	}
+	*quoted = (*s == '"');
+	if (*quoted)
+	{
+		*tok = ++s;
+		while (*s && *s != '"')
+			s++;
+		*len = s - *tok;
+		if (*s == '"')
+			s++;
+	}
+	else if (*s == '{' || *s == '}')
+	{
+		*tok = s;
+		*len = 1;
+		s++;
+	}
+	else
+	{
+		*tok = s;
+		while ((unsigned char)*s > ' ' && *s != '{' && *s != '}' && *s != '"')
+			s++;
+		*len = s - *tok;
+	}
+	return s;
+}
+static qboolean EF_Is(const char *tok, size_t len, qboolean quoted, const char *word)
+{
+	return !quoted && strlen(word) == len && !Q_strncasecmp(tok, word, len);
+}
+
+//Pairs up to the closing brace (the opening one already read).  NULL on a malformed block.
+static const char *EF_Block(const char *s, efent_t *out)
+{
+	const char *k, *v;
+	size_t kl, vl;
+	qboolean q;
+	for (;;)
+	{
+		s = EF_Token(s, &k, &kl, &q);
+		if (!s)
+			return NULL;
+		if (EF_Is(k, kl, q, "}"))
+			return s;
+		if (!q)
+			return NULL;
+		s = EF_Token(s, &v, &vl, &q);
+		if (!s || !q)
+			return NULL;
+		EF_PairN(out, k, kl, v, vl);
+	}
+}
+
+static int EF_Fold(int c)
+{
+	c = (unsigned char)c;
+	if (c == 0x1b)
+		return ',';
+	return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
+}
+//'*' over a counted pattern, by backing up to the last star only: linear in practice, never
+//exponential however many stars.
+static qboolean EF_Glob(const char *p, size_t pl, const char *s)
+{
+	size_t pi = 0, si = 0, star = (size_t)-1, mark = 0, sl = strlen(s);
+	while (si < sl)
+	{
+		if (pi < pl && p[pi] == '*')
+		{
+			star = pi++;
+			mark = si;
+		}
+		else if (pi < pl && EF_Fold(p[pi]) == EF_Fold(s[si]))
+		{
+			pi++;
+			si++;
+		}
+		else if (star != (size_t)-1)
+		{
+			pi = star + 1;
+			si = ++mark;
+		}
+		else
+			return false;
+	}
+	while (pi < pl && p[pi] == '*')
+		pi++;
+	return pi == pl;
+}
+static qboolean EF_Value(const char *pat, const char *val)
+{
+	size_t pl = strlen(pat);
+	if (pl >= 2 && pat[0] == '/' && pat[pl-1] == '/')
+		return EF_Glob(pat + 1, pl - 2, val);
+	for (; *pat && *val; pat++, val++)
+		if (EF_Fold(*pat) != EF_Fold(*val))
+			return false;
+	return !*pat && !*val;
+}
+static qboolean EF_Matches(const efent_t *e, const efent_t *m)
+{
+	int i, j;
+	if (e->gone)
+		return false;
+	for (j = 0; j < m->num; j++)
+	{
+		for (i = 0; i < e->num; i++)
+			if (!Q_strcasecmp(e->k[i], m->k[j]) && EF_Value(m->v[j], e->v[i]))
+				break;
+		if (i == e->num)
+			return false;
+	}
+	return true;
+}
+
+//P841's rule for map-load rulesets (sv_phys.c SV_RulesetLoadLoose): a loose file in a local
+//directory only -- not a download, an addon mount or a server's temporary files; a link inside a
+//package is not followed (an OS link in the directory is) -- so no map package can supply an
+//entfix file.  (sv_loadentfiles' maps/<map>.ent, beside this, has no such check.)
+static char *EF_LoadTrusted(const char *path)
+{
+	unsigned int bad = SPF_TEMPORARY|SPF_SERVER|SPF_UNTRUSTED|SPF_ADDON;
+	flocation_t loc;
+	vfsfile_t *f;
+	qofs_t len;
+	char *buf;
+
+	if (!FS_FLocateFile(path, FSLF_IGNORELINKS, &loc))
+		return NULL;
+	if (!loc.search || (loc.search->flags & (SPF_ISDIR|bad)) != SPF_ISDIR)
+	{
+		Con_Printf(CON_WARNING "entfix: %s is not in a trusted directory - not read\n", path);
+		return NULL;
+	}
+	f = FS_OpenReadLocationRaw(path, &loc);
+	if (!f)
+		return NULL;
+	len = VFS_GETLEN(f);
+	if (len > 256*1024)
+	{
+		Con_Printf(CON_WARNING "entfix: %s is over 256 KB - not read\n", path);
+		VFS_CLOSE(f);
+		return NULL;
+	}
+	buf = BZ_Malloc(len + 1);
+	if (VFS_READ(f, buf, len) != len)
+	{
+		BZ_Free(buf);
+		VFS_CLOSE(f);
+		return NULL;
+	}
+	buf[len] = 0;
+	VFS_CLOSE(f);
+	return buf;
+}
+
+static char *Mod_EntFix(model_t *mod, const char *ents, unsigned int *fixhash)
+{
+	char base[MAX_QPATH], path[MAX_QPATH + 32], stale[64];
+	char *fix, *out = NULL, *o;
+	const char *s, *tok;
+	size_t len, tl;
+	eflist_t l = {0};
+	efent_t blk, mt, rp, dl, in;
+	int mode = 0, i, j, block = 0, nrem = 0, nadd = 0, nmod = 0, nstale = 0, hits;
+	qboolean q, ok = true;
+
+	if (!sv_entfix.ival || strncmp(mod->name, "maps/", 5))
+		return NULL;
+	COM_FileBase(mod->name, base, sizeof(base));
+	Q_snprintfz(path, sizeof(path), "cfg/maps/entfix_%s.cfg", base);
+	fix = EF_LoadTrusted(path);
+	if (!fix)
+		return NULL;
+	//Its identity for *entfile and a recording's `entfile`: the fix's own bytes, CRLF read as LF
+	//(the parser does), 24 bits so QC's float carries it exactly.  Not the fixed lump's crc, which
+	//overlay synthesis also changes.
+	{
+		char *r, *w;
+		for (r = w = fix; *r; r++)
+			if (!(r[0] == '\r' && r[1] == '\n'))
+				*w++ = *r;
+		*w = 0;
+	}
+	*fixhash = CalcHashInt(&hash_sha1, fix, strlen(fix)) & 0xffffff;
+
+	for (s = ents; ok && (s = EF_Token(s, &tok, &tl, &q)); )
+	{
+		if (!EF_Is(tok, tl, q, "{"))
+			ok = false;
+		else if (!(s = EF_Block(s, EF_NewEnt(&l))))
+			ok = false;
+	}
+	if (!ok)
+	{
+		Con_Printf(CON_WARNING "entfix: %s: the map's entity lump did not parse; not applied\n", mod->name);
+		goto done;
+	}
+
+	for (s = fix; ok && (s = EF_Token(s, &tok, &tl, &q)); )
+	{
+		if (EF_Is(tok, tl, q, "filter:") || EF_Is(tok, tl, q, "remove:"))	mode = 1;
+		else if (EF_Is(tok, tl, q, "add:"))	mode = 2;
+		else if (EF_Is(tok, tl, q, "modify:"))	mode = 3;
+		else if (EF_Is(tok, tl, q, "{") && mode == 1)
+		{
+			block++;
+			memset(&blk, 0, sizeof(blk));
+			if (!(s = EF_Block(s, &blk)) || !blk.num)
+				ok = false;
+			else
+			{
+				for (i = 0, hits = 0; i < l.num; i++)
+					if (EF_Matches(&l.e[i], &blk))
+						l.e[i].gone = true, hits++, nrem++;
+				if (!hits)
+					nstale++, Con_Printf(CON_WARNING "entfix: %s: filter block %i matched nothing\n", path, block);
+			}
+			EF_FreeEnt(&blk);
+		}
+		else if (EF_Is(tok, tl, q, "{") && mode == 2)
+		{
+			efent_t *e = EF_NewEnt(&l);
+			block++;
+			if (!(s = EF_Block(s, e)) || !e->num)
+				ok = false;
+			nadd++;
+		}
+		else if (EF_Is(tok, tl, q, "{") && mode == 3)
+		{
+			block++;
+			memset(&mt, 0, sizeof(mt));	memset(&rp, 0, sizeof(rp));
+			memset(&dl, 0, sizeof(dl));	memset(&in, 0, sizeof(in));
+			for (;;)
+			{
+				efent_t *into;
+				s = EF_Token(s, &tok, &tl, &q);
+				if (!s || q)
+				{
+					ok = false;
+					break;
+				}
+				if (EF_Is(tok, tl, q, "}"))
+					break;
+				if (EF_Is(tok, tl, q, "match:"))	into = &mt;
+				else if (EF_Is(tok, tl, q, "replace:"))	into = &rp;
+				else if (EF_Is(tok, tl, q, "delete:"))	into = &dl;
+				else if (EF_Is(tok, tl, q, "insert:"))	into = &in;
+				else
+				{
+					ok = false;
+					break;
+				}
+				s = EF_Token(s, &tok, &tl, &q);
+				if (!s || !EF_Is(tok, tl, q, "{") || !(s = EF_Block(s, into)))
+				{
+					ok = false;
+					break;
+				}
+			}
+			if (ok && !mt.num)
+				ok = false;
+			if (ok)
+			{
+				for (i = 0, hits = 0; i < l.num; i++)
+				{
+					efent_t *e = &l.e[i];
+					int p;
+					if (!EF_Matches(e, &mt))
+						continue;
+					hits++;
+					for (j = 0; j < rp.num; j++)
+						for (p = 0; p < e->num; p++)
+							if (!Q_strcasecmp(e->k[p], rp.k[j]))
+							{
+								Z_Free(e->v[p]);
+								e->v[p] = Z_StrDup(rp.v[j]);
+							}
+					for (j = 0; j < dl.num; j++)
+						for (p = e->num - 1; p >= 0; p--)
+							if (!Q_strcasecmp(e->k[p], dl.k[j]) && EF_Value(dl.v[j], e->v[p]))
+								EF_DropPair(e, p);
+					for (j = 0; j < in.num; j++)
+						EF_PairN(e, in.k[j], strlen(in.k[j]), in.v[j], strlen(in.v[j]));
+				}
+				nmod += hits;
+				if (!hits)
+					nstale++, Con_Printf(CON_WARNING "entfix: %s: modify block %i matched nothing\n", path, block);
+			}
+			EF_FreeEnt(&mt);	EF_FreeEnt(&rp);
+			EF_FreeEnt(&dl);	EF_FreeEnt(&in);
+		}
+		else
+			ok = false;
+	}
+	if (!ok)
+	{
+		Con_Printf(CON_ERROR "entfix: %s: malformed at block %i; not applied\n", path, block ? block : 1);
+		goto done;
+	}
+
+	for (i = 0, len = 1; i < l.num; i++)
+		if (!l.e[i].gone)
+			for (len += 4, j = 0; j < l.e[i].num; j++)
+				len += strlen(l.e[i].k[j]) + strlen(l.e[i].v[j]) + 6;
+	if (len > 16*1024*1024)
+	{
+		Con_Printf(CON_ERROR "entfix: %s: the fixed lump would be over 16 MB; not applied\n", path);
+		goto done;
+	}
+	out = o = BZ_Malloc(len);
+	for (i = 0; i < l.num; i++)
+	{
+		if (l.e[i].gone)
+			continue;
+		*o++ = '{';	*o++ = '\n';
+		for (j = 0; j < l.e[i].num; j++)
+		{
+			size_t kl = strlen(l.e[i].k[j]), vl = strlen(l.e[i].v[j]);
+			*o++ = '"';	memcpy(o, l.e[i].k[j], kl);	o += kl;	*o++ = '"';	*o++ = ' ';
+			*o++ = '"';	memcpy(o, l.e[i].v[j], vl);	o += vl;	*o++ = '"';	*o++ = '\n';
+		}
+		*o++ = '}';	*o++ = '\n';
+	}
+	*o = 0;
+	*stale = 0;	//not va(): this can run on a loader thread
+	if (nstale)
+		Q_snprintfz(stale, sizeof(stale), ", %i block(s) matched nothing", nstale);
+	Con_Printf("entfix: %s: %i removed, %i added, %i modified%s\n", path, nrem, nadd, nmod, stale);
+done:
+	for (i = 0; i < l.num; i++)
+		EF_FreeEnt(&l.e[i]);
+	BZ_Free(l.e);
+	BZ_Free(fix);
+	return out;
 }
 
 /*
@@ -2481,6 +3677,16 @@ qboolean Mod_LoadEntitiesBlob(struct model_s *mod, const char *entdata, size_t e
 	}
 	else
 		mod->entitiescrc = CalcHashInt(&hash_crc16, ents, strlen(ents));
+	{	//FTESurf Patch 890; *entfile (sv_init.c) then names the fix
+		unsigned int fixhash = 0;
+		char *fixed = Mod_EntFix(mod, ents, &fixhash);
+		if (fixed)
+		{
+			Z_Free(ents);
+			ents = fixed;
+			mod->entitiescrc = ((mod->entitiescrc ^ fixhash) & 0xffffff) ? ((mod->entitiescrc ^ fixhash) & 0xffffff) : 1;
+		}
+	}
 
 	Mod_SetEntitiesString(mod, ents, false);
 
@@ -3160,6 +4366,9 @@ static void Mod_Batches_BuildModelMeshes(model_t *mod, int maxverts, int maxindi
 				mesh->vbofirstelement = 0;
 
 				build(mod, surf, bd);
+#ifndef SERVERONLY
+				SCR_LoadingPump();	//FTESurf Patch 1259: the hl2 world's batches run as one main-thread job
+#endif
 
 				if (lmmerge != 1)
 				{
@@ -3300,6 +4509,10 @@ static int Mod_Batches_Generate(model_t *mod)
 	batch_t *batch, *lbatch = NULL;
 	vec4_t plane;
 	image_t *envmap;
+	//FTESurf Patch 2722: this call's batches by what they draw, newest first as the lists are, so the search below finds the batch
+	//that walking a whole list found (0.2 s on bhop_canals). A list that already had batches is walked as before.
+	unsigned int heads[1024], hash, chain, numhashed = 0;
+	struct {batch_t *batch; unsigned int next;} *hashed;
 
 	int merge = mod->lightmaps.mergew*mod->lightmaps.mergeh;
 	if (!merge)
@@ -3320,6 +4533,12 @@ static int Mod_Batches_Generate(model_t *mod)
 
 	mod->numbatches = 0;
 
+	for (sortid = 0; sortid < SHADER_SORT_COUNT && !mod->batches[sortid]; sortid++)
+		;
+	hashed = (sortid == SHADER_SORT_COUNT && mod->nummodelsurfaces > 0) ? BZ_Malloc(sizeof(*hashed)*mod->nummodelsurfaces) : NULL;
+	if (hashed)
+		memset(heads, 0, sizeof(heads));
+
 	//for each surface, find a suitable batch to insert it into.
 	//we use 'firstmesh' to avoid chucking out too many verts in a single vbo (gl2 hardware tends to have a 16bit limit)
 	for (i=0; i<mod->nummodelsurfaces; i++)
@@ -3330,7 +4549,28 @@ static int Mod_Batches_Generate(model_t *mod)
 
 		if (surf->flags & SURF_NODRAW)
 		{
-			shader = R_RegisterShader("nodraw", SUF_NONE, "{\nsurfaceparm nodraw\n}");
+			//nettest: SUR_FORCEFALLBACK, or a material loader eats this name.
+			//
+			//This is a BUILT-IN substitution shader with its body supplied right
+			//here; there is nothing on disk it could ever legitimately want.  But
+			//without the flag R_LoadShader still offers the bare name "nodraw" to
+			//every registered material loader (gl_shader.c, Shader_ParseShader),
+			//and the cod plugin answers with its own tool material - so every face
+			//this code path exists to HIDE was painted in a flat tool colour
+			//instead.  Measured on sc_psyko with `r_waterinfo`: the shader came out
+			//passes=1 flags=0x8000808 (CULL_FRONT|DEPTHWRITE|HASDIFFUSE) and no
+			//SHADER_NODRAW at all, while the identical body under a unique name
+			//came out passes=0 SHADER_NODRAW - i.e. the body was fine and the NAME
+			//was taken.  That is the "the sides and bottom of the func_water are
+			//solid bright orange, but bspguy says they are all water texture".
+			//
+			//Shader_ParseShader already has a guard for exactly this hijack (the
+			//cod plugin claiming "black" off th_ep1_00's func_wall), but it keys on
+			//ps->s->model and this shader is registered with no model, so it went
+			//straight through the same hole.  Fixing it at the call site keeps a
+			//real disk shader able to override the model-owned world textures,
+			//which is a feature; only this built-in stops asking.
+			shader = R_RegisterShader("nodraw", SUF_NONE|SUR_FORCEFALLBACK, "{\nsurfaceparm nodraw\n}");
 			sortid = shader->sort;
 			VectorClear(plane);
 			plane[3] = 0;
@@ -3370,6 +4610,11 @@ static int Mod_Batches_Generate(model_t *mod)
 			plane[3] = 0;
 		}
 
+		hash = (unsigned int)((size_t)surf->texinfo->texture>>4)*2654435761u ^ (unsigned int)((size_t)shader>>4)*2246822519u ^
+			(unsigned int)((size_t)envmap>>4)*3266489917u ^ (unsigned int)lmmerge(surf->lightmaptexturenums[0])*668265263u ^ (unsigned int)sortid;
+		hash = (hash * 2654435761u) >> 22;
+		chain = hashed ? heads[hash] : 0;
+
 #ifdef NOBATCH
 		batch = NULL;
 		(void)lbatch;
@@ -3386,11 +4631,13 @@ static int Mod_Batches_Generate(model_t *mod)
 					lbatch->lightmap[3] == lmmerge(surf->lightmaptexturenums[3]) &&
 	#endif
 					lbatch->fog == surf->fog &&
+					!(lbatch->flags & BEF_DISPLACEMENT) == !(surf->flags & SURF_DISPLACEMENT) &&
 					lbatch->envmap == envmap))
 			batch = lbatch;
 		else
 		{
-			for (batch = mod->batches[sortid]; batch; batch = batch->next)
+			for (batch = hashed ? (chain ? hashed[chain-1].batch : NULL) : mod->batches[sortid]; batch;
+				batch = hashed ? ((chain = hashed[chain-1].next) ? hashed[chain-1].batch : NULL) : batch->next)
 			{
 				if (
 							batch->texture == surf->texinfo->texture &&
@@ -3404,6 +4651,7 @@ static int Mod_Batches_Generate(model_t *mod)
 							batch->lightmap[3] == lmmerge(surf->lightmaptexturenums[3]) &&
 	#endif
 							batch->fog == surf->fog &&
+							!(batch->flags & BEF_DISPLACEMENT) == !(surf->flags & SURF_DISPLACEMENT) &&
 							batch->envmap == envmap)
 					break;
 			}
@@ -3412,6 +4660,7 @@ static int Mod_Batches_Generate(model_t *mod)
 		if (!batch)
 		{
 			batch = ZG_Malloc(&mod->memgroup, sizeof(*batch));
+			batch->user.bmodel.sortsequence = i + 1;
 			batch->lightmap[0] = lmmerge(surf->lightmaptexturenums[0]);
 #if MAXRLIGHTMAPS > 1
 			batch->lightmap[1] = lmmerge(surf->lightmaptexturenums[1]);
@@ -3420,6 +4669,8 @@ static int Mod_Batches_Generate(model_t *mod)
 #endif
 			batch->texture = surf->texinfo->texture;
 			batch->shader = shader;
+			if (surf->flags & SURF_DISPLACEMENT)
+				batch->flags |= BEF_DISPLACEMENT;	//FTESurf Patch 2303: its own batch, so r_wireframe_displacements can tell it
 			if (surf->texinfo->texture->alternate_anims || surf->texinfo->texture->anim_total)
 			{
 				switch (mod->fromgame)
@@ -3448,6 +4699,12 @@ static int Mod_Batches_Generate(model_t *mod)
 			Vector4Copy(plane, batch->user.bmodel.plane);
 
 			mod->batches[sortid] = batch;
+			if (hashed)
+			{
+				hashed[numhashed].batch = batch;
+				hashed[numhashed].next = heads[hash];
+				heads[hash] = ++numhashed;
+			}
 		}
 		batch->user.bmodel.ebobatch = -1;
 
@@ -3457,6 +4714,7 @@ static int Mod_Batches_Generate(model_t *mod)
 
 		lbatch = batch;
 	}
+	BZ_Free(hashed);
 	return merge;
 #undef lmmerge
 }
@@ -3512,6 +4770,8 @@ void Mod_LightmapAllocBlock(lmalloc_t *lmallocator, int w, int h, unsigned short
 				*x = i;
 				*y = best = best2;
 			}
+			else
+				i += j;	//FTESurf Patch 2722: every place up to column i+j covers that column, too high for `best`, which only falls
 		}
 
 		if (best + h > lmallocator->height)
@@ -3577,7 +4837,10 @@ static void Mod_Batches_SplitLightmaps(model_t *mod, int lmmerge)
 				*nb = *batch;
 				batch->next = nb;
 
-				nb->mesh = batch->mesh + j*2;
+				/* FTESurf Patch 221: the child's slice must clear the parent's WHOLE
+				   recursion space, which is maxmeshes*R_MAX_RECURSE and not maxmeshes*2.
+				   See the twin at Mod_Batches_AllocLightmaps for the full account. */
+				nb->mesh = batch->mesh + j*R_MAX_RECURSE;
 				nb->maxmeshes = batch->maxmeshes - j;
 				batch->maxmeshes = j;
 				for (sty = 0; sty < MAXRLIGHTMAPS; sty++)
@@ -3605,9 +4868,10 @@ static void Mod_Batches_SplitLightmaps(model_t *mod, int lmmerge)
 #endif
 
 #if defined(Q1BSPS) || defined(Q2BSPS)
-static void Mod_LightmapAllocSurf(lmalloc_t *lmallocator, msurface_t *surf, int surfstyle)
+static void Mod_LightmapAllocSurf(model_t *mod, lmalloc_t *lmallocator, msurface_t *surf, int surfstyle)
 {
 	int smax, tmax;
+	int pad = (surf->flags & SURF_LMPAD) ? 1 : 0;	//FTESurf Patch 1275
 	smax = (surf->extents[0]>>surf->lmshift)+1;
 	tmax = (surf->extents[1]>>surf->lmshift)+1;
 
@@ -3615,13 +4879,51 @@ static void Mod_LightmapAllocSurf(lmalloc_t *lmallocator, msurface_t *surf, int 
 		(surf->texinfo->texture->shader && !(surf->texinfo->texture->shader->flags & SHADER_HASLIGHTMAP)) || //fte
 		(surf->flags & (SURF_DRAWSKY|SURF_DRAWTILED)) ||	//q1
 		(surf->texinfo->flags & TEX_SPECIAL) ||	//the original 'no lightmap'
-		smax > lmallocator->width || tmax > lmallocator->height || smax < 0 || tmax < 0)	//bugs/bounds/etc
+		smax+2*pad > lmallocator->width || tmax+2*pad > lmallocator->height || smax < 0 || tmax < 0)	//bugs/bounds/etc
 	{
+		//nettest r_texdiag: name WHY a surface was denied a lightmap. A denied surface samples a
+		//black lightmap and draws black however good its texture is, and the five conditions
+		//above are indistinguishable from the outside. Capped so a big map cannot flood the log.
+		//'sky' is denied by design and there are hundreds of them; letting them count
+		//against the cap meant the interesting denials never got printed at all.
+		//FTESurf build 11: exclude sky BY ITS FLAG, not by the name "sky".  Only
+		//Q1 calls it that; a Source map's is "sky/tools/toolsskybox", so on VBSP
+		//every sky surface counted against the cap and 200 of them buried every
+		//denial worth reading -- which is the exact failure the name test was
+		//added to prevent, just in a game it did not know about.
+		if (r_texdiag.ival && surf->texinfo->texture &&
+			!(surf->flags & SURF_DRAWSKY) &&
+			strcmp(surf->texinfo->texture->name, "sky"))
+		{
+			static int reported = 0;
+			//FTESurf build 11: the cap was 200, which surf_666 reached on its 180 water
+			//surfaces alone -- before the world model was even finished, so NOT ONE
+			//submodel line was ever printed, and the submodels are the half that
+			//answers "is it the brush entities".  The output is meant to be
+			//post-processed (sort | uniq -c), so the cap only has to stop a runaway.
+			if (reported++ < 20000)
+				Con_Printf("[texdiag] NO LIGHTMAP %-28s on %-20s ded=%d haslm=%d drawsky/tiled=%d texspecial=%d size=%dx%d(max %dx%d)\n",
+					surf->texinfo->texture->name,
+					//FTESurf build 11: WHICH MODEL.  A surface denied a lightmap
+					//draws at full texture brightness -- pale, against a world
+					//the lightmap has darkened.  "*12:maps/x.bsp" versus
+					//"maps/x.bsp" is the difference between a map-wide material
+					//problem and a brush-entity one, and this line could not
+					//tell them apart.
+					mod?mod->name:"?",
+					isDedicated?1:0,
+					(surf->texinfo->texture->shader && (surf->texinfo->texture->shader->flags & SHADER_HASLIGHTMAP))?1:0,
+					(surf->flags & (SURF_DRAWSKY|SURF_DRAWTILED))?1:0,
+					(surf->texinfo->flags & TEX_SPECIAL)?1:0,
+					smax, tmax, lmallocator->width, lmallocator->height);
+		}
 		surf->lightmaptexturenums[surfstyle] = -1;
 		return;
 	}
 
-	Mod_LightmapAllocBlock (lmallocator, smax, tmax, &surf->light_s[surfstyle], &surf->light_t[surfstyle], &surf->lightmaptexturenums[surfstyle]);
+	Mod_LightmapAllocBlock (lmallocator, smax+2*pad, tmax+2*pad, &surf->light_s[surfstyle], &surf->light_t[surfstyle], &surf->lightmaptexturenums[surfstyle]);
+	surf->light_s[surfstyle] += pad;	//the face inside its border
+	surf->light_t[surfstyle] += pad;
 }
 
 /*
@@ -3637,19 +4939,32 @@ static void Mod_Batches_AllocLightmaps(model_t *mod)
 	int sty;
 
 	size_t samps = 0;
+	extern cvar_t r_lightmap_bicubic;
+	qboolean lmpad = false;	//FTESurf Patch 1275: the vmt shaders' bicubic reads a texel past the face
+
+	if (mod->engineflags & MDLF_SOURCEBSP)
+		lmpad = r_lightmap_bicubic.ival != 0;	//decided as its lightmaps are built, and kept with the model
+	if (lmpad)
+		mod->engineflags |= MDLF_LMPADDED;
+	else
+		mod->engineflags &= ~MDLF_LMPADDED;
 
 	//small models don't have many surfaces, don't allocate a smegging huge lightmap that simply won't be used.
 	for (i=0, j=0; i<mod->nummodelsurfaces; i++)
 	{
 		surf = mod->surfaces + mod->firstmodelsurface + i;
+		if (lmpad)
+			surf->flags |= SURF_LMPAD;
+		else
+			surf->flags &= ~SURF_LMPAD;
 		if (surf->texinfo->flags & TEX_SPECIAL)
 			continue;	//surfaces with no lightmap should not count torwards anything.
-		samps += ((surf->extents[0]>>surf->lmshift)+1) * ((surf->extents[1]>>surf->lmshift)+1);
+		samps += ((surf->extents[0]>>surf->lmshift)+1+2*lmpad) * ((surf->extents[1]>>surf->lmshift)+1+2*lmpad);
 
-		if (j < (surf->extents[0]>>surf->lmshift)+1)
-			j = (surf->extents[0]>>surf->lmshift)+1;
-		if (j < (surf->extents[1]>>surf->lmshift)+1)
-			j = (surf->extents[1]>>surf->lmshift)+1;
+		if (j < (surf->extents[0]>>surf->lmshift)+1+2*lmpad)
+			j = (surf->extents[0]>>surf->lmshift)+1+2*lmpad;
+		if (j < (surf->extents[1]>>surf->lmshift)+1+2*lmpad)
+			j = (surf->extents[1]>>surf->lmshift)+1+2*lmpad;
 	}
 	samps /= 4;
 	samps = sqrt(samps);
@@ -3661,8 +4976,17 @@ static void Mod_Batches_AllocLightmaps(model_t *mod)
 	mod->lightmaps.width = 1<<i;
 	for (i = 0; (1<<i) < mod->lightmaps.height; i++);
 	mod->lightmaps.height = 1<<i;
-	mod->lightmaps.width = bound(64, mod->lightmaps.width, sh_config.texture2d_maxsize);
-	mod->lightmaps.height = bound(64, mod->lightmaps.height, sh_config.texture2d_maxsize);
+	//nettest: a renderer that reports no texture size limit (the headless/null one does,
+	//and so would any backend that fails to fill sh_config in time) collapses this to ZERO,
+	//because bound(64, w, 0) returns the max for any w >= 64.  A zero-sized allocator then
+	//fails `smax > lmallocator->width` for EVERY surface, so the whole world silently loses
+	//its lightmaps - which reads exactly like a per-texture bug and is not one.  Treat an
+	//absent limit as "no limit" rather than as "zero".
+	{
+		int maxlm = sh_config.texture2d_maxsize?sh_config.texture2d_maxsize:LMBLOCK_SIZE_MAX;
+		mod->lightmaps.width = bound(64, mod->lightmaps.width, maxlm);
+		mod->lightmaps.height = bound(64, mod->lightmaps.height, maxlm);
+	}
 
 	Mod_LightmapAllocInit(&lmallocator, mod->deluxdata != NULL, mod->lightmaps.width, mod->lightmaps.height, 0x50);
 
@@ -3670,7 +4994,7 @@ static void Mod_Batches_AllocLightmaps(model_t *mod)
 	for (batch = mod->batches[sortid]; batch != NULL; batch = batch->next)
 	{
 		surf = (msurface_t*)batch->mesh[0];
-		Mod_LightmapAllocSurf (&lmallocator, surf, 0);
+		Mod_LightmapAllocSurf (mod, &lmallocator, surf, 0);
 		for (sty = 1; sty < MAXRLIGHTMAPS; sty++)
 			surf->lightmaptexturenums[sty] = -1;
 		for (sty = 0; sty < MAXRLIGHTMAPS; sty++)
@@ -3682,8 +5006,11 @@ static void Mod_Batches_AllocLightmaps(model_t *mod)
 
 		for (j = 1; j < batch->maxmeshes; j++)
 		{
+#ifndef SERVERONLY
+			SCR_LoadingPump();	//Patch 1259: Mod_LightmapAllocBlock was a third of a 0.5 s stall on surf_eternity
+#endif
 			surf = (msurface_t*)batch->mesh[j];
-			Mod_LightmapAllocSurf (&lmallocator, surf, 0);
+			Mod_LightmapAllocSurf (mod, &lmallocator, surf, 0);
 			for (sty = 1; sty < MAXRLIGHTMAPS; sty++)
 				surf->lightmaptexturenums[sty] = -1;
 			if (surf->lightmaptexturenums[0] != batch->lightmap[0])
@@ -3692,7 +5019,32 @@ static void Mod_Batches_AllocLightmaps(model_t *mod)
 				*nb = *batch;
 				batch->next = nb;
 
-				nb->mesh = batch->mesh + j*2;
+				/* FTESurf Patch 221: SPLIT WITH THE RECURSION STRIDE, NOT WITH TWO.
+
+				   Mod_Batches_Build allocates one block of
+				   nummodelsurfaces*R_MAX_RECURSE mesh pointers and hands each batch
+				   maxmeshes*R_MAX_RECURSE of it (see the loop there) -- because
+				   Surf_PushChains gives every recursed view its own window above the
+				   last (r_surf.c:2176, :2185), so a batch needs maxmeshes slots at
+				   EVERY level.  R_MAX_RECURSE is 6 (render.h:263).
+
+				   This line was written against the stale "*2 for recursion" comment
+				   over that allocation and stayed at 2.  The parent keeps maxmeshes=j
+				   and still needs 6j slots from its base; the child was being started
+				   at 2j -- INSIDE the parent's own space.  Levels 0 and 1 fit below
+				   2j and are fine, which is why this survived: it needs a THIRD view
+				   in one frame before the parent's level-2 window [2j,3j) lands on
+				   top of the child's level-0 meshes.  surf_kitsune renders exactly
+				   three (main + portal + a portal seen through it,
+				   r_portalrecursion 2 in cfg/default.cfg), and VBSP always takes the
+				   splitting path (mod_vbsp.c sets paintlightmaps for worldspawn and
+				   every submodel).
+
+				   j*R_MAX_RECURSE closes the arithmetic exactly:
+				   j*R + (maxmeshes-j)*R == maxmeshes*R, so the child still ends on
+				   the parent's original boundary and the memmove below stays inside
+				   the allocation. */
+				nb->mesh = batch->mesh + j*R_MAX_RECURSE;
 				nb->maxmeshes = batch->maxmeshes - j;
 				batch->maxmeshes = j;
 				for (sty = 0; sty < MAXRLIGHTMAPS; sty++)
@@ -3713,8 +5065,30 @@ static void Mod_Batches_AllocLightmaps(model_t *mod)
 	}
 
 	Mod_LightmapAllocDone(&lmallocator, mod);
+	if (lmpad && !mod->submodelof)	//FTESurf Patch 1275
+		Con_DPrintf("%s: %i lightmap pages of %ix%i, blocks %s\n", mod->name, mod->lightmaps.count,
+			mod->lightmaps.width, mod->lightmaps.height, "padded for bicubic sampling");
 }
 #endif
+
+// Use the finished render vertices: a displacement can extend well outside
+// its original BSP polygon. No query-time allocation or first-step rebuild.
+static void Mod_BuildContactBounds(model_t *mod)
+{
+	contactbounds_t **slot = Mod_ContactSlot(mod), *bounds;
+	int i, j;
+	if (!slot || !(mod->engineflags & MDLF_SOURCEBSP) || !mod->nummodelsurfaces)
+		return;
+	bounds = ZG_Malloc(&mod->memgroup, sizeof(*bounds) * mod->nummodelsurfaces);
+	for (i = 0; i < mod->nummodelsurfaces; i++)
+	{
+		mesh_t *mesh = mod->surfaces[mod->firstmodelsurface + i].mesh;
+		ClearBounds(bounds[i].mins, bounds[i].maxs);
+		for (j = 0; j < mesh->numvertexes; j++)
+			AddPointToBounds(mesh->xyz_array[j], bounds[i].mins, bounds[i].maxs);
+	}
+	*slot = bounds;
+}
 
 extern void Surf_CreateSurfaceLightmap (msurface_t *surf, int shift);
 //if build is NULL, uses q1/q2 surf generation, and allocates lightmaps
@@ -3732,6 +5106,7 @@ void Mod_Batches_Build(model_t *mod, builddata_t *bd)
 
 	if (!mod->textures)
 		return;
+	r_batchgeneration++;	//FTESurf Patch 1905: new lists, possibly at a freed one's address
 
 	if (mod->firstmodelsurface + mod->nummodelsurfaces > mod->numsurfaces)
 		Sys_Error("submodel %s surface range is out of bounds\n", mod->name);
@@ -3790,7 +5165,11 @@ void Mod_Batches_Build(model_t *mod, builddata_t *bd)
 	bmeshes = ZG_Malloc(&mod->memgroup, sizeof(*bmeshes)*mod->nummodelsurfaces*R_MAX_RECURSE);
 
 	//we now know which batch each surface is in, and how many meshes there are in each batch.
-	//allocate the mesh-pointer-lists for each batch. *2 for recursion.
+	//allocate the mesh-pointer-lists for each batch. *R_MAX_RECURSE for recursion:
+	//Surf_PushChains stacks each view's meshes above the last (r_surf.c:2176, :2185),
+	//so a batch needs room for maxmeshes at EVERY level, not two levels' worth.
+	//FTESurf Patch 221: this comment used to say "*2 for recursion" and the two
+	//lightmap-split sites below were written against it -- see them for what that cost.
 	for (i = 0, sortid = 0; sortid < SHADER_SORT_COUNT; sortid++)
 	for (batch = mod->batches[sortid]; batch != NULL; batch = batch->next)
 	{
@@ -3820,6 +5199,7 @@ void Mod_Batches_Build(model_t *mod, builddata_t *bd)
 		else
 			Mod_Batches_SplitLightmaps(mod, merge);
 		Mod_Batches_BuildModelMeshes(mod, numverts, numindicies, bd->buildfunc, bd, merge);
+		Mod_BuildContactBounds(mod);
 	}
 
 	if (BE_GenBrushModelVBO)
@@ -6270,6 +7650,7 @@ static qboolean QDECL Mod_LoadBrushModel (model_t *mod, void *buffer, size_t fsi
 	{
 		char tmp[64];
 		mod->fromgame = fg_halflife;
+		mod->engineflags |= MDLF_GOLDSRCBSP;
 
 		//special hack to work around blueshit bugs - we need to swap LUMP_ENTITIES and LUMP_PLANES over
 		if (COM_ParseOut(mod_base + header.lumps[LUMP_PLANES].fileofs, tmp, sizeof(tmp)) && !strcmp(tmp, "{"))
@@ -6464,19 +7845,152 @@ TRACE(("LoadBrushModel %i\n", __LINE__));
 //				Q1BSP_CheckHullNodes(&submod->hulls[j]);
 		}
 
+		//Half-Life water volumes: keep only the surface you can swim through and
+		//hide the sides and the underside.  GoldSrc never drew them, and on a HL
+		//map the sky writes no depth (cls.allow_unmaskedskyboxes, cl_main.c), so
+		//anything the PVS lets through is visible straight through the skybox --
+		//which is exactly how this gets reported: "I can see the sides of the
+		//water through the sky".
+		//
+		//TWO CHANGES from the original here, both deliberate:
+		//
+		//  1. The `&& i` is gone.  `i` is the submodel index, so this only ever
+		//     ran for water built as a brush ENTITY and never for water built
+		//     into worldspawn (i == 0).  Across the 108-map Sven Co-op set that
+		//     left 338 worldspawn side faces drawn against 2745 correctly
+		//     suppressed submodel ones; th_ep1_00 has 58 of them and exactly one
+		//     func_water.
+		//
+		//  2. The keep-test is the face NORMAL rather than
+		//     `plane->type == PLANE_Z && plane->dist >= bbox midpoint`.  The
+		//     midpoint has no meaning once worldspawn is included (its bbox is
+		//     the whole map), and PLANE_Z additionally mis-hides SLOPED water
+		//     tops -- a water surface at any angle off the axis failed the test
+		//     and vanished (3 such faces in hl_c05_a2, 30 more in worldspawn).
+		//     Normals agree with the old test on the ordinary box-shaped volume
+		//     that is the common case.
+		//
+		//SURF_PLANEBACK means the face uses the reverse of its plane's normal.
+		//
+		//Behind r_hlwater_hidesides so a map that builds a WATERFALL out of
+		//vertical water faces can get them back.
+		//The cvar lives in renderer.c, which the DEDICATED SERVER does not link
+		//(gl_model.c does get compiled into it, for collision). The server has no
+		//renderer, so draw flags are irrelevant there -- keep its behaviour
+		//exactly as it was rather than reaching for a symbol that isn't present.
+#ifndef SERVERONLY
+		if (mod->fromgame == fg_halflife && (i || r_hlwater_hidesides.ival))
+#else
 		if (mod->fromgame == fg_halflife && i)
+#endif
 		{
+			int hidwater = 0, keptwater = 0;
 			for (j=bm->firstface ; j<bm->firstface+bm->numfaces ; j++)
 			{
 				if (mod->surfaces[j].flags & SURF_DRAWTURB)
 				{
-					float mid = bm->mins[2] + (0.5 * (bm->maxs[2] - bm->mins[2]));
-					if (mod->surfaces[j].plane->type == PLANE_Z && mod->surfaces[j].plane->dist >= mid) {
+					//same classification, and the same 0.5 threshold, as
+					//Surf_WaterShouldRipple above -- which already splits liquid
+					//faces into "roughly-upward-facing top" versus "vertical
+					//sides and the floor" for the ripple tessellation.
+					float up = mod->surfaces[j].plane->normal[2];
+					if (mod->surfaces[j].flags & SURF_PLANEBACK)
+						up = -up;
+					if (up > 0.5f)	//the swimmable surface: keep it
+					{
+						keptwater++;
 						continue;
 					}
+
+					//THE TWIN RULE BELOW IS FOR WORLDSPAWN ONLY (i == 0), and that
+					//restriction is the fix for "the func_water has two top mesh
+					//surfaces".
+					//
+					//It keeps the down-facing copy of a water top so you can still
+					//see the surface from underneath, and for worldspawn that is
+					//free: nothing draws those faces two-sided, so GL backface
+					//culling shows exactly one of the pair from any viewpoint.
+					//
+					//A liquid brush ENTITY is not free.  Surf_DrawBrushModel forces
+					//BEF_FORCETWOSIDED on any brush model with a negative skinnum
+					//(r_surf.c) - which is every func_water - precisely so the
+					//up-facing surface is visible from below.  That already solves
+					//the from-underneath case, so keeping the twin only adds a
+					//SECOND copy, and both copies rasterize.  With r_waterripple on
+					//they then deformVertexes along OPPOSITE normals and physically
+					//separate into two wavy sheets several units apart.
+					//
+					//Measured with `r_waterinfo` on sc_psyko before this change:
+					//five func_water submodels reporting coincident liquid surfaces
+					//still drawn; and across the 108-map Sven set 361 of 1622
+					//down-facing func_water faces share a plane with an up-facing
+					//one.  (The old comment below asserted a func_water box never
+					//has such a twin.  It is right about the shape of a single
+					//brush and wrong about the maps: 22% of them do.)
+					//
+					//A DOWNWARD-FACING WATER FACE IS TWO DIFFERENT THINGS, and
+					//hiding both was the "swim under the water, look up, and the
+					//surface is a flat solid you cannot see through" report.
+					//
+					//The compiler emits the water TOP boundary TWICE, once in each
+					//facing, because every generated shader defaults to
+					//SHADER_CULL_FRONT (gl_shader.c:7886) and the water shader adds
+					//no cull override -- so one facing is drawn from above and the
+					//other from below, and exactly one of the pair survives culling
+					//at any viewpoint. They cannot z-fight for the same reason.
+					//Hiding the down-facing copy therefore deletes the water surface
+					//for anyone swimming under it, leaving whatever the PVS happens
+					//to have painted there.
+					//
+					//A func_water brush is different: it is a closed box, so its
+					//bottom is a face on its OWN plane with no up-facing twin, and
+					//that one really is the "underside seen through the sky" this
+					//whole block exists to suppress.
+					//
+					//Measured on th_ep1_01, which has both shapes: 3 horizontal
+					//liquid planes carry BOTH facings and all 3 are worldspawn (42+42,
+					//3+3, 1+1 faces); 3 more carry a down-facing face ALONE and all 3
+					//are brush entities. So the twin is exactly what separates them,
+					//and no threshold on the normal alone ever could.
+					//
+					//O(liquid^2) within one submodel, and only for down-facing liquid
+					//faces -- about a hundred of them on a whole map, against a flag
+					//test that rejects everything else immediately.
+					if (i == 0 && up < -0.5f)
+					{
+						qboolean twin = false;
+						int k;
+						for (k = bm->firstface; k < bm->firstface+bm->numfaces; k++)
+						{
+							float up2;
+							if (k == j)
+								continue;
+							if (!(mod->surfaces[k].flags & SURF_DRAWTURB))
+								continue;
+							if (mod->surfaces[k].plane != mod->surfaces[j].plane)
+								continue;
+							up2 = mod->surfaces[k].plane->normal[2];
+							if (mod->surfaces[k].flags & SURF_PLANEBACK)
+								up2 = -up2;
+							if (up2 > 0.5f)
+							{
+								twin = true;
+								break;
+							}
+						}
+						if (twin)
+						{	//the underside of a surface we are keeping
+							keptwater++;
+							continue;
+						}
+					}
+
 					mod->surfaces[j].flags |= SURF_NODRAW;
+					hidwater++;
 				}
 			}
+			if (hidwater || keptwater)
+				Con_DPrintf("hlwater: submodel %i - kept %i surface face(s), hid %i side/underside face(s)\n", i, keptwater, hidwater);
 		}
 		
 		submod->firstmodelsurface = bm->firstface;
@@ -6616,6 +8130,22 @@ void Mod_LoadDoomSprite (model_t *mod)
 				"surfaceparm noshadows\n"					\
 				extra										\
 			"}\n"
+//Beam-ribbon variant of the sprite shader: unmasked, additive, vertex-coloured,
+//no depthwrite.  cull none because a ribbon is viewed from arbitrary angles.
+//See the long comment at the registration site in Mod_LoadSpriteFrameShader.
+#define SPRITE_SHADER_BEAM						\
+			"{\n"					\
+				"nopicmip\n"				\
+				"cull none\n"				\
+				"{\n"					\
+					"map $diffuse\n"			\
+					"blendfunc add\n"			\
+					"rgbgen vertex\n"			\
+					"alphagen vertex\n"			\
+				"}\n"					\
+				"surfaceparm noshadows\n"		\
+				"surfaceparm nodlight\n"		\
+			"}\n"
 #define SPRITE_SHADER_UNLIT	SPRITE_SHADER_MAIN(			\
 				"surfaceparm nodlight\n")
 #define SPRITE_SHADER_LIT	SPRITE_SHADER_MAIN(			\
@@ -6650,6 +8180,7 @@ void Mod_LoadSpriteFrameShader(model_t *spr, int frame, int subframe, mspritefra
 #ifndef SERVERONLY
 	char *shadertext;
 	char name[MAX_QPATH];
+	char beamname[MAX_QPATH+8];	//nettest: name + "_beam", for the ribbon shader below
 	qboolean litsprite = false;
 	const char *spx;	//nettest P62: model-name extension, for image-sprite detection
 
@@ -6702,6 +8233,25 @@ void Mod_LoadSpriteFrameShader(model_t *spr, int frame, int subframe, mspritefra
 	frameinfo->lit = litsprite;
 	frameinfo->shader = R_RegisterShader(name, SUF_NONE, shadertext);
 	frameinfo->shader->defaulttextures->base = frameinfo->image;
+
+	//nettest: a SECOND shader over the same image, for CSQC beam ribbons
+	//(env_beam / env_laser).  Reachable from QC as strcat(spriteframe(..), "_beam").
+	//
+	//The ordinary sprite shader above cannot draw a ribbon.  At the default
+	//gl_blendsprites 0 it compiles to "defaultsprite#MASK=0.666", and that MASK is a
+	//discard inside the fragment program (defaultsprite.glsl: "if (col.a <
+	//float(MASK)) discard;") which no batch flag can override - BEF_FORCEADDITIVE
+	//only rewrites state bits.  It tests the TEXTURE alpha, and HL beam sprites are
+	//additive art with low alpha throughout: sprites/nm_rain.spr peaks at 96/255, so
+	//every texel of They Hunger's rain was discarded and the beams drew as nothing.
+	//The stock shader also carries depthwrite, which is wrong for an additive ribbon.
+	//
+	//No extra texture is uploaded - this shares frameinfo->image - so the cost is one
+	//shader_t per sprite frame.
+	//separate buffer: "%s" reading the same array it is writing into is undefined.
+	Q_snprintfz(beamname, sizeof(beamname), "%s_beam", name);
+	frameinfo->beamshader = R_RegisterShader(beamname, SUF_NONE, SPRITE_SHADER_BEAM);
+	frameinfo->beamshader->defaulttextures->base = frameinfo->image;
 	frameinfo->shader->width = frameinfo->right-frameinfo->left;
 	frameinfo->shader->height = frameinfo->up-frameinfo->down;
 #endif
@@ -6730,6 +8280,7 @@ void Mod_LoadSpriteShaders(model_t *spr)
 }
 
 #ifdef SPRMODELS
+unsigned int Mod_PlayerSkinFilter(const model_t *mod);	//com_mesh.c
 /*
 =================
 Mod_LoadSpriteFrame
@@ -6788,7 +8339,8 @@ static void * Mod_LoadSpriteFrame (model_t *mod, void *pin, void *pend, mspritef
 		Q_snprintfz(name, sizeof(name), "%s_%i.tga", mod->name, framenum);
 	else
 		Q_snprintfz(name, sizeof(name), "%s_%i_%i.tga", mod->name, framenum, subframe);
-	pspriteframe->image = Image_GetTexture(name, "sprites", IF_NOMIPMAP|IF_NOGAMMA|IF_CLAMP|IF_PREMULTIPLYALPHA, dataptr, palette, width, height, lowresfmt);
+	//FTESurf Patch 2698 (Lex): the rocket launcher's two Quake fireballs (fs_rocket_mount) are point sampled, as its models are.
+	pspriteframe->image = Image_GetTexture(name, "sprites", IF_NOMIPMAP|(!strncmp(mod->name, "progs/wos_rl/", 13)?Mod_PlayerSkinFilter(mod):0)|IF_NOGAMMA|IF_CLAMP|IF_PREMULTIPLYALPHA, dataptr, palette, width, height, lowresfmt);
 
 	return (void *)((qbyte *)(pinframe+1) + size);
 }

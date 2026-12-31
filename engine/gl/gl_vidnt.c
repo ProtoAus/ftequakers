@@ -75,6 +75,9 @@ void STT_Event(void);
    #define WM_XBUTTONDOWN      0x020B
    #define WM_XBUTTONUP      0x020C
 #endif
+#ifndef WM_NCXBUTTONDOWN
+   #define WM_NCXBUTTONDOWN    0x00AB
+#endif
 #ifndef MK_XBUTTON1
    #define MK_XBUTTON1         0x0020
 #endif
@@ -159,6 +162,7 @@ HWND WINAPI InitializeWindow (HINSTANCE hInstance, int nCmdShow);
 //unsigned	d_8to24bgrtable[256];
 
 static enum {MS_WINDOWED, MS_FULLDIB, MS_FULLWINDOW, MS_UNINIT}	modestate = MS_UNINIT;
+static qboolean borderless_overhang;	//FTESurf Patch 766: see VID_BorderlessOverhang
 
 extern float gammapending;
 
@@ -176,11 +180,17 @@ extern cvar_t		vid_preservegamma;
 static int			window_x, window_y;
 static int			window_width, window_height;
 
+//FTESurf Patch 268: decided once in VID_SetWindowedMode and read again on the way
+//out of the WGL arm, so the two ShowWindow calls cannot disagree.  Only ever
+//consulted while modestate == MS_WINDOWED.
+static qboolean		vid_windowmaximized;
+
 
 static LONG WINAPI GLMainWndProc (HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
 static qboolean GLAppActivate(BOOL fActive, BOOL minimize);
 static void ClearAllStates (void);
 static void VID_UpdateWindowStatus (HWND hWnd);
+static void VID_ReconcileActiveApp (void);	//FTESurf Patch 268
 
 static BOOL (WINAPI *qGetDeviceGammaRamp)(HDC hDC, void *ramp);
 static BOOL (WINAPI *qSetDeviceGammaRamp)(HDC hDC, void *ramp);
@@ -842,7 +852,7 @@ static qboolean Win32VK_EnumerateDevices(void *usercontext, void(*callback)(void
 {
 	qboolean ret = false;
 #ifdef VK_NO_PROTOTYPES
-	PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
+	PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = NULL;
 	dllfunction_t func[] =
 	{
 		{(void*)&vkGetInstanceProcAddr,		"vkGetInstanceProcAddr"},
@@ -851,6 +861,8 @@ static qboolean Win32VK_EnumerateDevices(void *usercontext, void(*callback)(void
 
 	if (!hInstVulkan)
 		hInstVulkan = Sys_LoadLibrary("vulkan-1.dll", func);
+	else	//Already loaded (Vulkan is running, or an earlier enumeration): func was never filled.
+		vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)Sys_GetAddressForName(hInstVulkan, "vkGetInstanceProcAddr");
 	if (!hInstVulkan)
 		return false;
 #endif
@@ -1057,6 +1069,61 @@ static qboolean VID_SetWindowedMode (rendererstate_t *info)
 	if (!sys_parentwindow)
 		AdjustWindowRectEx(&WindowRect, WindowStyle, FALSE, 0);
 
+	/*
+	FTESurf Patch 268: settle "maximized or exact" here, on the DECORATED rect.
+
+	centerrect sized the CLIENT area, and AdjustWindowRectEx has just grown that
+	rect by the border and caption -- so this is the first and only point where the
+	real on-screen footprint is known.  It has to be captured now, because line
+	~1105 reassigns WindowRect to the client rect.
+
+	The work area, not the screen, is the thing to fit inside: it excludes the
+	taskbar, which is half of what "actually windowed" means.  SPI_GETWORKAREA
+	reports the primary monitor, matching the SM_CXSCREEN/SM_CYSCREEN the sizing
+	above already uses.
+
+	A window that fits is left at exactly its requested size and merely nudged
+	fully inside the work area -- a 1900x1150 window centred on a 1200-tall screen
+	is 23px under the taskbar even though it "fits".  Policy 0 skips the nudge as
+	well as the maximize, so the escape hatch stays byte-identical to upstream.
+	*/
+	vid_windowmaximized = false;
+	if (!sys_parentwindow)
+	{
+		extern int VID_WindowMaximizePolicy(void);
+		int policy = VID_WindowMaximizePolicy();
+
+		if (policy == 1)
+		{
+			RECT wa;
+			if (!SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0))
+			{
+				wa.left = 0;
+				wa.top = 0;
+				wa.right = GetSystemMetrics(SM_CXSCREEN);
+				wa.bottom = GetSystemMetrics(SM_CYSCREEN);
+			}
+
+			if ((WindowRect.right - WindowRect.left) > (wa.right - wa.left) ||
+				(WindowRect.bottom - WindowRect.top) > (wa.bottom - wa.top))
+				policy = 2;		//cannot be shown intact at this size -- maximize instead
+			else
+			{	//it fits; shove it fully inside the work area and keep the size
+				int shift;
+				policy = 0;
+				if ((shift = wa.right - WindowRect.right) < 0)
+					WindowRect.left += shift, WindowRect.right += shift;
+				if ((shift = wa.bottom - WindowRect.bottom) < 0)
+					WindowRect.top += shift, WindowRect.bottom += shift;
+				if ((shift = wa.left - WindowRect.left) > 0)
+					WindowRect.left += shift, WindowRect.right += shift;
+				if ((shift = wa.top - WindowRect.top) > 0)
+					WindowRect.top += shift, WindowRect.bottom += shift;
+			}
+		}
+		vid_windowmaximized = (policy == 2);
+	}
+
 	// Create the DIB window
 	if (WinNT)
 	{
@@ -1129,7 +1196,22 @@ static qboolean VID_SetWindowedMode (rendererstate_t *info)
 #endif
 	}
 
-	ShowWindow (dibwindow, SW_SHOWNORMAL);
+	/*
+	FTESurf Patch 268: "windowed" now actually means windowed.
+
+	The window built above has a CLIENT area of info->width by info->height, which
+	AdjustWindowRectEx then grows by the border and caption before centerrect
+	centres it.  At 1920x1200 on a 1920x1200 desktop that is 1936x1239 at
+	(-8,-19) -- title bar off the top, covering the whole screen.  That is why
+	vid_fullscreen 0 was reported as putting the game into fullscreen.
+
+	SW_SHOWMAXIMIZED lets Windows size the client to the work area instead, so the
+	taskbar and the caption both stay reachable.  DIBWidth/DIBHeight read above are
+	stale after this, which is harmless: GLVID_SetMode copies them into
+	window_width/height and then immediately calls VID_UpdateWindowStatus, which
+	re-reads GetClientRect and overwrites both (and vid.pixelwidth with them).
+	*/
+	ShowWindow (dibwindow, vid_windowmaximized?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
 	SetFocus(dibwindow);
 
 //	ShowWindow (dibwindow, SW_SHOWDEFAULT);
@@ -1475,6 +1557,13 @@ static int GLVID_SetMode (rendererstate_t *info, unsigned char *palette)
 	qGetDeviceGammaRamp = (void*)GetDeviceGammaRamp;
 	qSetDeviceGammaRamp = (void*)SetDeviceGammaRamp;
 
+	//Patch 766: measured on WGL only; an fp16 backbuffer (CheckForcePixelFormat) needs the direct present
+	borderless_overhang = false;
+#ifdef USE_WGL
+	if (platform_rendermode == MODE_WGL && info->srgb < 2)
+		borderless_overhang = true;
+#endif
+
 	switch(platform_rendermode)
 	{
 #ifdef USE_WGL
@@ -1536,10 +1625,20 @@ static int GLVID_SetMode (rendererstate_t *info, unsigned char *palette)
 			return false;
 		}
 
-		if (modestate == MS_FULLWINDOW)
+		/*
+		FTESurf Patch 268: this runs AFTER VID_SetWindowedMode and used to undo it.
+
+		VID_SetWindowedMode decides whether a windowed session starts maximized, then
+		this line -- reached for every mode, on the way out of the WGL arm -- called
+		SW_SHOWNORMAL for MS_WINDOWED and restored the window a moment later.  The
+		symptom was that vid_winmaximize appeared to do nothing at all: measured, the
+		maximized run came back at exactly the requested 1280x800 instead of the work
+		area.  Both halves have to agree, so the same question is asked here.
+		*/
+		if (modestate == MS_FULLWINDOW || (modestate == MS_WINDOWED && vid_windowmaximized))
 			ShowWindow (dibwindow, SW_SHOWMAXIMIZED);
 		else
-			ShowWindow (dibwindow, SW_SHOWNORMAL);	
+			ShowWindow (dibwindow, SW_SHOWNORMAL);
 
 		if (!GL_Init(info, getglfunc))
 			return false;
@@ -1606,6 +1705,8 @@ static int GLVID_SetMode (rendererstate_t *info, unsigned char *palette)
 		{
 			maindc = GetDC(mainwindow);
 			stat = Win32VK_AttachVulkan(info);
+			if (!stat)
+				VK_Shutdown();	//FTESurf Patch 2841: as X11 and Wayland. VID_UnSetMode leaves a mode that never was alone
 		}
 		break;
 #endif
@@ -2233,6 +2334,7 @@ void GLVID_SwapBuffers (void)
 
 // handle the mouse state when windowed if that's changed
 
+	VID_ReconcileActiveApp();	//FTESurf Patch 268: before the grab, not after it
 	INS_UpdateGrabs(modestate != MS_WINDOWED, vid.activeapp);
 }
 
@@ -2319,6 +2421,10 @@ void GLVID_Crashed(void)
 
 void	GLVID_Shutdown (void)
 {
+	{
+		extern void (*latewarp_pumpinput)(void);
+		latewarp_pumpinput = NULL;	//FTESurf Patch 1914
+	}
 	if (qSetDeviceGammaRamp)
 	{
 		OblitterateOldGamma();
@@ -2772,6 +2878,96 @@ static qboolean GLAppActivate(BOOL fActive, BOOL minimize)
 	return true;
 }
 
+/*
+FTESurf Patch 268: make "is the game active" mean what it says.
+
+vid.activeapp is set from WM_SETFOCUS/WM_KILLFOCUS and nothing else on this
+backend -- WM_ACTIVATE is commented out further down and WM_ACTIVATEAPP is not
+handled anywhere in the tree.  Those messages are about focus WITHIN A THREAD'S
+INPUT QUEUE, not about which application the user is actually looking at, and
+VID_SetWindowedMode unconditionally calls SetFocus(dibwindow) on the way up.  So a
+process that Windows declines to bring to the foreground -- started from a script
+or a launcher, a second instance, or you clicked elsewhere while it loaded -- ends
+up holding its own thread's focus, never receives a WM_KILLFOCUS (nothing in that
+thread ever took the focus away), and reports itself active for the rest of its
+life.  INS_UpdateGrabs then re-asserts SetCapture + ClipCursor +
+SetCursorPos(centre) every frame off that stuck flag.  That is the reported "my
+mouse controls the game when it is not the active window", and note that it needs
+no RIDEV_INPUTSINK -- raw input here is registered with dwFlags 0 and a NULL
+hwndTarget, so it is not the culprit.
+
+Adding WM_ACTIVATE or WM_ACTIVATEAPP does NOT fix it: neither fires for a
+background SetFocus either.  They would make alt-tab prompter, not more correct.
+The only reliable thing is to ask rather than wait to be told, so this polls once
+per rendered frame immediately before the grab that consumes the answer.  One
+GetForegroundWindow is a user-mode read of window-manager state and is far cheaper
+than the SetCursorPos it prevents.
+
+Deliberately inert in MS_FULLDIB.  Taking activeapp down there runs
+ChangeDisplaySettings(NULL, 0) in GLAppActivate above, so one transient
+disagreement would drop the user out of their exclusive video mode -- and
+exclusive fullscreen gets trustworthy focus messages anyway, because losing it
+really does move the focus.  The bug being fixed is a windowed/borderless one.
+
+Bidirectional on purpose.  Once the flag has been forced down, the WM_SETFOCUS
+that would raise it again may never arrive, because from the thread's point of
+view focus never left.  The same poll therefore has to raise it when we do become
+foreground, or the window would be permanently deaf after the first correction.
+*/
+static void VID_ReconcileActiveApp (void)
+{
+	extern cvar_t in_focusgrab;
+	HWND fg, self;
+	qboolean foreground;
+
+	if (!in_focusgrab.ival)
+		return;				//pre-268 behaviour: messages only
+	if (!mainwindow || vid_initializing)
+		return;
+	if (modestate == MS_FULLDIB)
+		return;				//see above
+
+	//With sys_parentwindow set, mainwindow is a WS_CHILDWINDOW and can never itself
+	//BE the foreground window; compare against the top-level window it lives inside
+	//or an embedded session would never grab at all.
+	self = GetAncestor(mainwindow, GA_ROOT);
+	if (!self)
+		self = mainwindow;
+
+	//A NULL foreground is the secure desktop (UAC prompt, lock screen,
+	//ctrl+alt+del).  Reading that as "not us" is right; it only means the grab is
+	//released and retaken around every elevation prompt.
+	fg = GetForegroundWindow();
+	foreground = (fg == self);
+
+	if (foreground == (vid.activeapp?true:false))
+		return;
+
+	//FTESurf Patch 268: say so, once per transition.  The reported bug could not be
+	//reproduced from a script -- a game launched behind another window never gets a
+	//WM_SETFOCUS in the first place, so it never latches active and never grabs, on
+	//patched and unpatched builds alike.  This line is what turns "I moved over the
+	//window and the camera moved" into evidence: if it appears in the log, the
+	//message path had the wrong answer and the poll corrected it.
+	//Con_Printf, not Con_DPrintf, and it is not noise: on a NORMAL alt-tab the focus
+	//messages arrive and agree with the foreground, so this poll finds nothing to do
+	//and stays silent.  A line here means the messages were WRONG and the grab was
+	//about to be left in the wrong state -- i.e. it prints exactly when the bug would
+	//have bitten.  Capped in case a future change ever makes the two ping-pong.
+	//FTESurf Patch 846: to the log file only. It was not rare on the owner's desktop ("I get
+	//it too much"), and the harnesses that count these lines read the log, not the screen.
+	{
+		static int moaned = 0;
+		if (moaned++ < 20)
+			Con_Log(va("[focus] window is %s but the focus messages said %s -- correcting (in_focusgrab 0 to disable)\n",
+						foreground?"foreground":"NOT foreground",
+						vid.activeapp?"active":"inactive"));
+	}
+
+	if (GLAppActivate(foreground, Minimized))
+		ClearAllStates();	//else a key held as the foreground went away stays latched
+}
+
 #ifndef TWF_WANTPALM
 typedef struct _TOUCHINPUT {
   LONG      x;
@@ -2812,7 +3008,14 @@ static void Win_Touch_Event(int points, HTOUCHINPUT ti)
 {
 	float sz;
 	int i;
-	TOUCHINPUT *inputs = malloc(points * sizeof(*inputs)), *input;
+	TOUCHINPUT *inputs, *input;
+	int allowed = INS_TouchAllowed();
+	if (!allowed)
+	{	//FTESurf Patch 1576: touch is off with the touchpad
+		pCloseTouchInputHandle(ti);
+		return;
+	}
+	inputs = malloc(points * sizeof(*inputs));
 	if (inputs)
 	{
 		if (pGetTouchInputInfo(ti, points, inputs, sizeof(*inputs)))
@@ -2828,7 +3031,8 @@ static void Win_Touch_Event(int points, HTOUCHINPUT ti)
 				//the web seems to imply that the ids should be low values, <16 or so. hurrah.
 
 				//movement *then* buttons. this should ensure that the cursor is positioned correctly.
-				IN_MouseMove(id, true, input->x/100.0f, input->y/100.0f, 0, sz);
+				if (allowed > 1)	//FTESurf Patch 2289: taps only while a present mouse has moved (INS_TouchAllowed)
+					IN_MouseMove(id, true, input->x/100.0f, input->y/100.0f, 0, sz);
 
 				if (input->dwFlags & TOUCHEVENTF_DOWN)
 					IN_KeyEvent(id, true, K_MOUSE1, 0);
@@ -2843,6 +3047,7 @@ static void Win_Touch_Event(int points, HTOUCHINPUT ti)
 }
 
 #ifdef WTHREAD
+static char copydata_own;	//FTESurf Patch 2289: MainThreadWndProc's ctx for a WM_COPYDATA carrying FS_COPYDATA_OWN
 //runs on the main/render thread, forwarded from the worker thread.
 //these events are the ones that would cause race conditions, but need to be able to cope with a little bit of a delay (and shouldn't need to trigger other window messages, as that would cause other races).
 void MainThreadWndProc(void *ctx, void *data, size_t msg, size_t ex)
@@ -2850,6 +3055,10 @@ void MainThreadWndProc(void *ctx, void *data, size_t msg, size_t ex)
 	switch(msg)
 	{
 	case WM_COPYDATA:
+		if (ctx != &copydata_own)
+			in_extcommands++;	//FTESurf Patch 1576: another program's request is a lapse; Patch 2289: not the game's own handoff
+		else
+			IN_Journal_Note("own file or URL handoff from a second instance");	//FTESurf Patch 2289: on record ('#'), not a lapse
 		Host_RunFile(data, ex, NULL);
 		Z_Free(data);
 		break;
@@ -2879,6 +3088,52 @@ void MainThreadWndProc(void *ctx, void *data, size_t msg, size_t ex)
 }
 #endif
 
+//FTESurf Patch 766: while active, a GL window exactly covering its monitor gets no frames
+//through Desktop Duplication or Graphics Capture on NVIDIA (OBS display capture is black);
+//one row taller, 181 of 181. The row goes past an edge with no monitor beyond it.
+static void VID_BorderlessOverhang(HWND hWnd, WINDOWPOS *wp)
+{
+	extern cvar_t vid_borderless_capture;
+	MONITORINFO mi;
+	RECT r, edge;
+	int side;
+
+	if (!borderless_overhang || modestate != MS_FULLWINDOW || !vid_borderless_capture.ival || (wp->flags & SWP_NOSIZE))
+		return;
+	GetWindowRect(hWnd, &r);
+	if (!(wp->flags & SWP_NOMOVE))
+	{
+		r.left = wp->x;
+		r.top = wp->y;
+	}
+	r.right = r.left + wp->cx;
+	r.bottom = r.top + wp->cy;
+	mi.cbSize = sizeof(mi);
+	if (!GetMonitorInfo(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mi) || !EqualRect(&r, &mi.rcMonitor))
+		return;
+
+	for (side = 0; side < 4; side++)
+	{	//bottom, right, top, left
+		edge = r;
+		switch(side)
+		{
+		case 0:	edge.top = r.bottom;	edge.bottom = r.bottom+1;	break;
+		case 1:	edge.left = r.right;	edge.right = r.right+1;		break;
+		case 2:	edge.bottom = r.top;	edge.top = r.top-1;			break;
+		case 3:	edge.right = r.left;	edge.left = r.left-1;		break;
+		}
+		if (!MonitorFromRect(&edge, MONITOR_DEFAULTTONULL))
+			break;
+	}
+	if (side == 4)
+		side = 0;	//monitors on every side: one row shows on the one below
+	wp->x = r.left - (side == 3);
+	wp->y = r.top - (side == 2);
+	wp->cx = r.right - r.left + (side == 1 || side == 3);
+	wp->cy = r.bottom - r.top + (side == 0 || side == 2);
+	wp->flags &= ~SWP_NOMOVE;
+}
+
 /* main window procedure
 due to moving the main window over to a different thread, we gain access to input timestamps (as well as video refreshes when dragging etc)
 however, we have to tread carefully. the main/render thread will be running the whole time, and may trigger messages that we need to respond to _now_.
@@ -2905,8 +3160,13 @@ static LONG WINAPI GLMainWndProc (
 			{
 				COPYDATASTRUCT *cds = (COPYDATASTRUCT*)lParam;
 #ifdef WTHREAD
-				COM_AddWork(WG_MAIN, MainThreadWndProc, NULL, memcpy(Z_Malloc(cds->cbData), cds->lpData, cds->cbData), uMsg, cds->cbData);
+				COM_AddWork(WG_MAIN, MainThreadWndProc, (cds->dwData == FS_COPYDATA_OWN) ? &copydata_own : NULL,
+					memcpy(Z_Malloc(cds->cbData), cds->lpData, cds->cbData), uMsg, cds->cbData);
 #else
+				if (cds->dwData != FS_COPYDATA_OWN)
+					in_extcommands++;	//FTESurf Patch 2289: as MainThreadWndProc
+				else
+					IN_Journal_Note("own file or URL handoff from a second instance");
 				Host_RunFile(cds->lpData, cds->cbData, NULL);
 #endif
 				lRet = 1;
@@ -2919,8 +3179,30 @@ static LONG WINAPI GLMainWndProc (
 			GLAppActivate(FALSE, Minimized);//FIXME: thread
 			ClearAllStates ();	//FIXME: thread
 #endif
-			if (modestate != MS_WINDOWED)
-				ShowWindow(mainwindow, SW_SHOWMINNOACTIVE);
+			/*
+			FTESurf Patch 268: which modes owe the desktop anything on focus loss.
+
+			Only MS_FULLDIB has actually taken something -- it called
+			ChangeDisplaySettings and is holding the display in a mode nothing else
+			asked for, so it has to get out of the way.  MS_FULLWINDOW is just a
+			borderless window; minimizing it is a choice, not an obligation, and it
+			is the reason alt-tabbing out of borderless yanks the window down.
+
+			vid_minonfocusloss 1 keeps that behaviour because it is what every build
+			up to here did; 2 restricts it to the mode that genuinely needs it.
+			Patch 2317 made 2 the default (players read the minimize as "borderless
+			does not work") and migrates a saved 1 once (cl_migratefocusdefault).
+			*/
+			{
+				extern cvar_t vid_minonfocusloss;
+				if (vid_minonfocusloss.ival >= 2)
+				{
+					if (modestate == MS_FULLDIB)
+						ShowWindow(mainwindow, SW_SHOWMINNOACTIVE);
+				}
+				else if (vid_minonfocusloss.ival && modestate != MS_WINDOWED)
+					ShowWindow(mainwindow, SW_SHOWMINNOACTIVE);
+			}
 			break;
 		case WM_SETFOCUS:
 #ifdef WTHREAD
@@ -2975,6 +3257,15 @@ static LONG WINAPI GLMainWndProc (
 			break;
 
 		case WM_MOUSEACTIVATE:
+			//FTESurf Patch 1410: the click this eats presses no game key. Not when embedded: a child
+			//is never the active window, so it is sent this on every click.
+			if (!sys_parentwindow) switch (HIWORD(lParam))
+			{
+			case WM_LBUTTONDOWN: case WM_NCLBUTTONDOWN: INS_MouseActivateClick(1); break;
+			case WM_RBUTTONDOWN: case WM_NCRBUTTONDOWN: INS_MouseActivateClick(2); break;
+			case WM_MBUTTONDOWN: case WM_NCMBUTTONDOWN: INS_MouseActivateClick(4); break;
+			case WM_XBUTTONDOWN: case WM_NCXBUTTONDOWN: INS_MouseActivateClick(8|16); break;	//which X is not said
+			}
 			lRet = MA_ACTIVATEANDEAT;
 			break;
 
@@ -3034,8 +3325,9 @@ static LONG WINAPI GLMainWndProc (
 		// Its delta is either positive or neg, and we generate the proper
 		// Event.
 		case WM_MOUSEWHEEL:
-			if (!vid_initializing)
+			if (!vid_initializing && INS_LegacyWheel())	//FTESurf Patch 2289: not the raw path's copy
 			{
+				INS_PointerSource(1);	//FTESurf Patch 1576: counted, never dropped (Patch 2289)
 				if ((short) HIWORD(wParam&0xffffffff) > 0)
 				{
 					IN_KeyEvent(0, true, K_MWHEELUP, 0);
@@ -3049,6 +3341,9 @@ static LONG WINAPI GLMainWndProc (
 			}
 			break;
 
+		case WM_USER_RAWKBD:
+			return lParam || wParam > RAWKBD_RESUME ? 1 : INS_RawInput_KeyboardControl((rawkbdop_t)wParam);
+
 		case WM_INPUT:
 			// raw input handling
 			if (!vid_initializing)
@@ -3057,7 +3352,13 @@ static LONG WINAPI GLMainWndProc (
 				lRet = 0;
 			}
 			break;
+		case WM_INPUT_DEVICE_CHANGE:	//FTESurf Patch 2289: a raw input device arrived or left
+			if (!vid_initializing)
+				INS_RawInput_DeviceChange(wParam, (HANDLE)lParam);
+			lRet = 0;
+			break;
 		case WM_DEVICECHANGE:
+			INS_RawInput_DevicesChanged();	//FTESurf Patch 2289: before the main thread hears of it
 			COM_AddWork(WG_MAIN, INS_DeviceChanged, NULL, NULL, uMsg, 0);
 			lRet = TRUE;
 			break;
@@ -3094,6 +3395,13 @@ static LONG WINAPI GLMainWndProc (
 				mmi->ptMinTrackSize.y = 200 + ((windowrect.bottom - windowrect.top) - (clientrect.bottom - clientrect.top));
 			}
 			return 0;
+		case WM_WINDOWPOSCHANGING:
+			VID_BorderlessOverhang(hWnd, (WINDOWPOS*)lParam);
+			if (WinNT)
+				lRet = DefWindowProcW (hWnd, uMsg, wParam, lParam);
+			else
+				lRet = DefWindowProcA (hWnd, uMsg, wParam, lParam);
+			break;
 		case WM_SIZE:
 			vid.isminimized  = (wParam==SIZE_MINIMIZED);
 			if (!vid_initializing)
@@ -3346,10 +3654,25 @@ qboolean Win32VID_Init (rendererstate_t *info, unsigned char *palette, int mode)
 	return true;
 }
 
+#if defined(USE_WGL) || defined(VKQUAKE)	//FTESurf Patch 2657: Vulkan too
+/*FTESurf Patch 1914: r_latewarp's read just before the swap: raw mouse reports only (WM_INPUT -> INS_RawInput_Read ->
+  in_generic.c's ring, drained by IN_Commands next frame). Nothing else is taken off the queue: Sys_SendKeyEvents keeps
+  every other message for the frame start. Without raw input (in_rawinput 0) the cursor is polled in INS_Move and the
+  warp sees nothing new. Untested on Windows as of the patch: built, not run.*/
+extern void (*latewarp_pumpinput)(void);
+static void GLVID_LateWarpPump(void)
+{
+	MSG msg;
+	while (PeekMessage(&msg, NULL, WM_INPUT, WM_INPUT, PM_REMOVE))
+		DispatchMessage(&msg);
+}
+#endif
 #ifdef USE_WGL
 qboolean GLVID_Init (rendererstate_t *info, unsigned char *palette)
 {
-	return Win32VID_Init(info, palette, MODE_WGL);
+	qboolean ok = Win32VID_Init(info, palette, MODE_WGL);
+	latewarp_pumpinput = ok ? GLVID_LateWarpPump : NULL;
+	return ok;
 }
 #endif	//USE_WGL
 
@@ -3433,7 +3756,9 @@ rendererinfo_t eglrendererinfo =
 #ifdef VKQUAKE
 static qboolean VKVID_Init (rendererstate_t *info, unsigned char *palette)
 {
-	return Win32VID_Init(info, palette, MODE_VULKAN);
+	qboolean ok = Win32VID_Init(info, palette, MODE_VULKAN);
+	latewarp_pumpinput = ok ? GLVID_LateWarpPump : NULL;	//FTESurf Patch 2657 (GLVID_Shutdown clears it)
+	return ok;
 }
 
 rendererinfo_t vkrendererinfo =

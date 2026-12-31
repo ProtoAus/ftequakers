@@ -73,6 +73,7 @@ typedef struct laggedpacket_s
 	double time;
 	struct laggedpacket_s *next;
 	int length;
+	unsigned short port;	//FTESurf P2071: the source port; the client's port moves only once the netchan accepts it
 	unsigned char data[MAX_QWMSGLEN+10];
 } laggedpacket_t;
 
@@ -140,6 +141,7 @@ typedef struct server_s
 	char		modelname[MAX_QPATH];		// maps/<name>.bsp, for model_precache[0]
 
 	world_t world;
+	qboolean linkeddoors;	// fixed at spawn
 
 	union {
 #ifdef Q2SERVER
@@ -456,12 +458,44 @@ enum serverprotocols_e
 	//note, nq is nq+
 };
 
+#define SV_PMPIN_COUNT 74	//FTESurf Patch 346: entries in sv_pmpin_names (sv_user.c)
+#define SV_PMPIN_WALKKEY 73	//Patch 3045: "walkkeyspeed", the last one; written for the new ahop alone, 0 where it is missing
+#define SV_PMPIN_COUNT_PRE882 70	//Patch 882: the names a pin below mover 10 publishes (SV_PMPinNeed)
+#define SV_PMPIN_FIXRAMPBUGS 63	//Patch 492: "fixrampbugs" in that table; SV_PMPinFill checks the name
+#define SV_PMPIN_FIXSLOPES 61	//Patch 1709: "fixslopes"; SV_PMSrcVer checks the name
+
+#include "sv_held_coverage.h"
+
+// P1129: working provenance only. Never a network/entity/save/record field.
+typedef struct
+{
+	int player, attempt;
+	float bad;
+	int userid, spawncount;
+	float value; // raw property value, or the exact selected absolute cache value
+} sv_bankgravity_source_t;
+
 typedef struct client_s
 {
 	client_conn_state_t	state;
 
 	unsigned int	prespawn_stage;
 	unsigned int	prespawn_idx;
+	qboolean		spawnfinished;		//qw's 'spawn' command finished, so 'begin' can start them.
+	int				spawnfinishedcount;	//svs.spawncount when it did.
+	qboolean		qcadmit_warned;		//FTESurf P2080: SV_ClientQCAdmit reported an over-length message (once per connection)
+	unsigned int	readcycle, readcyclepackets;	//FTESurf P2080: packets handled in SV_ReadPacket's current read cycle
+	qboolean		readcyclereliable;	//FTESurf P2080: ...and whether one past the cap was let through for its reliable
+	qboolean		qcacct_open;		//FTESurf P2080 D2: SV_QCAcct* (sv_user.c), kept on the controller: started,
+	double			qcacct_time, qcacct_told;	//...last decay, last skip report,
+	double			qcacct_bytes, qcacct_temps, qcacct_ms, qcacct_skips;	//...and what its QC messages owe
+	double			qcacct_steps;		//...and the join steps let through while it owed too much (SV_QCAcctJoinStep)
+	qboolean		resendall_done;		//FTESurf P2036: SV_ResendAllDue (sv_user.c): a -1 ack was handled since the netchan
+	int				resendall_seq, resendall_unrel;	//...was at these outgoing sequences
+	int				signonmsgsize;	//FTESurf Patch 2786: netchan.message.maxsize outside the sign-on; 0 while it is that
+	qboolean		cmdecho_open;		//FTESurf P1998: developer echo of its commands (sv_user.c SV_CommandEcho)
+	double			cmdecho_tokens, cmdecho_time;
+	unsigned int	cmdecho_held;
 	unsigned int	prespawn_idx2;
 	qboolean		prespawn_allow_modellist;
 	qboolean		prespawn_allow_soundlist;
@@ -488,10 +522,16 @@ typedef struct client_s
 	usercmd_t		lastcmd;			// for filling in big drops and partial predictions
 	double			localtime;			// of last message
 	qboolean jump_held;
+	pmsourcestate_t	pmsrc;	//FTESurf: the Source movement's cross-command state (duck, tick carry)
+	held_coverage_t held_coverage; /* Inactive until an admitted recording bind. */
+	quint64_t anglecause_op;
+	int anglecause_map;
+	struct { quint64_t op; unsigned int seq; char nonce[33]; } anglecause_pend[4];	// P1865: delta ops (and the nonce their row went to) awaiting the client's ack
 	unsigned int	lockanglesseq;		//mod is spamming angle changes, don't do relative changes. outgoing sequence. v_angles isn't really known until netchan.incoming_acknowledged>=lockangles
 
 	float			maxspeed;			// localized maxspeed
 	float			entgravity;			// localized ent gravity
+	sv_bankgravity_source_t gravitybank_property, gravitybank_cached;
 
 	int viewent;		//fake the entity positioning.
 	int clientcamera;	//cache for dp_sv_clientcamera.
@@ -581,6 +621,7 @@ typedef struct client_s
 #endif
 	} frameunion;
 	packet_entities_t sentents;
+	unsigned int	*sentserial;			//FTESurf Patch 2775: which state sentents.entities[i] is; see SVFTE_EmitPacketEntities
 	unsigned int	*pendingdeltabits;
 	quint64_t		*pendingcsqcbits;
 	unsigned int	nextdeltaindex;			//splurged round-robin to deal with overflows
@@ -634,6 +675,13 @@ typedef struct client_s
 
 	vfsfile_t		*upload;
 	char			uploadfn[MAX_QPATH];
+	int				uploadgot;	//FTESurf Patch 418: bytes taken, against sv_uploadmax
+	char			uploadnext[MAX_QPATH];	//...and where the NEXT one goes, if two were asked for
+	double			uploadat;	//...and when we asked (or last took a chunk), so an unanswered request expires
+	qboolean		uploadrec;	//...and whether this one is run evidence rather than a screenshot
+	qboolean		uploadwant;	//...and whether we have an outstanding request: one chunk per ask, no more
+	char			uploadnonce[36];	//...and which run it belongs to, so a late answer cannot be the next run's file
+	int				uploadseq;	//...and the packet the last chunk came in, because one request takes one chunk
 	netadr_t		snap_from;
 	qboolean		remote_snap;
 
@@ -698,6 +746,7 @@ typedef struct client_s
 //speed cheat testing
 #define NEWSPEEDCHEATPROT
 	float msecs;
+	float msecs_spare;	//FTESurf P2315: move time the 500 ms cap clipped off at an arrival gap (up to 500), spent when a command finds the bank short
 #ifndef NEWSPEEDCHEATPROT
 	int msec_cheating;
 	float last_check;
@@ -747,6 +796,46 @@ typedef struct client_s
 	int hideentity;
 	qboolean hideplayers;
 #endif
+
+	/*FTESurf Patch 325: mover ticks run for this client since the map loaded.
+
+	  APPENDED, not inserted: this struct is compiled by the hl2 plugin through
+	  quakedef.h, and engine and plugin demonstrably reach a player out of step on
+	  this project, so nothing above may shift.
+
+	  A DOUBLE, deliberately, and the reason is the publish and not the counter.
+	  QC floats are 32-bit, so a value handed to QC is exact only to 2^24 ticks --
+	  69.9 h at pm_ticrate 0.015, 46.6 h at the 0.010 a bhop map uses.  Keeping the
+	  accumulator itself in double means the engine side can never be the limit
+	  (2^53 ticks is millions of years), and RESETTING IT PER MAP rather than per
+	  connection means the published float never approaches its ceiling either:
+	  client_t is memset at CONNECT, not at map change, so a counter left to run
+	  for the life of a connection would cross every map a lobby cycles through.
+	  Above 2^24 the failure is not a frozen counter but a QUANTISING one -- it
+	  would step 0,2,4 and bias every run by a tick or so, silently, which is
+	  strictly worse than stopping.  Hence the per-map reset in SV_SpawnServer. */
+	double			movetickcount;
+	qboolean		cs16_postran;	// This command group already ran PostThink at native step boundaries.
+
+	/* FTESurf Patch 346: what the mover was handed on this client's last move, for
+	   the recorder (see SV_PMPinFill in sv_user.c).  pmepoch is 0 until the first
+	   Source move and then bumps whenever pmpin changes -- QC reads a nonzero
+	   epoch as "this engine publishes the pin", which a client cannot forge. */
+	float			pmpin[SV_PMPIN_COUNT];
+	unsigned int	pmepoch;
+	unsigned int	physcrc;		//24-bit digest of the last move's physent list
+	unsigned int	portalx;		//linked-portal crossings, cumulative; reset per map
+	vec3_t			portalorg, portalvel;	//post-move state of the last crossing move
+	int				momlimit, momslide;	//FTESurf Patch 882: the last move's, sent as stats for prediction
+	float			momcool;
+	//FTESurf Patch 1383: the pm_noclipspeed this client was last told (SV_ClientNoclipSpeed), for
+	//which server spawn and serverinfo value; 0 = it believes the serverinfo one.
+	float			ncspeed_told, ncspeed_global;
+	int				ncspeed_spawn;
+	//FTESurf Patch 1939: replies withheld since connect, for cmd rate: by the rate limit, or merged
+	//because more than one of the client's packets arrived before the server's send pass.
+	unsigned int	chokedrate, chokedmerged;
+	qboolean		phasebin;	//FTESurf Patch 1942: reads svcfte_sourcephase (userinfo *phasebin)
 } client_t;
 
 #if defined(NQPROT) || defined(Q2SERVER) || defined(Q3SERVER)
@@ -1083,6 +1172,57 @@ typedef enum multicast_e
 
 //============================================================================
 
+/*
+FTESurf Patch 273 -- SPLITTING THE `Server` BUCKET, BECAUSE IT IS 37% OF THE FRAME
+AND NOBODY COULD SEE IT.
+
+r_speeds' `Server` row is one number wrapped around the whole of SV_Frame
+(cl_main.c:7457/7592/7663).  On surf_tensor2 it reads 1790us/frame against 37.9us
+on surf_tensor -- a 47x gap between two Source maps on the same listen server with
+one player -- and one number cannot say which half of SV_Frame owns it.
+
+Ruled out before writing this, so the instrument does not re-litigate them: it is
+not live edict count (tensor2 runs `entities 28 (brush 17)`, props 12), and it is
+not a free-running tick (sv_mintic/sv_maxtic are pinned to 0.015 in default.fmf,
+so physics is 66.67Hz even at 1000fps -- which ALSO means most SV_Frame calls do
+no tick at all and the average smears a rare expensive tick over many cheap
+frames.  `ticks` is here to measure exactly that smear).
+
+Accumulated in nanosecond-ish doubles rather than sampled, because the per-frame
+figure is noise and the question is the ratio.  `sv_perfdump` prints and clears.
+Zero cost when never dumped: two Sys_DoubleTime calls per tick, not per frame.
+*/
+typedef struct
+{
+	double	startframe;		//the QC's StartFrame chain (SV_ProgStartFrame)
+	double	physics;		//World_Physics_Frame -- entity movement and collision
+	double	send;			//SV_SendClientMessages -- snapshot build + PVS
+	unsigned int ticks;		//physics ticks actually run
+	unsigned int frames;	//SV_Frame calls (ticks/frames = how often a tick fires)
+	double	late, latemax;	//FTESurf Patch 2771: how long after it was due a tick ran (with players), the worst
+	double	busy, busymax;	//from the wake (its packets are read there) to the end of SV_Frame, the worst
+	double	worst[6];		//that worst wake: packets at the wake, before the reads, reads, ticks, sending, the rest
+	unsigned int worstpackets;
+	unsigned int lateticks, late2, busy8;	//ticks counted in late; of them over 2 ms; wakes over 8 ms
+} sv_perf_t;
+extern sv_perf_t sv_perf;
+/*FTESurf Patch 2772: a walk over every entity is one cache miss after another (12 KB of fields each, the edict itself
+elsewhere); asking for the next ones early lets them overlap. t: the edict 8 ahead; f: field lines 4 ahead.*/
+#if defined(__GNUC__) && !defined(NOPREFETCH)
+#define ED_PREFETCH_EDICT(pf, i, n) do { if ((i)+8 < (n)) __builtin_prefetch(EDICT_NUM_PB(pf, (i)+8)); } while(0)
+#define ED_PREFETCH_FIELD(p) __builtin_prefetch(&(p))
+#else
+#define ED_PREFETCH_EDICT(pf, i, n) do { } while(0)
+#define ED_PREFETCH_FIELD(p) do { } while(0)
+#endif
+extern double net_waketime;	//when the last wait for packets ended (net_wins.c)
+#ifdef SERVERONLY
+extern	cvar_t	sv_showwakes;
+typedef struct {double secs; char name[24];} sv_slowcmd_t;	//FTESurf Patch 2783: the packet's slowest command, while sv_showwakes is on
+extern	sv_slowcmd_t sv_slowcmd;
+#endif
+#define SV_PERF(acc, call) do { double t_ = Sys_DoubleTime(); call; (acc) += Sys_DoubleTime() - t_; } while(0)
+
 extern	cvar_t	sv_mintic, sv_maxtic, sv_limittics;
 extern	cvar_t	sv_maxspeed;
 extern	cvar_t	sv_antilag;
@@ -1125,6 +1265,9 @@ const char *SV_CheckRejectConnection(netadr_t *adr, const char *uinfo, unsigned 
 //sv_ccmds.c
 //
 char *SV_BannedReason (netadr_t *a);
+qboolean SV_LogOutsideAllowed(netadr_t *from);	//FTESurf P1998
+const char *SV_OutsideText(const char *in, char *out, size_t outsize);	//FTESurf P1998
+qboolean SV_DevPrints(void);	//FTESurf P1998
 void SV_EvaluatePenalties(client_t *cl);
 void SV_AutoAddPenalty (client_t *cl, unsigned int banflag, int duration, char *reason);
 void SV_AutoBanSender (int duration, char *reason);	//bans net_from
@@ -1161,8 +1304,12 @@ NORETURN void VARGS SV_Error (const char *error, ...) LIKEPRINTF(1);
 void SV_Shutdown (void);
 float SV_Frame (void);
 void SV_ReadPacket(void);
+qboolean SV_PauseReads(void);	//FTESurf P2080: the server's sockets stop being read for this pass (sv_main.c)
 void SV_FinalMessage (char *message);
 void SV_DropClient (client_t *drop);
+void SV_UploadCancel (client_t *cl);	//FTESurf Patch 418: close, delete the partial, clear the destination
+qboolean SV_UploadStale (client_t *cl);	//...has the client stopped answering?
+void SV_UploadAsk (client_t *cl);	//...ask for the armed file, naming the run and the kind
 void SV_DropClient_ByAddress (netadr_t *addr);
 struct quakeparms_s;
 void SV_Init (struct quakeparms_s *parms);
@@ -1283,6 +1430,7 @@ void MSV_OpenUserDatabase(void);
 // sv_init.c
 //
 void SV_SpawnServer (const char *server, const char *startspot, qboolean noents, qboolean usecinematic, int playerslots);
+vfsfile_t *SV_CSQCPack_Open(void);	//FTESurf Patch 2787
 void SV_UnspawnServer (void);
 void SV_FlushSignon (qboolean force);
 void SV_UpdateMaxPlayers(int newmax);
@@ -1315,6 +1463,9 @@ void SV_QCStatPtr(int type, void *ptr, int statnum);
 void SV_ClearQCStats(void);
 
 void SV_SendClientMessages (void);
+#ifdef NEWSPEEDCHEATPROT
+void SV_CreditMoveTime (void);	// P2312: in SV_ReadPacket and before SV_ReadPackets
+#endif
 
 void SV_SendLightstyle(client_t *cl, sizebuf_t *forcemsg, int style, qboolean initial);
 void VARGS SV_Multicast (vec3_t origin, multicast_t to);
@@ -1342,6 +1493,7 @@ void VARGS SV_BroadcastTPrintf (int level, translation_t fmt, ...);
 void VARGS SV_BroadcastCommand (const char *fmt, ...) LIKEPRINTF(1);
 void SV_SendMessagesToAll (void);
 void SV_FindModelNumbers (void);
+void SV_AngleCauseAck(client_t *client, const usercmd_t *cmd);	// P1865
 void SV_SendFixAngle(client_t *client, sizebuf_t *msg, int fixtype, qboolean roll);
 
 void SV_BroadcastUserinfoChange(client_t *about, qboolean isbasic, const char *key, const char *newval);
@@ -1378,6 +1530,7 @@ void VoteFlushAll(void);
 void SV_SetUpClientEdict (client_t *cl, edict_t *ent);
 void SV_UpdateToReliableMessages (void);
 void SV_FlushBroadcasts (void);
+qboolean SV_TourneyTrackOnly(client_t *client);
 qboolean SV_CanTrack(client_t *client, int entity);
 
 #ifdef HAVE_LEGACY
@@ -1391,8 +1544,61 @@ void SV_New_f (void);
 
 void SV_PreRunCmd(void);
 void SV_RunCmd (usercmd_t *ucmd, qboolean recurse);
+void SV_SetQWClientMoveVars(client_t *client);
+float SV_ClientCurGravity(client_t *client);	//FTESurf Patch 1211
+void SV_ClientGravityRefresh(client_t *client);	//FTESurf Patch 1211: before each move
 void SV_PostRunCmd(void);
+void SV_HeldFrameBoundary(held_boundary_t boundary);
+void SV_HeldEffectAll(void);
 void SV_RunCmdCleanup(void);
+void SV_BankGravityClear(void);
+void SV_BankGravityBind(edict_t *body, int player, int attempt, float bad);
+void SV_BankGravitySelect(client_t *client);
+void SV_TASRewindClear(void);
+float SV_TASRewind(edict_t *e, unsigned int slot, unsigned int token, unsigned int op);
+void SV_TASInput(edict_t *e, unsigned int slot, unsigned int token, unsigned int field, vec3_t out);
+float SV_TASTape(edict_t *e, unsigned int op, float a, float b, const vec3_t moves, const vec3_t angles, float buttons);
+int SV_TASRollout(edict_t *e, float *in, int n, float *out, const float *aim, float aimgain, const float *aimn, float aimlead);
+int SV_TASRolloutBatch(edict_t *e, float *in, int n, float *out, int count, float *params, float aimgain, const float *aimn);	//FTESurf Patch 1467
+void AddAllLinksToPmoveLocal (world_t *w, wedict_t *player, const vec3_t mins, const vec3_t maxs);	//FTESurf Patch 1467	//FTESurf Patch 1443 (P1449: FOLLOW/PITCHV/AIM rows are written back; P1466: WALLBIT rows too, the bit cleared)
+qboolean SV_ContactPortalsAllowed(wedict_t *player);	//FTESurf P1929: portal gun portals, sv_user.c
+qboolean SV_ContactGateSet(wedict_t *ent, wedict_t *player);
+qboolean SV_ContactShareSet(wedict_t *owner, wedict_t *guest, qboolean on);
+wedict_t *SV_ContactShareOwner(wedict_t *guest);
+wedict_t *SV_ContactMoverOwner(wedict_t *player);
+int SV_ContactMoverOwners(wedict_t *player, wedict_t *owners[2]);	//FTESurf P2466
+qboolean SV_IsContactGate(world_t *w, wedict_t *ent);
+qboolean SV_ContactGateOwned(wedict_t *gate, wedict_t *player);
+#define SV_MAX_CONTACT_GATES 32
+wedict_t *SV_ContactGateAt(unsigned int slot, wedict_t *player);
+void SV_ContactGateFreed(unsigned int num);
+void SV_FS_ResetFieldCaches(void);	//FTESurf P139: drop the board/ramp evalc_t caches; MUST run on every progs load
+//FTESurf Patch 346: the pin -- one name table, one fill order, one text form.
+extern const char *sv_pmpin_names[SV_PMPIN_COUNT];
+int SV_PMSrcVer(const float *pin);
+int SV_SourceVersion(void);	// map-selected Source mover, including 18/19 on maps without linked doors
+void SV_SelectPortalMover(const char *entities);
+void SV_MoverTrialBegin(void);	//Patch 3042
+qboolean SV_MoverTrialOn(void);
+int SV_PMPinNeed(const float *pin);
+int SV_PMPinNames(const float *pin);	//Patch 3045: how many of the names this number's recordings carry
+int SV_PMPinNamesBelow(const char *text, int below);
+size_t SV_PMPinText(const float *v, char *out, size_t outsz);
+size_t SV_PMStateText(const pmsourcestate_t *st, char *out, size_t outsz);
+size_t SV_PMStateTextForModel(const pmsourcestate_t *st, int model, char *out, size_t outsz);
+qboolean SV_PMStateParseForModel(const char *text, int model, pmsourcestate_t *st);
+qboolean SV_PMTextChunk(const char *text, int idx, char *out, size_t outsz);
+int SV_PMPinParse(const char *text, float *v);
+void SV_PMPinApply(const float *v);
+void SV_PMPinFill(float *v);
+qboolean SV_PMStateParse(const char *text, pmsourcestate_t *st);
+#include "sv_pm_snapshot.h" /* P1827: complete ordinary-save native state */
+qboolean SV_PMStateHasLand(const char *text);	//Patch 882
+qboolean SV_PMStateHasWater(const char *text);	//Patch 916
+unsigned int SV_PhysentDigest(void);
+/* Loaded main SSQC bytes, exact VM/single-module only; unavailable is not zero. */
+int SV_HeldProgsFingerprint(unsigned char digest[32]);
+uint64_t SV_HeldProgsEpoch(void);
 
 void SV_SendClientPrespawnInfo(client_t *client);
 void SV_ClientProtocolExtensionsChanged(client_t *client);
@@ -1434,7 +1640,13 @@ void SV_GibFilterInit(void);
 void SV_GibFilterPurge(void);
 void SV_CleanupEnts(void);
 void SV_ProcessSendFlags(client_t *c);
+void SV_SendFlagsStale(void);
+void SV_SnapshotPass(qboolean inpass);	//FTESurf Patch 2772
 
+// Entry/header admission, not a maximum variable-length entity payload.
+#define SV_REPLACEMENT_ENTITY_ADMISSION 52
+int SV_ReplacementEntityReserve(client_t *client);
+void SV_RequeueFrame(client_t *client, client_frame_t *frame);
 void SV_AckEntityFrame(client_t *cl, int framenum);
 void SV_ReplaceEntityFrame(client_t *cl, int framenum);
 
@@ -1692,7 +1904,7 @@ void SV_CheckTimer(void);
 
 void SV_LogPlayer(client_t *cl, char *msg);
 
-extern vec3_t pmove_mins, pmove_maxs;	//abs min/max extents
+extern vec3_t pmove_mins, pmove_maxs;	//abs min/max extents (a tas_rollout_batch worker passes its own box)
 #ifdef USEAREAGRID
 void AddAllLinksToPmove (world_t *w, wedict_t *player);
 #else

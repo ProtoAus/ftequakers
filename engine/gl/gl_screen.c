@@ -26,10 +26,14 @@ extern qboolean gammaworks;
 #include "glquake.h"
 #include "shader.h"
 #include "gl_draw.h"
+#include "r_latewarp.h"
 
 #include <time.h>
 
 qboolean GLSCR_UpdateScreen (void);
+void GL_LateWarp_FrameBegin(void);	//FTESurf Patch 1914: gl_rmain.c
+void GL_LateWarp_FrameReset(void);
+void GL_LateWarp_Composite(void);
 
 
 extern qboolean	scr_drawdialog;
@@ -57,6 +61,109 @@ needs almost the entire 256k of stack space!
 ==================
 */
 void SCR_DrawCursor(void);
+
+/*FTESurf Patch 2197: r_pipelinehud's GL half. A timestamp where the frame's GL work starts and one just before the
+  swap, read back up to PHG_RING frames later without waiting, put on the CPU's clock by a GL_TIMESTAMP reading once
+  a second; and a fence per swap, whose unsignalled count at the next swap is how many frames the GPU is behind.*/
+#define PHG_RING 8
+#ifndef GL_TIMEOUT_EXPIRED
+#define GL_TIMEOUT_EXPIRED 0x911B	//GL 3.2 / ARB_sync; older gl.h (Windows) lacks it
+#endif
+static struct
+{
+	qboolean made;
+	GLuint q[PHG_RING][2];
+	GLsync fence[PHG_RING];
+	unsigned int frame[PHG_RING];
+	qboolean pending[PHG_RING];
+	double offset, nextcal;	//CPU seconds = GPU seconds + offset
+	int slot;				//this frame's, -1 when not measuring
+} phg = {false, {{0}}, {0}, {0}, {0}, 0, 0, -1};
+void GL_PipelineHud_Reset(void)
+{	//the context went away with its queries and fences: forget the names, do not delete them
+	memset(&phg, 0, sizeof(phg));
+	phg.slot = -1;
+}
+static void GL_PipelineHud_Read(void)
+{
+	unsigned long long t0, t1;
+	GLuint avail;
+	int s;
+	for (s = 0; s < PHG_RING; s++)
+	{
+		if (!phg.pending[s])
+			continue;
+		avail = 0;
+		qglGetQueryObjectuivARB(phg.q[s][1], GL_QUERY_RESULT_AVAILABLE_ARB, &avail);
+		if (!avail)
+			continue;
+		qglGetQueryObjectui64v(phg.q[s][0], GL_QUERY_RESULT_ARB, &t0);
+		qglGetQueryObjectui64v(phg.q[s][1], GL_QUERY_RESULT_ARB, &t1);
+		phg.pending[s] = false;
+		if (phg.nextcal > 0 && t1 >= t0)
+			R_PipelineHud_GPUDone(phg.frame[s], t1 / 1e9 + phg.offset, (t1 - t0) / 1e9);
+	}
+}
+static void GL_PipelineHud_Begin(void)
+{
+	int s;
+	double now;
+	phg.slot = -1;
+	if (!R_PipelineHud_Active() || !qglQueryCounter || !qglGetQueryObjectui64v || !qglGetQueryObjectuivARB || !qglGenQueriesARB)
+		return;
+	if (!phg.made)
+	{
+		qglGenQueriesARB(PHG_RING*2, &phg.q[0][0]);
+		phg.made = true;
+	}
+	now = Sys_DoubleTime();
+	if (qglGetInteger64v && now >= phg.nextcal)
+	{
+		long long g = 0;
+		qglGetInteger64v(GL_TIMESTAMP, &g);
+		if (g > 0)
+		{
+			phg.offset = Sys_DoubleTime() - g / 1e9;
+			phg.nextcal = now + 1;
+		}
+	}
+	GL_PipelineHud_Read();
+	s = R_PipelineHud_Frame() % PHG_RING;
+	phg.pending[s] = false;	//never read in PHG_RING frames: dropped
+	phg.frame[s] = R_PipelineHud_Frame();
+	qglQueryCounter(phg.q[s][0], GL_TIMESTAMP);
+	phg.slot = s;
+}
+//just before the swap: the frame's last GPU work, and how many earlier frames the GPU has still not finished
+static float GL_PipelineHud_End(void)
+{
+	int s = phg.slot, i, behind = 0;
+	if (s < 0)
+		return 0;
+	qglQueryCounter(phg.q[s][1], GL_TIMESTAMP);
+	phg.pending[s] = true;
+	if (qglFenceSync && qglClientWaitSync && qglDeleteSync)
+	{
+		for (i = 0; i < PHG_RING; i++)
+		{
+			if (!phg.fence[i])
+				continue;
+			if (qglClientWaitSync(phg.fence[i], 0, 0) == GL_TIMEOUT_EXPIRED)
+				behind++;
+			else
+			{
+				qglDeleteSync(phg.fence[i]);
+				phg.fence[i] = NULL;
+			}
+		}
+		if (phg.fence[s])
+			qglDeleteSync(phg.fence[s]);
+		phg.fence[s] = qglFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	}
+	phg.slot = -1;
+	return behind;
+}
+
 qboolean GLSCR_UpdateScreen (void)
 {
 	qboolean nohud;
@@ -64,11 +171,9 @@ qboolean GLSCR_UpdateScreen (void)
 	extern cvar_t vid_srgb;
 	RSpeedLocals();	//nettest: shared by the five SCR_ gap buckets below
 
-	//nettest: SCREEN SETUP gap.  Everything from here to the 3d dispatch -- vid_srgb changes,
-	//Shader_DoReload, SCR_SetUpToDrawConsole and the r_clear glClear -- was in no bucket.
-	//The early returns below deliberately skip the matching RSpeedEnd; on those frames nothing
-	//accumulates, which is correct (no 3d frame was drawn either).
-	RSpeedRemark();
+	//nettest: SCREEN SETUP gap: Shader_DoReload, SCR_SetUpToDrawConsole and the r_clear glClear.
+	//FTESurf Patch 782: opened below the early returns, which used to leave it open (r_budget's
+	//self times need every bracket closed); the vid_srgb block above it is the refresh's own.
 
 	r_refdef.pxrect.maxheight = vid.pixelheight;
 
@@ -79,9 +184,14 @@ qboolean GLSCR_UpdateScreen (void)
 		return false;                         // not initialized yet
 	}
 
-	R2D_Font_Changed();
+	if (!scr_loadingpumping)	//FTESurf Patch 1244: a pump runs mid-load; r_2d.c's font reload wants a frame boundary
+	{
+		GL_LateWarp_FrameReset();	//FTESurf Patch 1914 review: nor an error out of a capturing frame the window redirected
+		scr_loadingdraw = false;	//a host_abort out of the loading branch must not leave pumps off
+		R2D_Font_Changed();
+	}
 
-	if (vid_srgb.modified)
+	if (vid_srgb.modified && !scr_loadingpumping)
 	{
 		vid_srgb.modified = false;
 
@@ -124,6 +234,8 @@ qboolean GLSCR_UpdateScreen (void)
 			return false;	//don't refresh if we can't do so safely.
 		else
 		{
+			++scr_frame_serial;
+			scr_loadingdraw = true;	//FTESurf Patch 1244: SCR_LoadingPump must not re-enter this
 			SCR_DrawLoading (true);
 			SCR_SetUpToDrawConsole();
 			if (Key_Dest_Has(kdm_console))
@@ -131,18 +243,29 @@ qboolean GLSCR_UpdateScreen (void)
 			if (R2D_Flush)
 				R2D_Flush();
 			VID_SwapBuffers();
+			scr_loadingswap = Sys_DoubleTime();
+			scr_loadingdraw = false;
 			return true;
 		}
 	}
 
 
+	//nettest Patch 141: THE PER-FRAME ONE.  Early-outs unless something set
+	//shader_reload_needed, but when anything does -- one new material, one
+	//cvar callback -- this re-parses EVERY live shader, next frame.
+	RSpeedRemark();
+	shader_reload_why = "SCR_UpdateScreen (per frame)";
 	Shader_DoReload();
 
+	++scr_frame_serial;
+	GLBudget_FrameBegin();	//FTESurf Patch 782: past the early returns; ended just before the swap
+	GL_PipelineHud_Begin();	//FTESurf Patch 2197
 	qglDisable(GL_SCISSOR_TEST);
 
 #ifdef TEXTEDITOR
 	if (editormodal)
 	{
+		RSpeedEnd(RSPEED_SCR_SETUP);	//Patch 782: the other branch closes it after its clear
 		Editor_Draw();
 		V_UpdatePalette (false);
 		R2D_BrightenScreen();
@@ -180,6 +303,7 @@ qboolean GLSCR_UpdateScreen (void)
 		}
 
 		RSpeedEnd(RSPEED_SCR_SETUP);
+		GL_LateWarp_FrameBegin();	//FTESurf Patch 1914: r_latewarp redirects "the window" to its HUD layer from here
 
 		if (topmenu && topmenu->isopaque)
 			nohud = true;
@@ -259,12 +383,18 @@ qboolean GLSCR_UpdateScreen (void)
 	if (R2D_Flush)
 		R2D_Flush();
 	RSpeedEnd(RSPEED_RSPEEDSHOW);
+	GLBudget_FrameEnd();	//FTESurf Patch 782: the frame's last GPU work; frame pacing and the swap are waits, not work
 
 	{
-#if defined(_WIN32) && !defined(FTE_SDL)
-		extern void Sys_FramePacePresent(void);
-		extern qboolean Sys_FramePacePresentActive(void);
-		extern void Sys_FramePace_RecordPresent(void);
+		double target = 0, swapstart, swapend;
+#if (defined(_WIN32) || (defined(__linux__) && !defined(ANDROID))) && !defined(FTE_SDL)	//FTESurf Patch 1607: Linux too
+		static double composite = 0.00004;
+		double start, left, lead;
+		extern double Sys_FramePacePresentTarget(void);
+		extern void Sys_FramePacedWait(double seconds);
+		extern qboolean Sys_FramePaceDrainActive(void);
+		extern void Sys_FramePace_RecordPresent(double swapstart, double swapend);
+		extern void R_FrameTime_Swapped(void);
 		//nettest: FRAME PACING bucket.  This is where the missing third of the frame was.
 		//
 		//The drain below sat in no RSPEED_ bucket, and it could not have been caught by any of
@@ -284,10 +414,10 @@ qboolean GLSCR_UpdateScreen (void)
 		//frame N's GPU work from overlapping frame N+1's CPU work, and charging the tail latency
 		//to the CPU every frame.  Hence the depth-2 default below.
 		//
-		//The paced hold further down contributes nothing to this bucket: Sys_FramePacePresent
+		//The paced hold further down contributes nothing to this bucket: Sys_FramePacePresentTarget
 		//early-outs on cl_maxfps 0.  So what this reads is the drain alone.
 		RSpeedRemark();
-		if (Sys_FramePacePresentActive())
+		if (Sys_FramePaceDrainActive())	//FTESurf Patch 1413: mode 4, or a frame sys_framepacing 5 started
 		{	//Bound the GPU backlog so the paced flip below IS the real present and the cadence can't
 			//sawtooth.  sys_framepacing_drain chooses how far back to wait:
 			//  1 = this frame -- the original behaviour.  Correct, but it forbids frame N's GPU work
@@ -333,15 +463,42 @@ qboolean GLSCR_UpdateScreen (void)
 				}
 			}
 		}
-		Sys_FramePacePresent();	//sys_framepacing 4: hold the now-complete flip to the present grid (no-op in other modes)
+		// P2368: budget the late read + composite INSIDE the hold instead of starting it at the deadline.
+		// A shader compile or stall must not permanently pull the mouse read earlier. No wait on a missed slot.
+		target = Sys_FramePacePresentTarget();
+		lead = target && LateWarp_SceneDrawn() && !latewarp2_active ? composite + 0.000005 : 0;
+		left = target - Sys_DoubleTime() - lead;
+		if (left > 0) Sys_FramePacedWait(left);
 		RSpeedEnd(RSPEED_SCR_PACING);
+		start = lead ? Sys_DoubleTime() : 0;
 #endif
+		GL_LateWarp_Composite();
 		RSpeedRemark();
-		VID_SwapBuffers();
+		{	//FTESurf Patch 2165: the swap's wait decides r_gl_midframeflush's extra points
+			extern void GLBE_NoteSwap(double swap, double frame);
+			static double lastswapend;
+			float behind = GL_PipelineHud_End();	//FTESurf Patch 2197
+#if (defined(_WIN32) || (defined(__linux__) && !defined(ANDROID))) && !defined(FTE_SDL)
+			if (lead)
+			{
+				double now = Sys_DoubleTime();
+				composite += 0.125 * (bound(0.0, now - start, 0.00025) - composite);
+				if (target > now) Sys_FramePacedWait(target - now);
+			}
+#endif
+			swapstart = Sys_DoubleTime();
+			VID_SwapBuffers();
+			swapend = Sys_DoubleTime();
+			LateWarp_FrameEnd(swapstart, target);
+			GLBE_NoteSwap(swapend - swapstart, lastswapend ? swapend - lastswapend : 0);
+			R_PipelineHud_Swap(swapstart, swapend, behind);
+			lastswapend = swapend;
+		}
 		RSpeedEnd(RSPEED_PRESENT);
-#if defined(_WIN32) && !defined(FTE_SDL)
+#if (defined(_WIN32) || (defined(__linux__) && !defined(ANDROID))) && !defined(FTE_SDL)
 		RSpeedRemark();
-		Sys_FramePace_RecordPresent();	//sample present-to-present cadence for sys_framepacing_stats (every mode)
+		Sys_FramePace_RecordPresent(swapstart, swapend);	//sample present-to-present cadence for sys_framepacing_stats (every mode)
+		R_FrameTime_Swapped();	//FTESurf Patch 1413: and for r_frametime
 		RSpeedEnd(RSPEED_SCR_PACING);
 #endif
 	}

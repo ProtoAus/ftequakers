@@ -13,6 +13,7 @@
 	#define Con_Printf printf
 	#define fs_readonly true
 	#define FS_FlushFSHashFull()
+	#define FS_FlushFSHashSystem(n)
 	int Sys_EnumerateFiles (const char *gpath, const char *match, int (QDECL *func)(const char *fname, qofs_t fsize, time_t modtime, void *parm, searchpathfuncs_t *spath), void *parm, searchpathfuncs_t *spath) {return 0;}
 #else
 	#if !defined(_WIN32) || defined(FTE_SDL) || defined(WINRT) || defined(_XBOX)
@@ -34,11 +35,15 @@ typedef struct {
 static int QDECL VFSSTDIO_ReadBytes (struct vfsfile_s *file, void *buffer, int bytestoread)
 {
 	vfsstdiofile_t *intfile = (vfsstdiofile_t*)file;
+	if (bytestoread < 0)
+		return -1;	//FTESurf: fread would take it as a huge size_t
 	return fread(buffer, 1, bytestoread, intfile->handle);
 }
 static int QDECL VFSSTDIO_WriteBytes (struct vfsfile_s *file, const void *buffer, int bytestoread)
 {
 	vfsstdiofile_t *intfile = (vfsstdiofile_t*)file;
+	if (bytestoread < 0)
+		return -1;	//FTESurf: likewise fwrite
 	return fwrite(buffer, 1, bytestoread, intfile->handle);
 }
 static qboolean QDECL VFSSTDIO_Seek (struct vfsfile_s *file, qofs_t pos)
@@ -102,10 +107,28 @@ static qboolean QDECL VFSSTDIO_Close(vfsfile_t *file)
 	qboolean success;
 	vfsstdiofile_t *intfile = (vfsstdiofile_t*)file;
 	success = !ferror(intfile->handle);
-	fclose(intfile->handle);
+	if (fclose(intfile->handle))
+		success = false;	//FTESurf Patch 2727: the last block is written here, and a full disk says so here
 	Z_Free(file);
 	return success;
 }
+
+#if !defined(_WIN32) && !defined(WEBSVONLY)
+#include <unistd.h>
+//FTESurf Patch 375: cut an open file of this type to len and put the pointer
+//there (a lobby save-load rewinds its streamed recording).  false for any other
+//vfsfile_t: this type is known by its Close.
+qboolean VFSSTDIO_TruncateOS(vfsfile_t *file, qofs_t len)
+{
+	vfsstdiofile_t *intfile = (vfsstdiofile_t*)file;
+	if (file->Close != VFSSTDIO_Close)
+		return false;
+	fflush(intfile->handle);
+	if (ftruncate(fileno(intfile->handle), (off_t)len))
+		return false;
+	return VFSSTDIO_Seek(file, len);
+}
+#endif
 
 #ifdef _WIN32
 static qboolean QDECL VFSSTDIO_CloseTemp(vfsfile_t *file)
@@ -171,7 +194,7 @@ vfsfile_t *FSSTDIO_OpenTemp(void)
 vfsfile_t *Sys_OpenAsset(const char *fname);
 #endif
 
-vfsfile_t *VFSSTDIO_Open(const char *osname, const char *mode, qboolean *needsflush)
+static vfsfile_t *VFSSTDIO_OpenInternal(const char *osname, const char *mode, qboolean *needsflush, const char *assetroot, const char *assetname)
 {
 	FILE *f;
 	vfsstdiofile_t *file;
@@ -185,6 +208,16 @@ vfsfile_t *VFSSTDIO_Open(const char *osname, const char *mode, qboolean *needsfl
 
 	if (needsflush)
 		*needsflush = false;
+#ifndef WEBSVONLY
+	if (assetname)
+	{
+		if (strcmp(mode,"rb") || !FS_TASCheckOSDataOpen(osname,assetroot,assetname)) return NULL;
+	}
+	else if (!FS_TASCheckOSOpen(osname, mode)) return NULL;
+#else
+	(void)assetroot;
+	(void)assetname;
+#endif
 
 #if 0//def ANDROID
 //	if (!strncmp("asset/", osname, 6))
@@ -219,6 +252,13 @@ vfsfile_t *VFSSTDIO_Open(const char *osname, const char *mode, qboolean *needsfl
 #endif
 	if (!f)
 		return NULL;
+#if defined(__linux__) && !defined(WEBSVONLY)
+	if (read && !write && !append && !strchr(mode,'+') && !FS_TASNoteFileOpen(osname,fileno(f)))
+	{
+		fclose(f);
+		return NULL;
+	}
+#endif
 
 	if (write || append)
 	{
@@ -243,13 +283,17 @@ vfsfile_t *VFSSTDIO_Open(const char *osname, const char *mode, qboolean *needsfl
 }
 
 #if !defined(_WIN32) || defined(WINRT) || defined(_XBOX)
+vfsfile_t *VFSSTDIO_Open(const char *osname, const char *mode, qboolean *needsflush)
+{
+	return VFSSTDIO_OpenInternal(osname,mode,needsflush,NULL,NULL);
+}
 vfsfile_t *VFSOS_Open(const char *osname, const char *mode)
 {
 	vfsfile_t *f;
 	qboolean needsflush;
 	f = VFSSTDIO_Open(osname, mode, &needsflush);
 	if (needsflush)
-		FS_FlushFSHashFull();
+		FS_FlushFSHashSystem(osname);	//FTESurf Patch 2748
 	return f;
 }
 #endif
@@ -262,12 +306,61 @@ static vfsfile_t *QDECL FSSTDIO_OpenVFS(searchpathfuncs_t *handle, flocation_t *
 
 	f = VFSSTDIO_Open(loc->rawname, mode, &needsflush);
 	if (needsflush && sp->AddFileHash)
-		sp->AddFileHash(sp->depth, loc->rawname, NULL, sp);
+	{	//Patch 388: key the game-relative name, as fs_win32.c does; the OS path was never looked up,
+		//so a file created this session was invisible to hashed lookups until the next rebuild.
+		size_t rl = strlen(sp->rootpath);
+		if (!strncmp(loc->rawname, sp->rootpath, rl) && loc->rawname[rl] == '/')
+			sp->AddFileHash(sp->depth, loc->rawname+rl+1, NULL, sp);
+	}
 	return f;
 }
 
+#if !defined(WEBSVONLY)
+qboolean VFSOS_IsWithinMount(vfsfile_t *file, const flocation_t *loc)
+{
+#if _POSIX_C_SOURCE >= 200112L
+	const stdiopath_t *sp;
+	char *root, *path;
+	struct stat opened, resolved;
+	size_t n;
+	qboolean ok = false;
+
+	if (loc->search->handle->OpenVFS != FSSTDIO_OpenVFS || file->Close != VFSSTDIO_Close)
+		return false;
+	sp = (const stdiopath_t *)loc->search->handle;
+	root = realpath(sp->rootpath, NULL);
+	path = realpath(loc->rawname, NULL);
+	if (root && path)
+	{
+		n = strlen(root);
+		if (n && root[n-1] == '/') --n;
+		ok = !strncmp(root, path, n) && path[n] == '/' &&
+			!fstat(fileno(((vfsstdiofile_t *)file)->handle), &opened) && S_ISREG(opened.st_mode) &&
+			!stat(path, &resolved) && opened.st_dev == resolved.st_dev && opened.st_ino == resolved.st_ino;
+	}
+	free(path);
+	free(root);
+	return ok;
+#else
+	return false;
+#endif
+}
+#endif
+
+// Native exporter only: same stdio stream implementation, explicit data purpose.
+vfsfile_t *FSSTDIO_OpenReadOnlyData(searchpathfuncs_t *handle, flocation_t *loc, const char *logical)
+{
+	stdiopath_t *sp = (void*)handle;
+	size_t rootlen;
+	if (handle->OpenVFS != FSSTDIO_OpenVFS) return NULL;
+	rootlen = strlen(sp->rootpath);
+	if (strncmp(loc->rawname,sp->rootpath,rootlen) || loc->rawname[rootlen] != '/' ||
+		strcmp(loc->rawname+rootlen+1,logical)) return NULL;
+	return VFSSTDIO_OpenInternal(loc->rawname,"rb",NULL,sp->rootpath,logical);
+}
 static void QDECL FSSTDIO_ClosePath(searchpathfuncs_t *handle)
 {
+	FS_TASForgetDirectory(handle);
 	Z_Free(handle);
 }
 static qboolean QDECL FSSTDIO_PollChanges(searchpathfuncs_t *handle)
@@ -283,18 +376,83 @@ static int QDECL FSSTDIO_RebuildFSHash(const char *filename, qofs_t filesize, ti
 	{	//this is actually a directory
 
 		char childpath[256];
-		if (!Q_snprintfz(childpath, sizeof(childpath), "%s*", filename))
+		if (!strpbrk(filename, "*?") && !Q_snprintfz(childpath, sizeof(childpath), "%s*", filename))	//a name with these is a pattern, not a path
 			Sys_EnumerateFiles(sp->rootpath, childpath, FSSTDIO_RebuildFSHash, data, spath);
 		return true;
 	}
 	AddFileHash(sp->depth, filename, NULL, sp);
 	return true;
 }
+#if defined(__linux__) && !defined(WEBSVONLY)
+#include <dirent.h>
+#include <sys/stat.h>
+#if defined(_DIRENT_HAVE_D_TYPE)
+#define FSSTDIO_HASHTREE
+/*FTESurf Patch 2748: the same names in the same order as Sys_EnumerateFiles and FSSTDIO_RebuildFSHash, without asking the
+  disk for each file's size and date, which the table has no use for: the folder itself says which entries are folders.
+  Only a link, or a file system that does not say, is asked about.  path is the root and a slash, then the name built so far.*/
+static void FSSTDIO_HashFolder(stdiopath_t *sp, char *path, size_t size, size_t root, size_t len, void (QDECL *AddFileHash)(int depth, const char *fname, fsbucket_t *filehandle, void *pathhandle))
+{
+	struct dirent *ent;
+	struct stat st;
+	size_t nlen;
+	qboolean isdir;
+	DIR *dir = opendir(path);
+	if (!dir)
+		return;
+	while ((ent = readdir(dir)))
+	{
+		if (*ent->d_name == '.' || strchr(ent->d_name, '\\'))	//the latter is no match for a *
+			continue;
+		nlen = strlen(ent->d_name);
+		if (len + nlen + 2 > size)
+			continue;
+		memcpy(path+len, ent->d_name, nlen+1);
+		if (ent->d_type == DT_LNK || ent->d_type == DT_UNKNOWN)
+		{
+			if (stat(path, &st))
+				continue;	//a dead link
+			isdir = S_ISDIR(st.st_mode);
+		}
+		else
+			isdir = ent->d_type == DT_DIR;
+		if (!isdir)
+			AddFileHash(sp->depth, path+root, NULL, sp);
+		else if (!strpbrk(ent->d_name, "*?") && len-root+nlen+3 <= 256)
+		{
+			path[len+nlen] = '/';
+			path[len+nlen+1] = 0;
+			FSSTDIO_HashFolder(sp, path, size, root, len+nlen+1, AddFileHash);
+		}
+	}
+	closedir(dir);
+}
+static qboolean FSSTDIO_HashTree(stdiopath_t *sp, void (QDECL *AddFileHash)(int depth, const char *fname, fsbucket_t *filehandle, void *pathhandle))
+{
+	char path[MAX_OSPATH];
+	size_t len = strlen(sp->rootpath);
+	if (!len || len + 2 > sizeof(path))
+		return false;
+	memcpy(path, sp->rootpath, len+1);
+	if (path[len-1] != '/')
+	{
+		path[len++] = '/';
+		path[len] = 0;
+	}
+	FSSTDIO_HashFolder(sp, path, sizeof(path), len, len, AddFileHash);
+	return true;
+}
+#endif
+#endif
 static void QDECL FSSTDIO_BuildHash(searchpathfuncs_t *handle, int depth, void (QDECL *AddFileHash)(int depth, const char *fname, fsbucket_t *filehandle, void *pathhandle))
 {
 	stdiopath_t *sp = (void*)handle;
 	sp->depth = depth;
 	sp->AddFileHash = AddFileHash;
+#ifdef FSSTDIO_HASHTREE
+	if (FSSTDIO_HashTree(sp, AddFileHash))
+		return;
+#endif
 	Sys_EnumerateFiles(sp->rootpath, "*", FSSTDIO_RebuildFSHash, AddFileHash, handle);
 }
 
@@ -303,7 +461,7 @@ static unsigned int QDECL FSSTDIO_CreateLoc(searchpathfuncs_t *handle, flocation
 	stdiopath_t *sp = (void*)handle;
 	char	*ofs;
 
-	if (fs_readonly)
+	if (fs_readonly || FS_PatternInDirectory(filename))
 		return FF_NOTFOUND;
 
 	loc->len = 0;
@@ -311,6 +469,9 @@ static unsigned int QDECL FSSTDIO_CreateLoc(searchpathfuncs_t *handle, flocation
 	loc->fhandle = handle;
 	if (Q_snprintfz(loc->rawname, sizeof(loc->rawname), "%s/%s", sp->rootpath, filename))
 		return FF_NOTFOUND;	//too long...
+#ifndef WEBSVONLY
+	if (!FS_TASCheckOSOpen(loc->rawname,"wb")) return FF_NOTFOUND;
+#endif
 
 	for (ofs = loc->rawname+1 ; *ofs ; ofs++)
 	{
@@ -374,6 +535,9 @@ static unsigned int QDECL FSSTDIO_FLocate(searchpathfuncs_t *handle, flocation_t
 #endif
 		if (!f)
 			return FF_NOTFOUND;
+#ifdef __linux__
+		if (!FS_TASNoteFileOpen(netpath,fileno(f))) { fclose(f); return FF_NOTFOUND; }
+#endif
 
 #ifdef __USE_LARGEFILE64
 		fseeko64(f, 0, SEEK_END);
@@ -402,6 +566,7 @@ static void QDECL FSSTDIO_ReadFile(searchpathfuncs_t *handle, flocation_t *loc, 
 	FILE *f;
 	size_t result;
 
+	if (!FS_TASCheckOSOpen(loc->rawname,"rb")) return;
 #ifdef __USE_LARGEFILE64
 	f = fopen64(loc->rawname, "rb");
 #else
@@ -409,6 +574,9 @@ static void QDECL FSSTDIO_ReadFile(searchpathfuncs_t *handle, flocation_t *loc, 
 #endif
 	if (!f)	//err...
 		return;
+#ifdef __linux__
+	if (!FS_TASNoteFileOpen(loc->rawname,fileno(f))) { fclose(f); return; }
+#endif
 #ifdef __USE_LARGEFILE64
 	fseeko64(f, loc->offset, SEEK_SET);
 #elif _POSIX_C_SOURCE >= 200112L
@@ -452,6 +620,9 @@ static qboolean	 QDECL FSSTDIO_RenameFile(searchpathfuncs_t *handle, const char 
 		return false;	//too long
 	if (Q_snprintfz (newsyspath, sizeof(newsyspath), "%s/%s", sp->rootpath, newname))
 		return false;	//too long
+#ifndef WEBSVONLY
+	if (!FS_TASCheckOSOpen(oldsyspath,"wb") || !FS_TASCheckOSOpen(newsyspath,"wb")) return false;
+#endif
 	return Sys_Rename(oldsyspath, newsyspath);
 }
 static qboolean QDECL FSSTDIO_RemoveFile(searchpathfuncs_t *handle, const char *filename)
@@ -462,6 +633,9 @@ static qboolean QDECL FSSTDIO_RemoveFile(searchpathfuncs_t *handle, const char *
 		return false;
 	if (Q_snprintfz (syspath, sizeof(syspath), "%s/%s", sp->rootpath, filename))
 		return false;	//too long
+#ifndef WEBSVONLY
+	if (!FS_TASCheckOSOpen(syspath,"wb")) return false;
+#endif
 	if (*filename && filename[strlen(filename)-1] == '/')
 		return Sys_rmdir(syspath);
 	return Sys_remove(syspath);
@@ -494,6 +668,7 @@ searchpathfuncs_t *QDECL FSSTDIO_OpenPath(vfsfile_t *mustbenull, searchpathfuncs
 	np->pub.CreateFile		= FSSTDIO_CreateLoc;
 	np->pub.RenameFile		= FSSTDIO_RenameFile;
 	np->pub.RemoveFile		= FSSTDIO_RemoveFile;
+	FS_TASNoteDirectory(&np->pub,np->rootpath);
 	return &np->pub;
 }
 

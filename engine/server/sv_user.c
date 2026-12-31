@@ -21,11 +21,15 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "quakedef.h"
 #include "fs.h"
+#include "pm_ag.h"
 
 #ifndef CLIENTONLY
 #include "pr_common.h"
+#include "sv_held_session.h"
+#include "sv_tas.h"
+#include "pm_thread.h"	//Patch 1467: last -- pmove and movevars are this thread's
+#include "com_bih_ts.h"	//Patch 1467: the BIH clip flags and probe record, a worker binds its own
 
-#include <ctype.h>
 #define Q2EDICT_NUM(i) (q2edict_t*)((char *)ge->edicts+i*ge->edict_size)
 #define Q2NUM_FOR_EDICT(ent) (((char *)ent - (char *)ge->edicts) / ge->edict_size)
 hull_t *SV_HullForEntity (edict_t *ent, int hullnum, vec3_t mins, vec3_t maxs, vec3_t offset);
@@ -34,8 +38,727 @@ edict_t	*sv_player;
 
 static usercmd_t	cmd;
 
+/*
+FTESurf Patch 139 -- THE MAP-SWITCH CRASH.
+
+These five cache the field lookups for the board/ramp telemetry SV_RunCmd
+publishes (see the PHYSMODE_SOURCE block near the end of this file).  They were
+function statics there, and that is a use-after-free that took roughly five map
+switches in seven.
+
+QC_GetEdictFieldValue (qclib/initlib.c:929-958) memoises a field by storing
+`cache->ofs32 = var` -- a POINTER INTO prinst.field[], the progs' own field
+table -- and every later call does
+
+	if (cache->ofs32 == NULL) return NULL;
+	return &ed->fields[cache->ofs32->ofs];
+
+with no check that the progs are still the ones the pointer came from.  Load a
+new map, the server progs are reloaded, that table is freed and rebuilt, and the
+cache is left holding a dangling pointer that is NOT null -- so the guard passes,
+a garbage offset comes back, and the write lands on a wild address.  The stack
+recorded it exactly: SV_RunCmd+0xe1c, reached from SV_Begin_Core -> SV_Begin_f,
+i.e. the client's very first usercmd after `begin` -- which is why it always
+landed on "Player entered the game".  Intermittent because it depends on what
+the freed table happens to still contain, which is also why it never reproduced
+under a debugger.
+
+The engine already knew about this trap: PR_LoadGlabalStruct memsets its own two
+file-scope caches (pr_cmds.c:1028-1029) on every progs load.  Ours simply were
+not on that list.  Every other evalc_t in the tree is a local, zeroed per use.
+*/
+evalc_t	evalc_bnorm, evalc_bvel, evalc_bcount, evalc_rcontact, evalc_rnorm;
+static evalc_t evalc_qpcrash[4];
+static evalc_t evalc_tascontactinfo, evalc_tascontactplane, evalc_tascontactpoint;
+evalc_t	evalc_forceduck;	//FTESurf Patch 142
+evalc_t	evalc_basevel;		//FTESurf Patch 240
+evalc_t	evalc_mtick, evalc_mtickrate, evalc_mcarry;	//FTESurf Patch 325
+evalc_t	evalc_mstamina;	//Patch 1589
+evalc_t	evalc_mkeys;	//Patch 3045
+static evalc_t evalc_cs16_lastbatch, evalc_cs16_nativepost;
+static void SV_PostRunCmdImpl(void);
+static qboolean SV_ClientMayPrint(client_t *c);	//FTESurf P1998: a connection's lines on the console are limited
+static qboolean SV_ClientMayDPrint(client_t *c);	//...the same for Con_DPrintf lines
+evalc_t	evalc_pmepoch, evalc_physcrc, evalc_portalx, evalc_portalorg, evalc_portalvel;	//FTESurf Patch 346
+static evalc_t evalc_gunportalx;
+evalc_t	evalc_pmhold;		//FTESurf Patch 380
+evalc_t	evalc_momlimit, evalc_momcool, evalc_momslide;	//FTESurf Patch 882
+evalc_t	evalc_lpdob, evalc_lpdfb;	//FTESurf Patch 802: sv_ents.c's portal cameras
+evalc_t evalc_sl_pvs_eye;		//FTESurf Patch 2331: selected save camera
+static evalc_t evalc_pmportal[8];	//FTESurf Patch 1911: AddEntityToPmove's portal fields (lpd_hw, lpd_hh, lpd_ob/fb/rb/ub)
+
+// P1055: optional VM protocol; caches, including misses, reset on every progs load.
+enum { TAS_PAUSED, TAS_USED, TAS_PENDING, TAS_DONE, TAS_READY, TAS_FAULT,
+	TAS_KEY, TAS_GHOST, TAS_RESUME, TAS_HOLD, TAS_SAVEHOLD, TAS_WATCHHOLD,
+	TAS_VIEWOWNER, TAS_FIELDS };
+static evalc_t evalc_tas[TAS_FIELDS];
+static void SV_TASInvalidate(client_t *cl);
+
+/*
+FTESurf P1929: which entities are portal gun gates.  Kept here, not in a field: a map key, AddOutput, a template copy,
+a save or game code can set any field, uniquespawnid and Version (and through Version, csqcentversion) included.  An
+entity gets in only through the portalgate builtin, which refuses unless gun portals are allowed, and leaves when its
+edict is freed, so whatever reuses the edict is not one.  Every progs load (so every map and loaded game) empties it.
+*/
+cvar_t sv_portalgun_stage = CVARFD("sv_portalgun_stage", "0", CVAR_SERVERINFO|CVAR_MAPLATCH|CVAR_NOTFROMSERVER,
+	"Opt-in portal gun staging for a private server without a leaderboard backend. Requires matching clients.");
+cvar_t sv_portalgun_lobbies = CVARFD("sv_portalgun_lobbies", "0", CVAR_SERVERINFO|CVAR_MAPLATCH|CVAR_NOTFROMSERVER,
+	"Opt-in mixed lobby portal practice. Only equipped players and explicitly admitted guests can use gun portals.");
+static struct { unsigned int gate, owner; int userid; } sv_contactgates[SV_MAX_CONTACT_GATES];
+// One inbound share per seat. Both connection IDs must still match; no save restores this table.
+static struct { unsigned int owner; int ownerid, guestid; } sv_contactshares[MAX_CLIENTS];
+static evalc_t evalc_contactpractice;
+qboolean SV_ContactGateSet(wedict_t *ent, wedict_t *player)
+{
+	unsigned int num = NUM_FOR_EDICT(svprogfuncs, (edict_t*)ent);
+	unsigned int owner = NUM_FOR_EDICT(svprogfuncs, (edict_t*)player);
+	int i, slot = -1, owned = 0;
+	if (num <= sv.allocated_client_slots || !SV_ContactPortalsAllowed(player))
+		return false;
+	for (i = 0; i < countof(sv_contactgates); i++)
+	{
+		if (sv_contactgates[i].gate == num)
+			return sv_contactgates[i].owner == owner && sv_contactgates[i].userid == svs.clients[owner-1].userid;
+		if (sv_contactgates[i].gate && sv_contactgates[i].owner == owner && sv_contactgates[i].userid == svs.clients[owner-1].userid)
+			++owned;
+		if (!sv_contactgates[i].gate && slot < 0)
+			slot = i;
+	}
+	if (slot < 0 || owned >= 2)
+		return false;
+	sv_contactgates[slot].gate = num;
+	sv_contactgates[slot].owner = owner;
+	sv_contactgates[slot].userid = svs.clients[owner-1].userid;
+	return true;
+}
+qboolean SV_IsContactGate(world_t *w, wedict_t *ent)
+{
+	int i;
+	unsigned int num;
+	if (w != &sv.world)
+		return false;
+	num = NUM_FOR_EDICT(svprogfuncs, (edict_t*)ent);
+	for (i = 0; i < countof(sv_contactgates); i++)
+		if (num && sv_contactgates[i].gate == num)
+			return true;
+	return false;
+}
+wedict_t *SV_ContactGateAt(unsigned int slot, wedict_t *player)
+{
+	unsigned int owner;
+	if (!player || slot >= countof(sv_contactgates) || !sv_contactgates[slot].gate || sv_contactgates[slot].gate >= sv.world.num_edicts)
+		return NULL;
+	owner = NUM_FOR_EDICT(svprogfuncs, (edict_t*)player);
+	if (!owner || owner > sv.allocated_client_slots || sv_contactgates[slot].owner != owner ||
+		sv_contactgates[slot].userid != svs.clients[owner-1].userid)
+		return NULL;
+	return (wedict_t *)EDICT_NUM_PB(svprogfuncs, sv_contactgates[slot].gate);
+}
+wedict_t *SV_ContactShareOwner(wedict_t *guest)
+{
+	unsigned int g, o;
+	client_t *cl;
+	if (sv_portalgun_lobbies.ival != 1 || !guest)
+		return NULL;
+	g = NUM_FOR_EDICT(svprogfuncs, (edict_t*)guest) - 1;
+	if (g >= sv.allocated_client_slots || g >= countof(sv_contactshares))
+		return NULL;
+	o = sv_contactshares[g].owner;
+	if (!o || o > sv.allocated_client_slots || sv_contactshares[g].guestid != svs.clients[g].userid || !SV_ContactPortalsAllowed(guest))
+		return NULL;
+	cl = &svs.clients[o-1];
+	if (sv_contactshares[g].ownerid != cl->userid || !cl->edict || !SV_ContactPortalsAllowed((wedict_t*)cl->edict))
+		return NULL;
+	return (wedict_t*)cl->edict;
+}
+
+qboolean SV_ContactShareSet(wedict_t *owner, wedict_t *guest, qboolean on)
+{
+	unsigned int o = NUM_FOR_EDICT(svprogfuncs, (edict_t*)owner);
+	unsigned int g = NUM_FOR_EDICT(svprogfuncs, (edict_t*)guest) - 1;
+	if (!o || o > sv.allocated_client_slots || g >= sv.allocated_client_slots || g >= countof(sv_contactshares) || o == g + 1)
+		return false;
+	if (!on)
+	{
+		if (sv_contactshares[g].owner != o)
+			return false;
+		memset(&sv_contactshares[g], 0, sizeof(sv_contactshares[g]));
+		return true;
+	}
+	// P2466: the sharer may itself be someone's guest. Its guests get only its
+	// own pair (SV_ContactMoverOwners never follows a chain of shares).
+	if (sv_portalgun_lobbies.ival != 1 || !SV_ContactPortalsAllowed(owner) || !SV_ContactPortalsAllowed(guest) ||
+		SV_ContactShareOwner(guest))
+		return false;
+	sv_contactshares[g].owner = o;
+	sv_contactshares[g].ownerid = svs.clients[o-1].userid;
+	sv_contactshares[g].guestid = svs.clients[g].userid;
+	return true;
+}
+
+wedict_t *SV_ContactMoverOwner(wedict_t *player)
+{
+	eval_t *practice;
+	wedict_t *owner;
+	if (!player)
+		return NULL;
+	practice = svprogfuncs->GetEdictFieldValue(svprogfuncs, (edict_t*)player,
+		"run_t_pgused", ev_float, &evalc_contactpractice);
+	if (!practice || practice->_float != 1 || !SV_ContactPortalsAllowed(player))
+		return NULL;
+	owner = SV_ContactShareOwner(player);
+	return owner ? owner : player;
+}
+
+/* P2466: whose gun gates this player's mover and portal cameras use: its own
+   pair, and the pair of whoever shares with it. A guest without a gun has no
+   gates of its own, so it still gets exactly the owner's pair, in the same
+   physent order as before. */
+int SV_ContactMoverOwners(wedict_t *player, wedict_t *owners[2])
+{
+	wedict_t *shared;
+	int n = 0;
+	if (!SV_ContactMoverOwner(player))	// the practice mark and admission
+		return 0;
+	owners[n++] = player;
+	shared = SV_ContactShareOwner(player);
+	if (shared && shared != player)
+		owners[n++] = shared;
+	return n;
+}
+
+qboolean SV_ContactGateOwned(wedict_t *gate, wedict_t *player)
+{
+	unsigned int i;
+	if (!gate || ED_ISFREE(gate))
+		return false;
+	for (i = 0; i < countof(sv_contactgates); ++i)
+		if (SV_ContactGateAt(i, player) == gate)
+			return true;
+	return false;
+}
+void SV_ContactGateFreed(unsigned int num)
+{
+	int i;
+	for (i = 0; i < countof(sv_contactgates); i++)
+		if (sv_contactgates[i].gate == num || sv_contactgates[i].owner == num)
+			memset(&sv_contactgates[i], 0, sizeof(sv_contactgates[i]));
+	if (num > 0 && num <= countof(sv_contactshares))
+		for (i = 0; i < countof(sv_contactshares); ++i)
+			if (i + 1 == num || sv_contactshares[i].owner == num)
+				memset(&sv_contactshares[i], 0, sizeof(sv_contactshares[i]));
+}
+
+void SV_FS_ResetFieldCaches(void)
+{
+	memset(sv_contactgates, 0, sizeof(sv_contactgates));
+	memset(sv_contactshares, 0, sizeof(sv_contactshares));
+	memset(&evalc_contactpractice, 0, sizeof(evalc_contactpractice));
+	SV_BankGravityClear();
+	SV_TASRewindClear();
+	memset(evalc_tas, 0, sizeof(evalc_tas));
+	memset(&evalc_lpdob,     0, sizeof(evalc_lpdob));		//FTESurf Patch 802
+	memset(&evalc_lpdfb,     0, sizeof(evalc_lpdfb));
+	memset(&evalc_sl_pvs_eye, 0, sizeof(evalc_sl_pvs_eye));
+	memset(evalc_pmportal,   0, sizeof(evalc_pmportal));	//FTESurf Patch 1911
+	memset(&evalc_pmepoch,   0, sizeof(evalc_pmepoch));		//FTESurf Patch 346
+	memset(&evalc_physcrc,   0, sizeof(evalc_physcrc));
+	memset(&evalc_portalx,   0, sizeof(evalc_portalx));
+	memset(&evalc_gunportalx, 0, sizeof(evalc_gunportalx));
+	memset(&evalc_portalorg, 0, sizeof(evalc_portalorg));
+	memset(&evalc_portalvel, 0, sizeof(evalc_portalvel));
+	memset(&evalc_bnorm,     0, sizeof(evalc_bnorm));
+	memset(&evalc_bvel,      0, sizeof(evalc_bvel));
+	memset(&evalc_bcount,    0, sizeof(evalc_bcount));
+	memset(evalc_qpcrash, 0, sizeof(evalc_qpcrash));
+	memset(&evalc_rcontact,  0, sizeof(evalc_rcontact));
+	memset(&evalc_rnorm,     0, sizeof(evalc_rnorm));
+	memset(&evalc_tascontactinfo, 0, sizeof(evalc_tascontactinfo));
+	memset(&evalc_tascontactplane, 0, sizeof(evalc_tascontactplane));
+	memset(&evalc_tascontactpoint, 0, sizeof(evalc_tascontactpoint));
+	PMPlayer_WatchContacts(false);
+	memset(&evalc_forceduck, 0, sizeof(evalc_forceduck));
+	memset(&evalc_basevel,   0, sizeof(evalc_basevel));
+	memset(&evalc_mtick,     0, sizeof(evalc_mtick));		//FTESurf Patch 325
+	memset(&evalc_mtickrate, 0, sizeof(evalc_mtickrate));	//FTESurf Patch 325
+	memset(&evalc_mcarry,    0, sizeof(evalc_mcarry));		//FTESurf Patch 325
+	memset(&evalc_mstamina,  0, sizeof(evalc_mstamina));	//Patch 1589
+	memset(&evalc_mkeys,     0, sizeof(evalc_mkeys));		//Patch 3045
+	memset(&evalc_cs16_lastbatch, 0, sizeof(evalc_cs16_lastbatch));
+	memset(&evalc_cs16_nativepost, 0, sizeof(evalc_cs16_nativepost));
+	memset(&evalc_pmhold,    0, sizeof(evalc_pmhold));		//FTESurf Patch 380
+	memset(&evalc_momlimit,  0, sizeof(evalc_momlimit));	//FTESurf Patch 882
+	memset(&evalc_momcool,   0, sizeof(evalc_momcool));
+	memset(&evalc_momslide,  0, sizeof(evalc_momslide));
+}
+
+/*
+  FTESurf Patch 346 -- THE PIN: every value PM_PlayerMove is handed that the usercmd
+  does not carry, snapshotted per move from the variables the mover actually reads
+  (movevars/pmove after SV_SetSourceMoveVars), never from cvars: maxspeed
+  lags by a send frame (entgravity did until P1211, SV_ClientGravityRefresh) (six movevars were spawn-latched until Patch 977).  One table, one
+  order, one text form, shared by the recorder's infokeys and by pm_recsim.
+  APPEND ONLY: a reader matches tokens by name, but the fill order is the table.
+*/
+extern cvar_t sv_maxvelocity, pm_trisoup_bevels, pm_rotatedboxhulls, pm_portalcsg_scanall;
+const char *sv_pmpin_names[SV_PMPIN_COUNT] =
+{
+	"pmsrcver", "physmode", "pmtype", "gamespeed",
+	"hullx0", "hully0", "hullx1", "hully1", "capsule",
+	"svmaxvel", "trisoup", "rotboxes", "portalcsg",
+	"gravity", "stopspeed", "maxspeed", "spectatormaxspeed", "accelerate",
+	"airaccelerate", "wateraccelerate", "friction", "waterfriction", "flyfriction",
+	"entgravity", "bunnyspeedcap", "watersinkspeed", "ktjump", "edgefriction",
+	"walljump", "slidefix", "airstep", "pground", "stepdown",
+	"slidyslopes", "autobunny", "bunnyfriction", "stepheight", "ticrate",
+	"maxairspeed", "jumpvelocity", "standablenormal", "bounce", "maxvelocity",
+	"standheight", "duckheight", "duckspeed", "viewheight", "duckviewheight",
+	"noclipspeed", "stamina", "staminajumpcost", "staminalandcost", "staminarecovery",
+	"normalizejump", "jumpaddrise", "jumpzoffset", "walkspeed", "groundtracedist",
+	"bumpcount", "snaptoground", "groundquadrants", "fixslopes", "fixedges",
+	"fixrampbugs", "rampretrace", "viewscale", "ladders", "ladderdampen",
+	"ladderangle", "slide",
+	"momlimit", "momcool", "momslide",	//Patch 882: mover 10's inputs
+	"walkkeyspeed"	//Patch 3045: only number 27 has it (SV_PMPinNames)
+};
+//How many of the names a recording of this number carries. All others stay as they were, letter for letter.
+int SV_PMPinNames(const float *pin)
+{
+	return PMSRC_PINPLAYS(pin[0]) == PMSRC_NEWAHOP && pin[1] == PHYSMODE_SOURCE ? SV_PMPIN_COUNT : SV_PMPIN_WALKKEY;
+}
+
+//The movement a pin's number means, or 0 when this engine does not have it: a number up to PMSRC_OLDMOVER (Patch 3054), one it has
+//never heard of, or a NaN, which no cvar holds and only an edited file can. The checks of the names are here so the verifier,
+//which never fills a pin, makes them too.
+int SV_PMSrcVer(const float *pin)
+{
+	float f = pin[SV_PMPIN_FIXRAMPBUGS];
+	if (pin[1] == PHYSMODE_AG) return pin[0] == 1 ? 1 : 0;
+	if (strcmp(sv_pmpin_names[SV_PMPIN_FIXRAMPBUGS], "fixrampbugs"))
+		Sys_Error("SV_PMSrcVer: SV_PMPIN_FIXRAMPBUGS is \"%s\"", sv_pmpin_names[SV_PMPIN_FIXRAMPBUGS]);
+	if (strcmp(sv_pmpin_names[SV_PMPIN_FIXSLOPES], "fixslopes"))
+		Sys_Error("SV_PMSrcVer: SV_PMPIN_FIXSLOPES is \"%s\"", sv_pmpin_names[SV_PMPIN_FIXSLOPES]);
+	//Reject non-finite pins before the shortcut, even with fast-math enabled.
+	if (IS_NAN(f))
+		return 0;
+	//Patch 3042: these numbers say all by themselves, whatever the map holds and this server runs.
+	if (pin[0] > PMSRC_OLDMOVER && pin[0] <= PMSRC_VERSION && pin[0] == (int)pin[0])
+		return pin[0];
+	//and on trial, one number for each kind of play. pm_verify refuses it all the same.
+	if (PMSRC_IS_TRIAL(pin[0]) && pin[0] <= PMSRC_TRIAL_BASE + PMSRC_OLDMOVER && pin[0] == (int)pin[0])
+		return pin[0];
+	return 0;
+}
+
+//Patch 882: the names a pin of its own version publishes.  Mover 10 appended
+//three; an older pin is complete without them (they replay as 0).
+int SV_PMPinNeed(const float *pin)
+{
+	return pin[1] == PHYSMODE_AG || SV_PMSrcVer(pin) >= 10 ? SV_PMPinNames(pin) : SV_PMPIN_COUNT_PRE882;
+}
+
+void SV_PMPinFill(float *v)
+{
+	float *o = v;
+	*o++ = movevars.sourceversion;	*o++ = movevars.physicsmode;	*o++ = pmove.pm_type;	*o++ = sv.gamespeed;
+	*o++ = pmove.player_mins[0];	*o++ = pmove.player_mins[1];
+	*o++ = pmove.player_maxs[0];	*o++ = pmove.player_maxs[1];	*o++ = pmove.capsule;
+	*o++ = sv_maxvelocity.value;	*o++ = pm_trisoup_bevels.value;	*o++ = pm_rotatedboxhulls.value;	*o++ = pm_portalcsg_scanall.value;
+	*o++ = movevars.gravity;	*o++ = movevars.stopspeed;	*o++ = movevars.maxspeed;	*o++ = movevars.spectatormaxspeed;
+	*o++ = movevars.accelerate;	*o++ = movevars.airaccelerate;	*o++ = movevars.wateraccelerate;	*o++ = movevars.friction;
+	*o++ = movevars.waterfriction;	*o++ = movevars.flyfriction;	*o++ = movevars.entgravity;	*o++ = movevars.bunnyspeedcap;
+	*o++ = movevars.watersinkspeed;	*o++ = movevars.ktjump;	*o++ = movevars.edgefriction;	*o++ = movevars.walljump;
+	*o++ = movevars.slidefix;	*o++ = movevars.airstep;	*o++ = movevars.pground;	*o++ = movevars.stepdown;
+	*o++ = movevars.slidyslopes;	*o++ = movevars.autobunny;	*o++ = movevars.bunnyfriction;	*o++ = movevars.stepheight;
+	*o++ = movevars.ticrate;	*o++ = movevars.maxairspeed;	*o++ = movevars.jumpvelocity;	*o++ = movevars.standablenormal;
+	*o++ = movevars.bounce;	*o++ = movevars.maxvelocity;	*o++ = movevars.standheight;	*o++ = movevars.duckheight;
+	*o++ = movevars.duckspeed;	*o++ = movevars.viewheight;	*o++ = movevars.duckviewheight;	*o++ = movevars.noclipspeed;
+	*o++ = movevars.stamina;	*o++ = movevars.staminajumpcost;	*o++ = movevars.staminalandcost;	*o++ = movevars.staminarecovery;
+	*o++ = movevars.normalizejump;	*o++ = movevars.jumpaddrise;	*o++ = movevars.jumpzoffset;	*o++ = movevars.walkspeed;
+	*o++ = movevars.groundtracedist;	*o++ = movevars.bumpcount;	*o++ = movevars.snaptoground;	*o++ = movevars.groundquadrants;
+	*o++ = movevars.fixslopes;	*o++ = movevars.fixedges;	*o++ = movevars.fixrampbugs;	*o++ = movevars.rampretrace;
+	*o++ = movevars.viewscale;	*o++ = movevars.ladders;	*o++ = movevars.ladderdampen;	*o++ = movevars.ladderangle;
+	*o++ = movevars.slide;
+	*o++ = pmove.momlimit;	*o++ = pmove.momcool;	*o++ = pmove.momslide;
+	*o++ = PMMover_WalkKey() ? movevars.walkkeyspeed : 0;
+	if (o - v != SV_PMPIN_COUNT)
+		Sys_Error("SV_PMPinFill: %i values for %i names", (int)(o - v), SV_PMPIN_COUNT);
+	v[0] = SV_PMSrcVer(v);
+}
+
+//name=value, %.9g: every float32 round-trips.  Returns 0 if it would not fit.
+static size_t SV_PMTokens(const char *const *names, const float *v, int n, char *out, size_t outsz)
+{
+	size_t len = 0;
+	int i;
+	for (i = 0; i < n; i++)
+	{
+		if (Q_snprintfz(out+len, outsz-len, "%s%s=%.9g", i?" ":"", names[i], v[i]))
+			{ *out = 0; return 0; }	//truncated
+		len += strlen(out+len);
+	}
+	return len;
+}
+size_t SV_PMPinText(const float *v, char *out, size_t outsz)
+{
+	return SV_PMTokens(sv_pmpin_names, v, SV_PMPinNames(v), out, outsz);
+}
+size_t SV_PMStateText(const pmsourcestate_t *st, char *out, size_t outsz)
+{
+	static const char *names[] = {"surfacefriction", "ducktime", "ducking", "ducked",
+		"msec_carry", "oldbuttons", "stamina", "rampoff", "boardcount", "rampcontact",
+		"srcladder", "ladnx", "ladny", "ladnz", "landticks", "wjtime", "wjx", "wjy"};
+	float v[countof(names)];
+	v[0] = st->surfacefriction;	v[1] = st->ducktime;	v[2] = st->ducking;	v[3] = st->ducked;
+	v[4] = st->msec_carry;	v[5] = st->oldbuttons;	v[6] = st->stamina;	v[7] = st->rampoff;
+	v[8] = st->boardcount;	v[9] = st->rampcontact;	v[10] = st->srcladder;
+	VectorCopy(st->srcladdernormal, v+11);
+	v[14] = st->landticks;	//Patch 882
+	v[15] = st->waterjumpremaining;
+	Vector2Copy(st->waterjumpdir, v+16);
+	{
+		size_t len = SV_PMTokens(names, v, countof(names), out, outsz);
+		if (len && (st->movekeys || st->movelegs))	//Patch 3045: only the new ahop has any, and only then is it said
+		{
+			if (Q_snprintfz(out + len, outsz - len, " mvkeys=%i mvlegs=%.9g", st->movekeys, st->movelegs))
+			{
+				*out = 0; return 0;
+			}
+			len = strlen(out);
+		}
+		return len;
+	}
+}
+
+size_t SV_PMStateTextForModel(const pmsourcestate_t *st, int model, char *out, size_t outsz)
+{
+	size_t len = SV_PMStateText(st, out, outsz);
+	if (!len || model != PHYSMODE_AG) return len;
+	if (Q_snprintfz(out + len, outsz - len, " agwaterjump=%i", st->agwaterjump ? 1 : 0))
+	{
+		*out = 0; return 0;
+	}
+	return strlen(out);
+}
+qboolean SV_PMStateParseForModel(const char *text, int model, pmsourcestate_t *st)
+{
+	const char *p;
+	char *end;
+	double value;
+	if (!text) return false;
+	p = text;
+	while ((p = strstr(p, "agwaterjump=")))
+	{
+		if (p == text || p[-1] == ' ') break;
+		p += 12;
+	}
+	if (model == PHYSMODE_SOURCE) return !p && SV_PMStateParse(text, st);
+	if (model != PHYSMODE_AG || !p || !SV_PMStateHasWater(text) || !SV_PMStateParse(text, st)) return false;
+	value = strtod(p + 12, &end);
+	if (end == p + 12 || (*end && *end != ' ') || (value != 0 && value != 1) || strstr(end, "agwaterjump=")) return false;
+	st->agwaterjump = value != 0;
+	return true;
+}
+
+//Chunk idx of text, split at spaces, each at most 240 chars: infokey's buffer is 256.
+qboolean SV_PMTextChunk(const char *text, int idx, char *out, size_t outsz)
+{
+	const char *s = text, *e, *brk;
+	*out = 0;
+	for (;;)
+	{
+		if (!*s)
+			return false;
+		e = s;
+		brk = NULL;
+		while (*e && e - s < 240)
+		{
+			if (*e == ' ')
+				brk = e;
+			e++;
+		}
+		if (*e && brk)
+			e = brk;	//cut at the last token boundary
+		if (!idx--)
+		{
+			if ((size_t)(e - s) >= outsz)
+				return false;
+			memcpy(out, s, e - s);
+			out[e - s] = 0;
+			return true;
+		}
+		s = (*e == ' ') ? e+1 : e;
+	}
+}
+
+/* The reader's half (pm_recsim).  Tokens matched BY NAME; returns how many of
+   the table's names the text supplied (missing ones keep *v's prior value). */
+int SV_PMPinParse(const char *text, float *v)
+{
+	int i, found = 0;
+	qboolean seen[SV_PMPIN_COUNT] = {0};	//Patch 882: a repeated name counts once
+	char tok[64];
+	const char *s = text;
+	while (*s)
+	{
+		const char *e = s, *eq;
+		while (*e && *e != ' ') e++;
+		if (e - s > 0 && e - s < (int)sizeof(tok))
+		{
+			memcpy(tok, s, e - s);
+			tok[e - s] = 0;
+			eq = strchr(tok, '=');
+			if (eq)
+				for (i = 0; i < SV_PMPIN_COUNT; i++)
+					if (!strncmp(tok, sv_pmpin_names[i], eq - tok) && !sv_pmpin_names[i][eq - tok])
+						{ v[i] = atof(eq + 1); found += !seen[i]; seen[i] = true; break; }
+		}
+		s = *e ? e + 1 : e;
+	}
+	return found;
+}
+
+//Patch 882: how many of the table's first `below` names the text supplies, each once -- an
+//exact replay needs every name its version publishes, and later names cannot stand in for them.
+int SV_PMPinNamesBelow(const char *text, int below)
+{
+	qboolean seen[SV_PMPIN_COUNT] = {0};
+	int i, n = 0;
+	char tok[64];
+	const char *s = text;
+	while (*s)
+	{
+		const char *e = s, *eq;
+		while (*e && *e != ' ') e++;
+		if (e - s > 0 && e - s < (int)sizeof(tok))
+		{
+			memcpy(tok, s, e - s);
+			tok[e - s] = 0;
+			eq = strchr(tok, '=');
+			if (eq)
+				for (i = 0; i < below && i < SV_PMPIN_COUNT; i++)
+					if (!strncmp(tok, sv_pmpin_names[i], eq - tok) && !sv_pmpin_names[i][eq - tok])
+						{ n += !seen[i]; seen[i] = true; break; }
+		}
+		s = *e ? e + 1 : e;
+	}
+	return n;
+}
+
+//The inverse of SV_PMPinFill, for a replay: movevars and the pmove inputs.
+//gamespeed, svmaxvel and the trace cvars are the caller's (not movevars).
+void SV_PMPinApply(const float *v)
+{
+	const float *o = v + 4;
+	movevars.sourceversion = PMSRC_PINPLAYS(v[0]);
+	movevars.physicsmode = v[1];	pmove.pm_type = v[2];
+	pmove.player_mins[0] = *o++;	pmove.player_mins[1] = *o++;
+	pmove.player_maxs[0] = *o++;	pmove.player_maxs[1] = *o++;	pmove.capsule = *o++;
+	o += 4;	//svmaxvel trisoup rotboxes portalcsg
+	movevars.gravity = *o++;	movevars.stopspeed = *o++;	movevars.maxspeed = *o++;	movevars.spectatormaxspeed = *o++;
+	movevars.accelerate = *o++;	movevars.airaccelerate = *o++;	movevars.wateraccelerate = *o++;	movevars.friction = *o++;
+	movevars.waterfriction = *o++;	movevars.flyfriction = *o++;	movevars.entgravity = *o++;	movevars.bunnyspeedcap = *o++;
+	movevars.watersinkspeed = *o++;	movevars.ktjump = *o++;	movevars.edgefriction = *o++;	movevars.walljump = *o++;
+	movevars.slidefix = *o++;	movevars.airstep = *o++;	movevars.pground = *o++;	movevars.stepdown = *o++;
+	movevars.slidyslopes = *o++;	movevars.autobunny = *o++;	movevars.bunnyfriction = *o++;	movevars.stepheight = *o++;
+	movevars.ticrate = *o++;	movevars.maxairspeed = *o++;	movevars.jumpvelocity = *o++;	movevars.standablenormal = *o++;
+	movevars.bounce = *o++;	movevars.maxvelocity = *o++;	movevars.standheight = *o++;	movevars.duckheight = *o++;
+	movevars.duckspeed = *o++;	movevars.viewheight = *o++;	movevars.duckviewheight = *o++;	movevars.noclipspeed = *o++;
+	movevars.stamina = *o++;	movevars.staminajumpcost = *o++;	movevars.staminalandcost = *o++;	movevars.staminarecovery = *o++;
+	movevars.normalizejump = *o++;	movevars.jumpaddrise = *o++;	movevars.jumpzoffset = *o++;	movevars.walkspeed = *o++;
+	movevars.groundtracedist = *o++;	movevars.bumpcount = *o++;	movevars.snaptoground = *o++;	movevars.groundquadrants = *o++;
+	movevars.fixslopes = *o++;	movevars.fixedges = *o++;	movevars.fixrampbugs = *o++;	movevars.rampretrace = *o++;
+	movevars.viewscale = *o++;	movevars.ladders = *o++;	movevars.ladderdampen = *o++;	movevars.ladderangle = *o++;
+	movevars.slide = *o++;
+	//Patch 882: bounded as SV_RunCmd bounds them; a file's float is not trusted to cast
+	pmove.momlimit = (o[0] > 0 && o[0] < 512) ? (int)o[0] : 0;	o++;
+	pmove.momcool = (o[0] > 0 && o[0] <= 60) ? o[0] : 0;	o++;
+	pmove.momslide = (o[0] > 0 && o[0] < 16) ? (int)o[0] : 0;	o++;
+	movevars.walkkeyspeed = (o[0] > 0 && o[0] < 100) ? o[0] : 0;	o++;
+	if (o - v != SV_PMPIN_COUNT)
+		Sys_Error("SV_PMPinApply: %i values for %i names", (int)(o - v), SV_PMPIN_COUNT);
+	//Patch 1589: a pin names no profile; a live server's own must not reach a replay.
+	movevars.agprofile = 0;
+	movevars.profilekind = PMPROFILE_NONE;
+}
+
+//Patch 882: does a state text carry landticks (required for an exact replay at mover 10)?
+qboolean SV_PMStateHasLand(const char *text)
+{
+	const char *p = text;
+	while ((p = strstr(p, "landticks=")))
+	{
+		if (p == text || p[-1] == ' ')
+			return true;
+		p += 10;
+	}
+	return false;
+}
+
+//P916: old seeds omit the assist entirely; v11 must carry all three values.
+qboolean SV_PMStateHasWater(const char *text)
+{
+	const char *names[] = {"wjtime=", "wjx=", "wjy="};
+	int i;
+	for (i = 0; i < countof(names); i++)
+	{
+		const char *p = text;
+		while ((p = strstr(p, names[i])))
+		{
+			if (p == text || p[-1] == ' ')
+				break;
+			p += strlen(names[i]);
+		}
+		if (!p)
+			return false;
+	}
+	return true;
+}
+
+//The Source movement's carried state from SV_PMStateText's tokens; false if any is missing.
+qboolean SV_PMStateParse(const char *text, pmsourcestate_t *st)
+{
+	static const char *names[] = {"surfacefriction", "ducktime", "ducking", "ducked",
+		"msec_carry", "oldbuttons", "stamina", "rampoff", "boardcount", "rampcontact",
+		"srcladder", "ladnx", "ladny", "ladnz"};
+	float v[countof(names)];
+	int i, found = 0;
+	for (i = 0; i < (int)countof(names); i++)
+	{
+		const char *p = text;
+		size_t n = strlen(names[i]);
+		v[i] = 0;
+		while ((p = strstr(p, names[i])))
+		{
+			if ((p == text || p[-1] == ' ') && p[n] == '=')
+				{ v[i] = atof(p + n + 1); found++; break; }
+			p += n;
+		}
+	}
+	memset(st, 0, sizeof(*st));
+	st->surfacefriction = v[0];	st->ducktime = v[1];	st->ducking = v[2] != 0;	st->ducked = v[3] != 0;
+	st->msec_carry = v[4];	st->oldbuttons = v[5];	st->stamina = v[6];	st->rampoff = v[7];
+	st->boardcount = v[8];	st->rampcontact = v[9];	st->srcladder = v[10] != 0;
+	VectorCopy(v+11, st->srcladdernormal);
+	//Patch 882: optional -- a state from before it has no cooldown to honour.
+	st->landticks = PMLIM_LANDMAX;
+	{
+		const char *p = text;
+		while ((p = strstr(p, "landticks=")))
+		{
+			if (p == text || p[-1] == ' ')
+			{
+				char *end;
+				double lt = strtod(p + 10, &end);
+				if (end == p + 10 || (*end && *end != ' ' && *end != '\r' && *end != '\n') ||
+					!(lt >= 0 && lt <= PMLIM_LANDMAX))
+					return false;	//present and unreadable: the state is not known
+				st->landticks = (int)lt;
+				break;
+			}
+			p += 10;
+		}
+	}
+	{
+		const char *waternames[] = {"wjtime=", "wjx=", "wjy="};
+		float w[3] = {0, 0, 0};
+		int present = 0;
+		for (i = 0; i < countof(waternames); i++)
+		{
+			const char *p = text;
+			size_t n = strlen(waternames[i]);
+			while ((p = strstr(p, waternames[i])))
+			{
+				if (p == text || p[-1] == ' ')
+				{
+					char *end;
+					double val = strtod(p+n, &end);
+					w[i] = val;
+					if (end == p+n || (*end && *end != ' ' && *end != '\r' && *end != '\n') ||
+						IS_NAN(w[i]) || (i == 0 ? (w[i] < 0 || w[i] > 2) : fabs(w[i]) > 50))
+						return false;
+					present++;
+					break;
+				}
+				p += n;
+			}
+		}
+		if (present && present != 3)
+			return false;
+		st->waterjumpremaining = w[0];
+		Vector2Copy(w+1, st->waterjumpdir);
+	}
+	{	//Patch 3045: absent is 0, as in every state from before it. One without the other is not known.
+		const char *keynames[] = {"mvkeys=", "mvlegs="};
+		int present = 0;
+		for (i = 0; i < countof(keynames); i++)
+		{
+			const char *p = text;
+			size_t n = strlen(keynames[i]);
+			while ((p = strstr(p, keynames[i])))
+			{
+				if (p == text || p[-1] == ' ')
+				{
+					char *end;
+					double val = strtod(p+n, &end);
+					if (end == p+n || (*end && *end != ' ' && *end != '\r' && *end != '\n') ||
+						!(val >= 0 && val <= (i ? PMLEGS_MAX : PMKEYS_ALL)) || (!i && val != (int)val))
+						return false;
+					if (i)
+						st->movelegs = val;
+					else
+						st->movekeys = (int)val;
+					present++;
+					break;
+				}
+				p += n;
+			}
+		}
+		if (present && present != 2)
+			return false;
+	}
+	return found == (int)countof(names);
+}
+
+//FNV-1a over the physent list AddAllLinksToPmove built (the world, [0], is fixed),
+//field by field so struct padding cannot enter it.  Folded to 24 bits: QC floats.
+unsigned int SV_PhysentDigest(void)
+{
+	unsigned int h = 2166136261u;
+	int i;
+#define PD(p,n) do { const qbyte *b_ = (const qbyte*)(p); size_t n_ = (n); while (n_--) { h ^= *b_++; h *= 16777619u; } } while(0)
+	PD(&pmove.onladder, sizeof(pmove.onladder));
+	for (i = 1; i < pmove.numphysent; i++)
+	{
+		const physent_t *pe = &pmove.physents[i];
+		const char *mn = pe->model ? pe->model->name : "";
+		/* Patch 352: numbered from the first non-client edict, not absolutely --
+		   map entities follow the reserved player slots (32 on a lobby, 2 by
+		   default), and a digest that changes with the slot count checks nothing. */
+		{
+			unsigned int rel = pe->info > (unsigned int)sv.allocated_client_slots
+			                 ? pe->info - sv.allocated_client_slots : (pe->info | 0x80000000u);
+			PD(&rel, sizeof(rel));
+		}
+		PD(&pe->nonsolid, 1);	PD(&pe->isportal, 1);	PD(&pe->slideflags, 1);
+		if (movevars.physicsmode == PHYSMODE_SOURCE && movevars.sourceversion >= 4 && pe->isportal)
+		{
+			PD(pe->portalhalf, sizeof(pe->portalhalf));
+			PD(pe->portaltransform, sizeof(pe->portaltransform));
+		}
+		PD(&pe->forcecontentsmask, sizeof(pe->forcecontentsmask));
+		PD(pe->origin, sizeof(vec3_t));	PD(pe->angles, sizeof(vec3_t));
+		PD(pe->mins, sizeof(vec3_t));	PD(pe->maxs, sizeof(vec3_t));
+		PD(&pe->scale, sizeof(pe->scale));
+		PD(mn, strlen(mn));
+	}
+#undef PD
+	return (h ^ (h >> 24)) & 0xffffff;
+}
+
 void QDECL SV_NQPhysicsUpdate(cvar_t *var, char *oldvalue)
 {
+	unsigned int i;
 	if (svs.gametype != GT_PROGS)
 		var->ival = 0;	//nope, not a thing.
 	else
@@ -53,6 +776,11 @@ void QDECL SV_NQPhysicsUpdate(cvar_t *var, char *oldvalue)
 				var->ival = 1;
 		}
 	}
+	// P1055: world-frame physics bypasses command admission, even without a
+	// new client packet. Do not leave cached readiness or a live grant behind.
+	if (var->ival && sv.state == ss_active)
+		for (i = 0; i < sv.allocated_client_slots; ++i)
+			SV_TASInvalidate(&svs.clients[i]);
 }
 
 extern cvar_t dpcompat_nopreparse;
@@ -77,6 +805,7 @@ cvar_t	sv_showpredloss		= CVARD("sv_showpredloss", "0", "Print messages whenever
 cvar_t	sv_cheatpc				= CVARD("sv_cheatpc", "125", "If the client tried to claim more than this percentage of time within any speed-cheat period, the client will be deemed to have cheated.");
 cvar_t	sv_cheatspeedchecktime	= CVARD("sv_cheatspeedchecktime", "30", "The interval between each speed-cheat check.");
 #endif
+cvar_t	sv_tickparts			= CVARFD("sv_tickparts", "1", CVAR_SERVERINFO, "Server setting: process player input one movement tick at a time so triggers and recording act on every tick. 0 off, 1 on.");
 cvar_t	sv_playermodelchecks	= CVAR("sv_playermodelchecks", "0");
 cvar_t	sv_ping_ignorepl		= CVARD("sv_ping_ignorepl", "0", "If 1, ping times reported for players will ignore the effects of packetloss on ping times. 0 is slightly more honest, but less useful for connection diagnosis.");
 cvar_t	sv_protocol_nq			= CVARD("sv_protocol_nq", "", "Specifies the default protocol to use for new NQ clients. This is only relevent for clients that do not report their supported protocols. Supported values are\n0 = autodetect\n15 = vanilla\n666 = fitzquake\n999 = rmq protocol\nThe sv_bigcoords cvar forces upgrades as required.");
@@ -129,6 +858,7 @@ extern cvar_t	pm_walljump;
 extern cvar_t	pm_watersinkspeed;
 extern cvar_t	pm_flyfriction;
 extern cvar_t	pm_edgefriction;
+extern cvar_t	sv_stopspeed, sv_accelerate, sv_airaccelerate, sv_wateraccelerate, sv_friction, sv_waterfriction;
 cvar_t sv_pushplayers = CVAR("sv_pushplayers", "0");
 
 //yes, realip cvars need to be fully initialised or realip will be disabled
@@ -256,13 +986,57 @@ void SV_New_f (void)
 	client_t *split;
 	unsigned int fteext1, fteext2, ezext1, vers;	//reported to client
 
+	{	//Patch 1589: an older client would refuse the identity or predict without its rules.
+		const pmprofile_t *prof = PM_ProfileByIdentity(InfoBuf_ValueForKey(&svs.info, "*movementprofile"));
+		if (prof && prof->since > atoi(InfoBuf_ValueForKey(&host_client->userinfo, "*pmprofile")) && prof->since > 1542)
+		{
+			SV_ClientPrintf(host_client, PRINT_HIGH, "The %s movement profile needs a newer client.\n", prof->selector);
+			SV_DropClient(host_client);
+			return;
+		}
+		//Patch 1591: an older AG mover never autohops, so it would mispredict every held-jump landing.
+		if (prof && PM_ProfileGoldSrc(prof->kind) && pm_autobunny.value &&
+			atoi(InfoBuf_ValueForKey(&host_client->userinfo, "*pmprofile")) < PMAG_AUTOHOPVERSION)
+		{
+			SV_ClientPrintf(host_client, PRINT_HIGH, "The %s movement profile needs a newer client (autohop).\n", prof->selector);
+			SV_DropClient(host_client);
+			return;
+		}
+	}
+	// A version pin tells a client what to predict, not whether it knows how.
+	if (movevars.physicsmode == PHYSMODE_SOURCE && SV_SourceVersion() >= 24 && !PMSRC_IS_TRIAL(SV_SourceVersion()) &&
+		atoi(InfoBuf_ValueForKey(&host_client->userinfo, "*pmsource")) < SV_SourceVersion())
+	{
+		if (SV_SourceVersion() == 24)
+			SV_ClientPrintf(host_client, PRINT_HIGH, "Surf movement 24 requires an updated World of Surf client. Please update and reconnect.\n");
+		else	//Patch 3042. The words are for a game up to 0.2.21: it looks for an update when it starts, at the title screen every ten minutes only.
+			SV_ClientPrintf(host_client, PRINT_HIGH, "This server has the new player movement (%i), and your World of Surf is too old for it. Restart the game so that it updates itself, then join again. If you turned updates off: F2, Updates.\n", SV_SourceVersion());
+		SV_DropClient(host_client);
+		return;
+	}
+	//Patch 3042: the new movement on trial; both sides must be builds of the same trial.
+	if (SV_MoverTrialOn() &&
+		atoi(InfoBuf_ValueForKey(&host_client->userinfo, "*pmtrial")) != PMSRC_TRIAL_BASE)
+	{
+		SV_ClientPrintf(host_client, PRINT_HIGH, "This server tries out a new movement. It needs the same test build as the server's.\n");
+		SV_DropClient(host_client);
+		return;
+	}
+	if (movevars.physicsmode == PHYSMODE_AG &&
+		strcmp(InfoBuf_ValueForKey(&host_client->userinfo, "*agmove"), "1"))
+	{
+		SV_ClientPrintf(host_client, PRINT_HIGH, "Experimental AG movement requires an AG-v1 capable client.\n");
+		SV_DropClient(host_client);
+		return;
+	}
+	if (host_client->state == cs_spawned)
+		return;	//they're already playing, so don't change anything.
+
 	host_client->prespawn_stage = PRESPAWN_INVALID;
 	host_client->prespawn_idx = 0;
+	host_client->spawnfinished = false;
 
 	host_client->isindependant = false;
-
-	if (host_client->state == cs_spawned)
-		return;
 
 	if (host_client->redirect)
 	{
@@ -555,8 +1329,12 @@ void SVNQ_New_f (void)
 	unsigned int modelcount, soundcount;
 	extern cvar_t allow_download;
 
+	if (host_client->state == cs_spawned)
+		return;	//FTESurf: they're already playing, so don't change anything (as SV_New_f).
+
 	host_client->prespawn_stage = PRESPAWN_INVALID;
 	host_client->prespawn_idx = 0;
+	host_client->spawnfinished = false;
 
 	host_client->isindependant = false;
 
@@ -975,14 +1753,16 @@ void SVQ2_ConfigStrings_f (void)
 
 	if (host_client->state != cs_connected)
 	{
-		Con_DPrintf ("configstrings not valid -- already spawned\n");
+		if (SV_ClientMayDPrint(host_client))
+			Con_DPrintf ("configstrings not valid -- already spawned\n");
 		return;
 	}
 
 	// handle the case of a level changing while a client was connecting
 	if ( atoi(Cmd_Argv(1)) != svs.spawncount )
 	{
-		Con_DPrintf ("SV_Configstrings_f from different level\n");
+		if (SV_ClientMayDPrint(host_client))
+			Con_DPrintf ("SV_Configstrings_f from different level\n");
 		SV_New_f ();
 		return;
 	}
@@ -1084,14 +1864,16 @@ void SVQ2_BaseLines_f (void)
 
 	if (host_client->state != cs_connected)
 	{
-		Con_Printf ("baselines not valid -- already spawned\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("baselines not valid -- already spawned\n");
 		return;
 	}
 
 	// handle the case of a level changing while a client was connecting
 	if ( atoi(Cmd_Argv(1)) != svs.spawncount )
 	{
-		Con_Printf ("SV_Baselines_f from different level\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("SV_Baselines_f from different level\n");
 		SV_New_f ();
 		return;
 	}
@@ -1165,7 +1947,33 @@ void SVQW_Modellist_f (void)
 	host_client->prespawn_allow_modellist = true;
 }
 
-void SV_SendClientPrespawnInfo(client_t *client)
+/*FTESurf Patch 2786: the sign-on goes out one reliable message at a time, and the next waits for the client to acknowledge
+  it: a round trip each, and up to 80 ms more, as a client that is loading answers 12.5 times a second. Each held some 720
+  bytes, so surf_trick_xmasjungle's 25 KB took 35 of them: 4.4 seconds of every join and map change at 100 ms ping, 7.8 at
+  200. A client that can put a split packet together again (NCF_FRAGABLE) gets as much at once as a new TCP connection
+  would. From its spawn on a message is one packet again: what is lost with a part of it is all of it.
+  Patch 2788: until then one that did not arrive goes again in smaller parts (Netchan_MessageCut).*/
+#define SIGNON_PACKETS 10
+static void SV_SignonMessageSize(client_t *client)
+{
+	netchan_t *chan = &client->netchan;
+	if (client->state >= cs_spawned)
+	{
+		if (client->signonmsgsize && !client->num_backbuf && chan->message.cursize <= client->signonmsgsize/2)
+		{
+			chan->message.maxsize = client->signonmsgsize;
+			client->signonmsgsize = 0;
+		}
+	}
+	else if (!client->signonmsgsize/*the probes raise mtu_cur meanwhile*/ && ISQWCLIENT(client) && (chan->flags & NCF_FRAGABLE)
+		&& chan->message.maxsize && chan->message.maxsize < SIGNON_PACKETS*chan->mtu_cur && SIGNON_PACKETS*chan->mtu_cur < sizeof(chan->message_buf)/2)
+	{
+		client->signonmsgsize = chan->message.maxsize;
+		chan->message.maxsize = SIGNON_PACKETS*chan->mtu_cur;
+	}
+}
+
+static void SV_WriteClientPrespawnInfo(client_t *client, int maxsize)
 {
 	qboolean started;
 	int i;
@@ -1173,25 +1981,8 @@ void SV_SendClientPrespawnInfo(client_t *client)
 	staticsound_state_t *sound;
 	edict_t *ent;
 	svcustomtents_t *ctent;
-	int maxsize;
 	//much of this function is written to fill packets enough to overflow them (assuming max packet sizes are large enough), but some bits are lazy and just backbuffer as needed.
 	//FIXME: have per-stage indicies, to allow returning to a previous stage when new precaches or whatever get added
-
-	if (client->num_backbuf || client->prespawn_stage == PRESPAWN_COMPLETED)
-	{
-		//don't spam too much.
-		return;
-	}
-
-	//just because we CAN generate huge messages doesn't mean that we should.
-	//try to keep packets within reasonable sizes so that we don't trigger insane burst+packetloss on map changes.
-	maxsize = client->netchan.message.maxsize/2;
-	if (client->netchan.mtu_cur && maxsize > client->netchan.mtu_cur-200)
-	{
-		maxsize = client->netchan.mtu_cur-200;
-		if (maxsize < 500)
-			maxsize = 500;
-	}
 
 	if (client->prespawn_stage == PRESPAWN_PROTOCOLSWITCH)
 	{
@@ -1233,7 +2024,8 @@ void SV_SendClientPrespawnInfo(client_t *client)
 			}
 			else if (client->prespawn_idx == 2)
 			{
-				static const char *prioritykeys[] = {"*", "fpd", "teamplay", "deathmatch", "maxfps", NULL};	//make sure these are in there.
+				// Closed AG context must accompany *movementprofile before the first active command.
+				static const char *prioritykeys[] = {"*", "fpd", "teamplay", "deathmatch", "maxfps", "pm_physicsmode", "pm_agversion", "pm_ticrate", NULL};	//make sure these are in there.
 				static const char *ignorekeys[] = {"mapname"/*here for q3, useless for qw*/, NULL};
 				if (!ISNQCLIENT(client) || (client->fteprotocolextensions & PEXT_CSQC) || (client->fteprotocolextensions2 & PEXT2_PREDINFO))
 				{	//nq does not normally get serverinfo sent to it.
@@ -1241,6 +2033,7 @@ void SV_SendClientPrespawnInfo(client_t *client)
 					Info_SetValueForStarKey(buffer, "*z_ext", va("%i", client->zquake_extensions), sizeof(buffer)); //should already be in there, so this should only ever make it shorter.
 					ClientReliableWrite_Begin(client, svc_stufftext, 20 + i);
 					ClientReliableWrite_String (client, va("fullserverinfo \"%s\"\n", buffer) );
+					client->ncspeed_spawn = -1;	//FTESurf Patch 1383: a reconnect on this map hears the shared one
 				}
 			}
 			else if (client->prespawn_idx == 3)
@@ -1362,6 +2155,11 @@ void SV_SendClientPrespawnInfo(client_t *client)
 	}
 #endif
 
+	//FTESurf Patch 362: the list stages write straight into the message, so without this they
+	//overtake a fullserverinfo that went to the backbuf.  The client's csprogs download check and
+	//CSQC start both read serverinfo when the lists complete, and found none (measured: 0 keys).
+	if (client->num_backbuf)
+		return;
 	if (client->prespawn_stage == PRESPAWN_SOUNDLIST)
 	{
 		if (ISQWCLIENT(client))
@@ -1501,6 +2299,8 @@ void SV_SendClientPrespawnInfo(client_t *client)
 	}
 #endif
 
+	if (client->num_backbuf)
+		return;	//Patch 362: see PRESPAWN_SOUNDLIST
 	if (client->prespawn_stage == PRESPAWN_MODELLIST)
 	{
 		if (ISQWCLIENT(client))
@@ -1975,6 +2775,42 @@ void SV_SendClientPrespawnInfo(client_t *client)
 	}
 }
 
+void SV_SendClientPrespawnInfo(client_t *client)
+{
+	sizebuf_t *msg = &client->netchan.message;
+	int maxsize, limit, was;
+
+	SV_SignonMessageSize(client);
+
+	if (client->num_backbuf || client->prespawn_stage == PRESPAWN_COMPLETED)
+	{
+		//don't spam too much.
+		return;
+	}
+
+	//just because we CAN generate huge messages doesn't mean that we should.
+	//try to keep packets within reasonable sizes so that we don't trigger insane burst+packetloss on map changes.
+	maxsize = (client->signonmsgsize?client->signonmsgsize:msg->maxsize)/2;
+	if (client->netchan.mtu_cur && maxsize > client->netchan.mtu_cur-200)
+	{
+		maxsize = client->netchan.mtu_cur-200;
+		if (maxsize < 500)
+			maxsize = 500;
+	}
+	if (!client->signonmsgsize)
+	{
+		SV_WriteClientPrespawnInfo(client, maxsize);
+		return;
+	}
+	limit = msg->maxsize - MAX_QWMSGLEN;	//room for what one step writes past its size
+	do
+	{	//as many of those as the message holds
+		was = msg->cursize;
+		Netchan_MessageCut(&client->netchan, maxsize);
+		SV_WriteClientPrespawnInfo(client, was + maxsize);
+	} while (msg->cursize > was && msg->cursize < limit && !client->num_backbuf && client->prespawn_stage != PRESPAWN_COMPLETED);
+}
+
 /*
 ==================
 SV_PreSpawn_f
@@ -1986,19 +2822,22 @@ void SVQW_PreSpawn_f (void)
 
 	if (host_client->state != cs_connected)
 	{
-		Con_Printf ("prespawn not valid -- already spawned\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("prespawn not valid -- already spawned\n");
 		return;
 	}
 	if (host_client->prespawn_stage != PRESPAWN_MAPCHECK)
 	{
-		Con_Printf("Wrong stage for prespawn command\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf("Wrong stage for prespawn command\n");
 		return;
 	}
 
 	// handle the case of a level changing while a client was connecting
 	if ( atoi(Cmd_Argv(1)) != svs.spawncount)
 	{
-		Con_Printf ("SV_PreSpawn_f from different level\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("SV_PreSpawn_f from different level\n");
 		//FIXME: we shouldn't need the following line.
 		SV_New_f ();
 		return;
@@ -2052,12 +2891,14 @@ void SVQW_Spawn_f (void)
 
 	if (host_client->state != cs_connected)
 	{
-		Con_Printf ("Spawn not valid -- already spawned\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("Spawn not valid -- already spawned\n");
 		return;
 	}
 	if (host_client->prespawn_stage <= PRESPAWN_SPAWN)
 	{
-		Con_Printf ("%s sent spawn without prespawn!\n", host_client->name);
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("%s sent spawn without prespawn!\n", host_client->name);
 		SV_New_f ();
 		return;
 	}
@@ -2065,7 +2906,8 @@ void SVQW_Spawn_f (void)
 // handle the case of a level changing while a client was connecting
 	if ( atoi(Cmd_Argv(1)) != svs.spawncount)
 	{
-		Con_Printf ("SV_Spawn_f from different level\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("SV_Spawn_f from different level\n");
 		SV_New_f ();
 		return;
 	}
@@ -2128,6 +2970,7 @@ void SVQW_Spawn_f (void)
 			if (split->spawned)	//minimal setup
 			{
 				split->entgravity = ent->xv->gravity;
+				SV_BankGravitySelect(split);
 				split->maxspeed = ent->xv->maxspeed;
 #ifdef HEXEN2
 				split->playerclass = ent->xv->playerclass;
@@ -2196,6 +3039,12 @@ void SVQW_Spawn_f (void)
 //			else
 //				SV_PrintToClient(host_client, PRINT_LOW, CON_NOTICE"Movement prediction works, yay this server is awesome and good and all that is right with the world\n");
 		}
+	}
+
+	if (!host_client->controller)
+	{	//'begin' can start them now.
+		host_client->spawnfinished = true;
+		host_client->spawnfinishedcount = svs.spawncount;
 	}
 }
 
@@ -2514,6 +3363,7 @@ SV_Begin_f
 void SV_Begin_f (void)
 {
 	client_t	*split;
+	client_t	*controller = host_client->controller?host_client->controller:host_client;
 	unsigned pmodel = 0, emodel = 0;
 
 	if (!SV_CheckRealIP(host_client, true))
@@ -2529,16 +3379,29 @@ void SV_Begin_f (void)
 	if (host_client->state == cs_spawned)
 		return; // don't begin again
 
-	for (split = host_client; split; split = split->controlled)
-		split->state = cs_spawned;
-
 	// handle the case of a level changing while a client was connecting
 	if ( atoi(Cmd_Argv(1)) != svs.spawncount)
-	{
-		Con_Printf ("SV_Begin_f from different level\n");
+	{	//check this first, because SV_New_f does nothing for a client that's already spawned.
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("SV_Begin_f from different level\n");
 		SV_New_f ();
 		return;
 	}
+
+	//'spawn' sets up their entity, so don't start them without it. q2 doesn't have that command.
+	if (!ISQ2CLIENT(host_client) && (!controller->spawnfinished || controller->spawnfinishedcount != svs.spawncount))
+	{
+		if (SV_ClientMayDPrint(host_client))
+			Con_DPrintf ("%s sent begin without spawn\n", host_client->name);
+		if (host_client == controller && host_client->prespawn_stage == PRESPAWN_INVALID)
+			SV_New_f ();	//they haven't started joining. otherwise let them carry on.
+		return;
+	}
+	if (host_client == controller)
+		host_client->spawnfinished = false;
+
+	for (split = host_client; split; split = split->controlled)
+		split->state = cs_spawned;
 
 	for (split = host_client; split; split = split->controlled)
 	{	//tell the gamecode they're ready
@@ -2607,7 +3470,9 @@ void SV_DarkPlacesDownloadChunk(client_t *cl, sizebuf_t *msg)
 		size = MAXDPDOWNLOADCHUNK;
 
 	start = VFS_TELL(cl->download);
-	if (start+size > cl->downloadsize)	//clamp to the size of the file.
+	if (start < 0 || start >= cl->downloadsize)
+		size = 0;	//their acks can put us past the end.
+	else if (size > cl->downloadsize - start)	//clamp to the size of the file.
 		size = cl->downloadsize - start;
 
 	size = VFS_READ(cl->download, buffer, size);
@@ -2638,7 +3503,9 @@ void SV_DarkPlacesDownloadAck(client_t *cl)
 	if (!cl->download)
 		return;
 
-	if (start == cl->downloadsize && !size)
+	//FTESurf P2025: finishing hashes the whole file, so only once the client has asked for the data (sv_startdownload)
+	//and acknowledged all of it; an early "all done" is handled as packet loss below.
+	if (start == cl->downloadsize && !size && cl->downloadstarted && cl->downloadacked == cl->downloadsize)
 	{
 		char *s;
 		const hashfunc_t *hfunc = &hash_crc16;
@@ -2813,7 +3680,13 @@ void SV_NextDownload_f (void)
 	}
 #endif
 
-	r = host_client->downloadsize - host_client->downloadcount;
+	//limit it before storing it, as what's left of a big file won't fit in an int.
+	if (host_client->downloadcount >= host_client->downloadsize)
+		r = 0;
+	else if (host_client->downloadsize - host_client->downloadcount > 768)
+		r = 768;
+	else
+		r = host_client->downloadsize - host_client->downloadcount;
 	/*
 #ifdef PEXT_ZLIBDL
 	if (host_client->protocolextensions & PEXT_ZLIBDL)
@@ -2827,6 +3700,8 @@ void SV_NextDownload_f (void)
 	if (r > 768)
 		r = 768;
 	r = VFS_READ (host_client->download, buffer, r);
+	if (r < 0)
+		r = 0;	//read error
 	ClientReliableWrite_Begin (host_client, ISQ2CLIENT(host_client)?svcq2_download:svc_download, 6+r);
 	ClientReliableWrite_Short (host_client, r);
 
@@ -2886,6 +3761,165 @@ void VARGS OutofBandPrintf(netadr_t *where, char *fmt, ...)
 }
 
 /*
+  FTESurf Patch 418: ONE TIDY END FOR AN UPLOAD, because there are three ways
+  out and before this they did three different subsets of the same four things:
+  `snap` cleared the name and left the handle open with the part file on disk,
+  the drop path closed the handle and removed whatever the name said BY THEN,
+  and a new request overwrote the name from under a live stream.  The partial
+  goes for the reason SV_DropClient gives: a truncated sidecar beside a
+  recording is read as a digest mismatch, which is the shape of an accusation.
+*/
+/*
+  Silence, not duration: refreshed by every chunk taken below.  A sidecar is one
+  768-byte chunk per round trip -- 25s at 30ms, 80s at 150ms, measured off the
+  netchan -- so a slow link is nowhere near this, and an armed destination the
+  client never answers stops being writable.
+*/
+#define SV_UPLOADWAIT	120
+#define SV_UPLOADASK	15	/*...and how long an ASKED-FOR one waits for its first chunk*/
+
+qboolean SV_UploadStale (client_t *cl)
+{
+	/*
+	  TWO CLOCKS, because two different things are being waited on.
+
+	  With a handle open, bytes really are arriving and the wait is the rest of
+	  the transfer: 120 s of SILENCE, refreshed by every chunk.  With no handle
+	  the wait is one round trip, and a client that is never going to answer --
+	  a journal over its own 4 MiB cap, a staged file already swept, a run whose
+	  evidence it simply declines -- would otherwise hold the destination for
+	  the full two minutes AND, through the in-flight guard, block the next
+	  runs' evidence behind it.  At twenty seconds a run that is six runs.
+	*/
+	if (!cl->upload)
+		return realtime - cl->uploadat > SV_UPLOADASK;
+	return realtime - cl->uploadat > SV_UPLOADWAIT;
+}
+
+/*
+  THE REQUEST STILL CARRIES NO PATH -- it carries the RUN and the KIND.
+
+  `rec_ul_send` used to be a bare word, and the client answered with the lowest
+  file it had armed.  That is wrong whenever the answer is late, which two
+  reviewers derived independently and which the transport makes ORDINARY: a run
+  ends, its sidecar goes out one chunk per round trip, the next run ends and
+  re-arms both slots, and the server's request for run A's JOURNAL is then
+  answered with run B's SIDECAR -- filed under run A's runid, where the checker
+  holds it against run A's signed journal digest and reports a mismatch about a
+  player who did nothing wrong.
+
+  The nonce is the run's own, which both ends already have (Patch 416), and the
+  kind comes from the extension of the destination the SERVER chose.  Neither
+  says anything about the client's filesystem.
+*/
+void SV_UploadAsk (client_t *cl)
+{
+	extern cvar_t sv_recupload_https;	//FTESurf Patch 1704
+	const char *kind = "";
+	size_t l = strlen(cl->uploadfn);
+
+	if (l > 5 && !strcmp(cl->uploadfn + l - 5, ".view"))
+		kind = "view";
+	else if (l > 4 && !strcmp(cl->uploadfn + l - 4, ".hid"))
+		kind = "hid";
+	if (!*kind || !*cl->uploadnonce)
+	{	/*SV_RecUpload_f validates both; this is the belt for a future caller*/
+		Con_DPrintf("SV_UploadAsk: %s has no run to ask about\n", cl->uploadfn);
+		return;
+	}
+	/*Old clients never offered the separate raw-upload consent control. Keep
+	  their angle sidecars, but do not request a raw journal from them.*/
+	if (!strcmp(kind, "hid") && strcmp(InfoBuf_ValueForKey(&cl->userinfo, "fshidhttp"), "1"))
+	{
+		Con_DPrintf("sv_recupload: raw journal not requested from legacy client\n");
+		Q_strncpyz(cl->uploadfn, cl->uploadnext, sizeof(cl->uploadfn));
+		*cl->uploadnext = 0;
+		if (*cl->uploadfn)
+			SV_UploadAsk(cl);
+		else
+			SV_UploadCancel(cl);
+		return;
+	}
+	/*P774: capable clients post journals to the fixed HTTPS collector. The
+	  basename still comes from SSQC's destination, not the client's path.
+	  No netchan destination remains armed and no empty .hid is published.
+	  FTESurf Patch 1704: views too, on a server with sv_recupload_https 1 (the
+	  official lobbies), from clients that say so (fsviewhttp); over the netchan 23
+	  of 51 asked views landed. The client queues its POSTs, so the journal after
+	  the view is asked for at once.*/
+	if (((!strcmp(kind, "hid") && !*cl->uploadnext &&
+		  !strcmp(InfoBuf_ValueForKey(&cl->userinfo, "fshidhttp"), "1")) ||
+		 (!strcmp(kind, "view") && sv_recupload_https.ival &&
+		  !strcmp(InfoBuf_ValueForKey(&cl->userinfo, "fsviewhttp"), "1"))) &&
+		!strncmp(cl->uploadfn, "data/evidence/", 14))
+	{
+		const char *map = cl->uploadfn + 14;
+		const char *slash = strchr(map, '/');
+		const char *p;
+		qboolean valid = true;
+		char mapname[65], runid[97], command[320];
+		size_t ext = strlen(kind) + 1;		/*".hid" or ".view"*/
+		size_t ml = slash ? (size_t)(slash - map) : 0;
+		size_t rl = (slash && strlen(slash + 1) > ext) ? strlen(slash + 1) - ext : 0;
+		for (p = map; slash && *p; p++)
+			if (!( (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+				(*p >= '0' && *p <= '9') || *p == '_' || *p == '-' || (*p == '+' && p < slash) || p == slash ||
+				(*p == '.' && (p < slash || p == cl->uploadfn + l - ext)) ))
+				valid = false;
+		if (valid && ml && ml < sizeof(mapname) && rl && rl < sizeof(runid) && *map != '+' && *map != '-' && *map != '.' && !strstr(map, ".."))	//surfd's MAP
+		{
+			Q_strncpyz(mapname, map, ml + 1);
+			Q_strncpyz(runid, slash + 1, rl + 1);
+			Q_snprintfz(command, sizeof(command), "rec_ul_http %s %s %s %s\n", cl->uploadnonce, kind, mapname, runid);
+			ClientReliableWrite_Begin(cl, svc_stufftext, strlen(command) + 2);
+			ClientReliableWrite_String(cl, command);
+			Con_Printf("sv_recupload: asked %s for %s over HTTPS\n", cl->name, cl->uploadfn);	//the route, in production logs
+			if (*cl->uploadnext)
+			{	//the journal after the view (SV_RecUpload_f's order)
+				Q_strncpyz(cl->uploadfn, cl->uploadnext, sizeof(cl->uploadfn));
+				*cl->uploadnext = 0;
+				SV_UploadAsk(cl);
+			}
+			else
+				SV_UploadCancel(cl);
+			return;
+		}
+	}
+	cl->uploadwant = true;
+	ClientReliableWrite_Begin (cl, svc_stufftext, 64);
+	ClientReliableWrite_String (cl, va("rec_ul_send %s %s\n", cl->uploadnonce, kind));
+}
+
+void SV_UploadPartName (client_t *cl, char *buf, size_t bufsize)
+{
+	Q_snprintfz(buf, bufsize, "%s.part", cl->uploadfn);
+}
+
+void SV_UploadCancel (client_t *cl)
+{
+	char part[MAX_QPATH+8];
+
+	if (cl->upload)
+	{
+		VFS_CLOSE(cl->upload);
+		cl->upload = NULL;
+		if (*cl->uploadfn)
+		{
+			SV_UploadPartName(cl, part, sizeof(part));
+			FS_Remove(part, FS_GAMEONLY);
+		}
+	}
+	*cl->uploadfn = 0;
+	*cl->uploadnext = 0;
+	cl->uploadgot = 0;
+	cl->uploadat = 0;
+	cl->uploadrec = false;
+	cl->uploadwant = false;
+	cl->uploadseq = -1;
+	*cl->uploadnonce = 0;
+}
+
+/*
 ==================
 SV_NextUpload
 ==================
@@ -2894,32 +3928,114 @@ void SV_NextUpload (void)
 {
 	int		percent;
 	int		size;
+	extern cvar_t sv_uploadmax;	//FTESurf Patch 418
 
-	if (!*host_client->uploadfn)
+	/*
+	  FTESurf Patch 418: THE LENGTH IS THE CLIENT'S AND IS TREATED AS SUCH, AND
+	  IT IS READ AND CLAMPED BEFORE ANY BRANCH.
+
+	  MSG_ReadShort SIGN-EXTENDS, so 0xffff arrives as -1.  That decremented the
+	  byte counter the cap below depends on and handed VFS_WRITE a negative
+	  length; nothing checked it against the bytes actually in the packet
+	  either, so a large positive size copied whatever followed the message --
+	  net_message_buffer is one 64 KB global shared by every inbound datagram --
+	  into an evidence file.
+
+	  The first fix clamped only the path that WRITES, and the "nothing armed"
+	  exit below still read the raw short to drain the packet.  That was worse
+	  than the bug it left: MSG_ReadSkip(-4) REWINDS the read cursor four bytes,
+	  back onto the clc_upload byte it just consumed, and sets msg_badread only
+	  if the cursor goes below zero -- which it does not.  The clc parse loop
+	  then reads the same command forever.  ONE PACKET FROM ANY CONNECTED
+	  CLIENT, AT ANY TIME, AND THE SERVER SPINS AT 100% UNTIL IT IS KILLED.
+	  Reading and clamping once, above every exit, is the only shape of this
+	  that stays correct when someone adds a third exit.
+	*/
+	size = MSG_ReadShort ();
+	percent = MSG_ReadByte ();
+	if (size < 0)
+		size = 0;
+	if (size > net_message.cursize - MSG_GetReadCount())
+		size = net_message.cursize - MSG_GetReadCount();
+	if (size < 0)
+		size = 0;
+
+	/*
+	  AN UNANSWERED REQUEST EXPIRES.  `sv_recupload` arms a destination and then
+	  waits on the client; before this it waited for the rest of the connection.
+	  The two request sites test the same age (SV_UploadStale), because a client
+	  that goes silent AFTER opening the file cannot be reached from here at
+	  all -- it never sends again, which was one packet's worth of permanent
+	  exemption from evidence collection.
+	*/
+	if (*host_client->uploadfn && SV_UploadStale(host_client))
+	{
+		Con_Printf("%s: %s stopped sending -- destination dropped\n",
+			host_client->name, host_client->uploadfn);
+		SV_UploadCancel(host_client);
+	}
+
+	/*
+	  AND A CHUNK WE DID NOT ASK FOR IS NOT TAKEN.  The protocol is strictly one
+	  chunk per request -- the client sends one and waits for `nextul` -- so the
+	  server has no reason to accept a second before it asks, and accepting them
+	  was the whole rate story: a modified client could push at its full
+	  upstream into a destination bounded only by sv_uploadmax, which a new run
+	  resets.  With the handshake enforced the rate is one chunk per server
+	  frame, which is what the honest client already does.
+	*/
+	if (!*host_client->uploadfn || !host_client->uploadwant)
 	{
 		SV_ClientTPrintf(host_client, PRINT_HIGH, "Upload denied\n");
 		ClientReliableWrite_Begin (host_client, svc_stufftext, 8);
 		ClientReliableWrite_String (host_client, "stopul\n");
-
-		// suck out rest of packet
-		size = MSG_ReadShort ();	MSG_ReadByte ();
 		MSG_ReadSkip(size);
 		return;
 	}
+	host_client->uploadwant = false;
 
-	size = MSG_ReadShort ();
-	percent = MSG_ReadByte ();
+	/*
+	  AND ONE CHUNK PER PACKET, WHICH IS NOT THE SAME TEST.  `uploadwant` is set
+	  when `nextul` is QUEUED into the reliable buffer, and the clc loop runs
+	  every command in a datagram before any of it is sent -- so two chunks in
+	  one packet both passed the flag, and the second could be written into a
+	  destination the server had not asked about yet (the completion of the
+	  first promotes the second destination in the same loop).  The sequence
+	  number is what makes "one per request" true rather than intended.
+	*/
+	if (host_client->uploadseq == host_client->netchan.incoming_sequence)
+	{
+		Con_DPrintf("%s: second upload chunk in one packet, ignored\n", host_client->name);
+		MSG_ReadSkip(size);
+		return;
+	}
+	host_client->uploadseq = host_client->netchan.incoming_sequence;
 
 	if (!host_client->upload)
 	{
-		FS_CreatePath(host_client->uploadfn, FS_GAMEONLY);
-		host_client->upload = FS_OpenVFS(host_client->uploadfn, "wb", FS_GAMEONLY);
+		/*
+		  WRITTEN TO `<name>.part` AND RENAMED AT THE END, which is what the
+		  recorder does with `data/parts/` and for the same reason: a file that
+		  stops halfway is not the file the client signed a digest for, and a
+		  truncated `.view` sitting beside a recording reads as "does not match
+		  the committed digest" -- an accusation about a player whose power went
+		  out.  Every clean teardown already deleted the partial; a SIGKILL or a
+		  crash cannot, and the rename is what covers those.
+		*/
+		char part[MAX_QPATH+8];
+		SV_UploadPartName(host_client, part, sizeof(part));
+		FS_CreatePath(part, FS_GAMEONLY);
+		host_client->upload = FS_OpenVFS(part, "wb", FS_GAMEONLY);
 		if (!host_client->upload)
 		{
-			Sys_Printf("Can't create %s\n", host_client->uploadfn);
+			Sys_Printf("Can't create %s\n", part);
 			ClientReliableWrite_Begin (host_client, svc_stufftext, 8);
 			ClientReliableWrite_String (host_client, "stopul\n");
-			*host_client->uploadfn = 0;
+			/*AND THE PAYLOAD IS STILL DRAINED.  Returning without the skip left
+			  the client's file data to be parsed as protocol by the clc loop --
+			  the one exit of the three that forgot it.*/
+			MSG_ReadSkip(size);
+			SV_UploadCancel(host_client);
 			return;
 		}
 		Con_Printf("Receiving %s from %d...\n", host_client->uploadfn, host_client->userid);
@@ -2927,20 +4043,78 @@ void SV_NextUpload (void)
 			OutofBandPrintf(&host_client->snap_from, "Server receiving %s from %d...\n", host_client->uploadfn, host_client->userid);
 	}
 
+	/*
+	  FTESurf Patch 418: A CAP, because this is now reachable for something
+	  other than a screenshot.  Declared here rather than in a header on the
+	  file's own precedent -- sv_minping and sv_listen_nq do the same.  The client decides how many chunks it sends and
+	  the server wrote every one of them; on a twelve-lobby box sharing one data
+	  directory, "as many bytes as the client feels like" is a disk the operator
+	  does not own.  The evidence this exists for is a few hundred KB, the
+	  client's own cap is 4 MB, and a client that walks past this one has
+	  stopped being the client we asked.
+	*/
+	host_client->uploadgot += size;
+	if (host_client->uploadgot > sv_uploadmax.ival && sv_uploadmax.ival > 0)
+	{
+		Con_Printf("%s upload from %d exceeded %i bytes -- dropped\n",
+			host_client->uploadfn, host_client->userid, sv_uploadmax.ival);
+		SV_UploadCancel(host_client);	/*one teardown, not a fourth copy of it*/
+		ClientReliableWrite_Begin (host_client, svc_stufftext, 8);
+		ClientReliableWrite_String (host_client, "stopul\n");
+		MSG_ReadSkip(size);
+		return;
+	}
+
+	host_client->uploadat = realtime;	/*a chunk landed; the silence timer restarts*/
 	VFS_WRITE (host_client->upload, net_message.data + MSG_GetReadCount(), size);
 	MSG_ReadSkip(size);
 
 	if (percent != 100)
 	{
+		host_client->uploadwant = true;
 		ClientReliableWrite_Begin (host_client, svc_stufftext, 8);
 		ClientReliableWrite_String (host_client, "nextul\n");
 	}
 	else
 	{
+		char part[MAX_QPATH+8];
+		SV_UploadPartName(host_client, part, sizeof(part));
 		VFS_CLOSE (host_client->upload);
 		host_client->upload = NULL;
 
-		Con_Printf("%s upload completed.\n", host_client->uploadfn);
+		/*
+		  `percent` IS THE CLIENT'S BYTE AND THE SERVER HAS NO EXPECTED LENGTH,
+		  so "completed" means "the client says so".  The count goes in the line
+		  because without it a one-byte upload and a real sidecar read the same
+		  in a log, and an EMPTY one is thrown away: nothing legitimate produces
+		  it (CL_StartUploadFile refuses a zero-length file), and a zero-byte
+		  file under a runid is the digest mismatch this patch keeps saying it
+		  will not manufacture.  Anything else that arrives short is kept and
+		  fails the digest, which is the honest outcome -- the checker is the
+		  place that judgement belongs.
+		*/
+		if (!host_client->uploadgot)
+		{
+			Con_Printf("%s: %s completed with no data -- discarded\n",
+				host_client->name, host_client->uploadfn);
+			FS_Remove(part, FS_GAMEONLY);
+		}
+		else
+		{
+			FS_Remove(host_client->uploadfn, FS_GAMEONLY);
+			if (!FS_Rename(part, host_client->uploadfn, FS_GAMEONLY))
+			{	/*AND THEN IT IS NOT COMPLETED.  Printing both lines said the
+				  file was in place on the line after saying it could not be put
+				  there, and left a `.part` that nothing could find again --
+				  `uploadfn` is cleared two lines below.*/
+				Con_Printf("%s: cannot rename %s into place -- discarded\n",
+					host_client->name, part);
+				FS_Remove(part, FS_GAMEONLY);
+			}
+			else
+				Con_Printf("%s upload completed, %i bytes.\n",
+					host_client->uploadfn, host_client->uploadgot);
+		}
 
 		if (host_client->remote_snap)
 		{
@@ -2954,6 +4128,47 @@ void SV_NextUpload (void)
 				host_client->uploadfn, p);
 		}
 		*host_client->uploadfn = 0;	//don't let it get overwritten again
+
+		/*
+		  FTESurf Patch 418: THE SECOND FILE, IF ONE WAS ASKED FOR.  An upload
+		  is a single stream through one netchan, so a run's two evidence files
+		  go one after the other -- and the moment to ask for the second is the
+		  moment the first finishes, which is here and nowhere else.  The client
+		  chooses WHICH file that is, out of what its gamecode armed; this only
+		  names where the server's copy lands.
+		*/
+		if (*host_client->uploadnext)
+		{
+			/*THE PROMOTED DESTINATION SETS ITS OWN STATE rather than inheriting
+			  whatever the last one left.  Only sv_recupload ever fills
+			  `uploadnext`, so this is always evidence and never a screenshot --
+			  but an operator `snap` landing in the request window used to leave
+			  `uploadrec` false and `remote_snap` true, which turned the
+			  completion into a `download data/evidence/...` line sent to
+			  whoever held the rcon, and turned a decline into a broadcast
+			  about a screenshot nobody asked for.*/
+			Q_strncpyz(host_client->uploadfn, host_client->uploadnext, sizeof(host_client->uploadfn));
+			*host_client->uploadnext = 0;
+			host_client->uploadgot = 0;
+			host_client->uploadat = realtime;
+			host_client->uploadrec = true;
+			host_client->remote_snap = false;
+			host_client->uploadwant = true;
+			SV_UploadAsk(host_client);
+		}
+		else
+		{	/*NOTHING FOLLOWS, so the rest of the state goes too.  `uploadfn` was
+			  cleared above and the other five were not, which left `uploadrec`
+			  true with nothing armed -- so a later `snap` from that client
+			  logged "refused evidence upload" about a player who had in fact
+			  sent theirs.*/
+			host_client->uploadgot = 0;
+			host_client->uploadat = 0;
+			host_client->uploadrec = false;
+			host_client->uploadwant = false;
+			host_client->uploadseq = -1;
+			*host_client->uploadnonce = 0;
+		}
 	}
 }
 
@@ -2989,22 +4204,24 @@ void SV_VoiceReadPacket(void)
 	struct voice_ring_s *ring;
 	unsigned short bytes;
 	client_t *cl;
+	unsigned char data[sizeof(voice.ring[0].data)];
 	unsigned char gen = MSG_ReadByte();
 	unsigned char seq = MSG_ReadByte();
 	/*read the data from the client*/
 	bytes = MSG_ReadShort();
-	ring = &voice.ring[voice.write & (VOICE_RING_SIZE-1)];
 	//voice data does not get echoed to the sender unless sv_voip_echo is on too, which is rarely the case, so no worries about leaking the mute+deaf talking-to-yourself thing
-	if (bytes > sizeof(ring->data) || (host_client->penalties & (BAN_MUTE|BAN_VMUTE)) || !sv_voip.ival)
+	//FTESurf P2068: only a player who has joined may talk (cs_connected clients were heard by everyone)
+	if (bytes > sizeof(data) || (host_client->penalties & (BAN_MUTE|BAN_VMUTE)) || !sv_voip.ival || host_client->state != cs_spawned)
 	{
 		MSG_ReadSkip(bytes);
 		return;
 	}
-	else
-	{
-		voice.write++;
-		MSG_ReadData(ring->data, bytes);
-	}
+	MSG_ReadData(data, bytes);
+	if (msg_badread)
+		return;	//FTESurf P2068: cut off, so it is never queued (the reader then drops the sender)
+	ring = &voice.ring[voice.write & (VOICE_RING_SIZE-1)];
+	voice.write++;
+	memcpy(ring->data, data, bytes);
 
 	ring->datalen = bytes;
 	ring->sender = host_client - svs.clients;
@@ -3046,7 +4263,12 @@ void SV_VoiceReadPacket(void)
 		}
 		else if (vt == VT_NONMUTED)
 		{
-			if (host_client->voice_mute[j>>3] & (1<<(j&3)))
+			//FTESurf Patch 270: &7, not &3.  The array is (MAX_CLIENTS+7)/8
+			//bytes, i.e. EIGHT bits per byte, and >>3 already picked the byte --
+			//so the bit index has to be the low THREE bits.  With &3 only bits
+			//0-3 of each byte are ever touched and clients 4-7 alias onto 0-3,
+			//12-15 onto 8-11, and so on.  Eight sites, all of them this typo.
+			if (host_client->voice_mute[j>>3] & (1<<(j&7)))
 				continue;
 		}
 		else if (vt == VT_SPECSELF)
@@ -3063,7 +4285,7 @@ void SV_VoiceReadPacket(void)
 				continue;
 		}
 
-		ring->receiver[j>>3] |= 1<<(j&3);
+		ring->receiver[j>>3] |= 1<<(j&7);	//FTESurf Patch 270: &7 -- see above
 	}
 
 #ifdef MVD_RECORDING
@@ -3130,16 +4352,16 @@ void SV_VoiceSendPacket(client_t *client, sizebuf_t *buf)
 
 		/*figure out if it was for us*/
 		send = false;
-		if (ring->receiver[clno>>3] & (1<<(clno&3)))
+		if (ring->receiver[clno>>3] & (1<<(clno&7)))	//FTESurf Patch 270: &7
 			send = true;
 
 		/*if you're spectating, you can hear whatever your tracked player can hear*/
 		if (host_client->spectator && host_client->spec_track && host_client->spec_track <= sv.allocated_client_slots)
-			if (ring->receiver[(host_client->spec_track-1)>>3] & (1<<((host_client->spec_track-1)&3)))
+			if (ring->receiver[(host_client->spec_track-1)>>3] & (1<<((host_client->spec_track-1)&7)))	//FTESurf Patch 270: &7
 				send = true;
 
 
-		if (client->voice_mute[ring->sender>>3] & (1<<(ring->sender&3)))
+		if (client->voice_mute[ring->sender>>3] & (1<<(ring->sender&7)))	//FTESurf Patch 270: &7
 			send = false;
 
 		if (ring->sender == clno && !sv_voip_echo.ival)
@@ -3151,7 +4373,7 @@ void SV_VoiceSendPacket(client_t *client, sizebuf_t *buf)
 
 		if (send)
 		{
-			if (buf->maxsize - buf->cursize < ring->datalen+5)
+			if (buf->maxsize - buf->cursize < ring->datalen+6)
 				break;
 			MSG_WriteByte(buf, svcfte_voicechat);
 			MSG_WriteByte(buf, ring->sender);
@@ -3189,13 +4411,13 @@ void SV_Voice_Ignore_f(void)
 	switch(type)
 	{
 	case -1:
-		host_client->voice_mute[other>>3] &= ~(1<<(other&3));
+		host_client->voice_mute[other>>3] &= ~(1<<(other&7));	//FTESurf Patch 270: &7
 		break;
 	case 0:
-		host_client->voice_mute[other>>3] ^= (1<<(other&3));
+		host_client->voice_mute[other>>3] ^= (1<<(other&7));	//FTESurf Patch 270: &7
 		break;
 	case 1:
-		host_client->voice_mute[other>>3] |= (1<<(other&3));
+		host_client->voice_mute[other>>3] |= (1<<(other&7));	//FTESurf Patch 270: &7
 	}
 }
 void SV_Voice_Target_f(void)
@@ -3323,9 +4545,12 @@ int SV_FindRemotePackage(const char *package, char *url, size_t urlsize)
 
 	if (*fs_dlURL.string)
 	{	//a fallback, though the above mechanism allows for a wildcard for all.
-		Q_strncatz(fs_dlURL.string, package, urlsize);
-		Q_strncatz(url, package, urlsize);
-		return DLERR_SV_REDIRECTPACK;
+		if (strlen(fs_dlURL.string)+strlen(package) < urlsize)
+		{
+			Q_snprintfz(url, urlsize, "%s%s", fs_dlURL.string, package);
+			return DLERR_SV_REDIRECTPACK;
+		}
+		//too long for the reply, so look for the package itself instead.
 	}
 	return DLERR_FILENOTFOUND;
 }
@@ -3696,6 +4921,9 @@ void SV_DownloadSize_f(void)
 	char *name = Cmd_Argv(1);
 	char *redirected = "";
 
+	if (strlen(name) >= MAX_OSPATH)
+		return;	//our reply repeats the name, so it has to fit.
+
 	switch(SV_LocateDownload(name, &loc, &redirected, true))
 	{
 	case DLERR_SV_REDIRECTPACK: /*redirect (the containing package)*/
@@ -3728,7 +4956,8 @@ void SV_DownloadSize_f(void)
 #ifdef MVD_RECORDING
 
 #ifdef HAVE_LEGACY
-void SV_DownloadQueueAdd(client_t *client, const char *name)
+#define SV_DLQUEUE_MAX 32	//FTESurf P2032: demos that may wait in the queue (each one added copies the whole queue)
+qboolean SV_DownloadQueueAdd(client_t *client, const char *name)
 {
 	if (!client->dlqueue)
 	{
@@ -3737,9 +4966,17 @@ void SV_DownloadQueueAdd(client_t *client, const char *name)
 	}
 	else
 	{
+		const char *c;
+		unsigned int queued = 1;
+		for (c = client->dlqueue; *c; c++)
+			if (*c == '\\')
+				queued++;
+		if (queued >= SV_DLQUEUE_MAX)
+			return false;
 		Z_StrCat(&client->dlqueue, "\\");
 		Z_StrCat(&client->dlqueue, name);
 	}
+	return true;
 }
 void SV_DownloadQueueNext(client_t *client)
 {
@@ -3834,7 +5071,11 @@ void SV_DemoDownload_f(void)
 		else if (!(host_client->protocol & PEXT_CHUNKEDDOWNLOADS) || !strncmp(InfoBuf_ValueForKey(&host_client->userinfo, "*client"), "ezQuake", 7))
 		{	//chunked downloads was built around the client being in control (because only it knows which files are needed)
 			//but ezquake never implemented that part
-			SV_DownloadQueueAdd(host_client, va("demos/%s", mvdname));
+			if (!SV_DownloadQueueAdd(host_client, va("demos/%s", mvdname)))
+			{
+				SV_ClientPrintf (host_client, PRINT_HIGH, "Download queue is full (%i demos)\n", SV_DLQUEUE_MAX);
+				break;
+			}
 			continue;
 		}
 #endif
@@ -3864,6 +5105,22 @@ void SV_BeginDownload_f(void)
 	extern	cvar_t	allow_download_anymap, allow_download_pakcontents;
 	flocation_t loc;
 	int result;
+	char joined[MAX_OSPATH];
+
+	//FTESurf P427: a QW download takes one argument, so more than one is a pre-427 client's
+	//unquoted name cut at its spaces. Rejoin it: a reply naming the fragment never matches
+	//the client's pending download, and its queue waits on it for good.
+	if (host_client->protocol == SCP_QUAKEWORLD && Cmd_Argc() > 2)
+	{
+		size_t n;
+		Q_strncpyz(joined, Cmd_Args(), sizeof(joined));
+		for (n = strlen(joined); n > 0 && (joined[n-1] == ' ' || joined[n-1] == '\t'); )
+			joined[--n] = 0;
+		name = joined;
+	}
+
+	if (strlen(name) >= MAX_OSPATH)
+		return;	//our reply repeats the name, so it has to fit.
 
 	/*if (ISNQCLIENT(host_client) && host_client->protocol != SCP_DARKPLACES7)
 	{
@@ -3911,9 +5168,14 @@ void SV_BeginDownload_f(void)
 		host_client->download = NULL;
 	}
 
-	result = SV_LocateDownload(name, &loc, &redirection, false);
+	if (!strcmp(name, "csprogs.dat.gz") && SV_AllowDownload("csprogs.dat") && (host_client->download = SV_CSQCPack_Open()))
+		result = 0;	//FTESurf Patch 2787: not a file, the packed copy of what the serverinfo advertises
+	else
+		result = SV_LocateDownload(name, &loc, &redirection, false);
 
-	if (result == DLERR_SV_PACKAGE)
+	if (host_client->download)
+		;
+	else if (result == DLERR_SV_PACKAGE)
 	{
 		//package download
 		result = 0;
@@ -3933,7 +5195,7 @@ void SV_BeginDownload_f(void)
 //				ClientReliableWrite_Begin (host_client, svc_stufftext, 2+strlen(s));
 //				ClientReliableWrite_String (host_client, s);
 
-				ClientReliableWrite_Begin (host_client, svc_download, 10+strlen(name));
+				ClientReliableWrite_Begin (host_client, svc_download, 10+strlen(redirection));
 				ClientReliableWrite_Long (host_client, -1);
 				ClientReliableWrite_Long (host_client, DLERR_REDIRECTFILE);
 				ClientReliableWrite_String (host_client, redirection);
@@ -3957,7 +5219,7 @@ void SV_BeginDownload_f(void)
 
 		if (result == 0)
 		{	//if we are allowed and could find it
-			host_client->download = FS_OpenReadLocation(NULL, &loc);
+			host_client->download = FS_OpenReadLocationRaw(name, &loc);
 		}
 	}
 
@@ -4756,6 +6018,8 @@ void SV_PTrack_f (void)
 
 	if (Cmd_Argc() != 2)
 	{
+		if (SV_TourneyTrackOnly(host_client))
+			return;
 		// turn off tracking
 		host_client->spec_track = 0;
 		ent = EDICT_NUM_PB(svprogfuncs, host_client - svs.clients + 1);
@@ -4781,6 +6045,8 @@ void SV_PTrack_f (void)
 
 	if (!SV_CanTrack(host_client, i+1))
 	{
+		if (SV_TourneyTrackOnly(host_client))
+			return;
 		if (i < 0 || i >= sv.allocated_client_slots)
 			SV_ClientTPrintf (host_client, PRINT_HIGH, "invalid player to track\n");
 		else if (svs.clients[i].spectator)
@@ -4831,6 +6097,8 @@ void SV_Rate_f (void)
 			SV_ClientPrintf (host_client, PRINT_HIGH, "Effective rate is unlimited\n");
 		else
 			SV_ClientPrintf (host_client, PRINT_HIGH, "Effective rate %i\n", rate);
+		//FTESurf Patch 1939: which kind of choke net_graph has been showing
+		SV_ClientPrintf (host_client, PRINT_HIGH, "Choked replies since connect: %u by rate, %u merged\n", host_client->chokedrate, host_client->chokedmerged);
 		return;
 	}
 
@@ -5033,12 +6301,26 @@ void SV_ShowServerinfo_f (void)
 
 void SV_NoSnap_f(void)
 {
-	SV_LogPlayer(host_client, "refused snap");
+	/*The log line says WHICH of the two this was.  It used to say "refused
+	  snap" for both, so the one case worth reading -- a player declining to
+	  send their own run's evidence -- was recorded as a screenshot refusal.*/
+	SV_LogPlayer(host_client, host_client->uploadrec ? "refused evidence upload" : "refused snap");
 
-	if (*host_client->uploadfn)
+	if (*host_client->uploadfn || host_client->upload)
 	{
-		*host_client->uploadfn = 0;
-		SV_BroadcastTPrintf (PRINT_HIGH, "%s refused remote screenshot\n", host_client->name);
+		/*
+		  FTESurf Patch 418: `snap` IS A CLIENT STRINGCMD AND IT CAN NOW MEET AN
+		  EVIDENCE UPLOAD.  It cleared the name and walked away, which left the
+		  handle open and a truncated `.view` the drop path could no longer find
+		  -- it removes by `uploadfn` -- so one console command left exactly the
+		  file the checker reports as not matching its digest.  The broadcast
+		  stays on the screenshot path: a player declining to send a sidecar is
+		  not chat, and saying "refused remote screenshot" about it is a lie.
+		*/
+		qboolean evidence = host_client->uploadrec;
+		SV_UploadCancel(host_client);
+		if (!evidence)
+			SV_BroadcastTPrintf (PRINT_HIGH, "%s refused remote screenshot\n", host_client->name);
 	}
 }
 
@@ -5107,28 +6389,20 @@ int VoteCount(char *command, int id)	//all of one command
 
 void VoteCheckTimes(void)
 {
-	voteinfo_t *vote, *prev;
-	prev = NULL;
-	for (vote = voteinfo; vote; )
+	voteinfo_t *vote, *prev = NULL, *next;
+	for (vote = voteinfo; vote; vote = next)
 	{
+		next = vote->next;
 		if (vote->timeout < realtime)
 		{
 			if (prev)
-				prev->next = vote->next;
+				prev->next = next;
 			else
-				voteinfo = vote->next;
-
+				voteinfo = next;
 			Z_Free(vote);
-
-			if (prev)
-				vote = prev;
-			else
-				vote = voteinfo;
 		}
 		else
 			prev = vote;
-
-		vote = vote->next;
 	}
 }
 
@@ -5562,9 +6836,27 @@ void Cmd_SetPos_f(void)
 
 	if (Cmd_Argc() > 4)
 	{
-		sv_player->v->angles[0] = atof(Cmd_Argv(4));
-		sv_player->v->angles[1] = atof(Cmd_Argv(5));
-		sv_player->v->angles[2] = atof(Cmd_Argv(6));
+		/*
+		FTESurf Patch 165: v_angle as well, or the view snaps straight back.
+
+		.angles on a player is the MODEL's orientation.  The view is .v_angle,
+		which SV_RunCmd refills from the usercmd every frame -- and then
+		re-derives .angles from it.  So writing .angles alone survives exactly
+		until the next usercmd arrives, which is about 15ms: the position moves
+		and the view does not.  `setpos x y z pitch yaw roll` has therefore
+		never been able to aim, which makes it useless for the one thing it is
+		reached for, namely "put me exactly here looking at exactly that".
+
+		Identical to the fix Build 13 made for trigger_teleport_touch, and for
+		the same reason -- SV_ZoneGotoAng writes both, which is why `!s` and
+		zone_goto have always aimed correctly and these two never did.
+
+		The angle order is pitch/yaw/roll, matching what the no-argument form
+		above prints, so its output can be pasted straight back in.
+		*/
+		sv_player->v->v_angle[0] = sv_player->v->angles[0] = atof(Cmd_Argv(4));
+		sv_player->v->v_angle[1] = sv_player->v->angles[1] = atof(Cmd_Argv(5));
+		sv_player->v->v_angle[2] = sv_player->v->angles[2] = atof(Cmd_Argv(6));
 		sv_player->v->fixangle = FIXANGLE_FIXED;
 	}
 }
@@ -5619,6 +6911,8 @@ void SV_SetUpClientEdict (client_t *cl, edict_t *ent)
 
 
 	ent->xv->gravity = cl->entgravity = 1.0;
+	SV_BankGravityBind(ent, 0, 0, 0);
+	SV_BankGravitySelect(cl);
 	ent->xv->maxspeed = cl->maxspeed = sv_maxspeed.value;
 	ent->v->movetype = MOVETYPE_NOCLIP;
 
@@ -6083,7 +7377,8 @@ static void SVNQ_Spawn_f (void)
 
 	if (host_client->state != cs_connected)
 	{
-		Con_Printf ("spawn not valid -- already spawned\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("spawn not valid -- already spawned\n");
 		return;
 	}
 
@@ -6113,6 +7408,7 @@ static void SVNQ_Spawn_f (void)
 	else if (host_client->istobeloaded)	//minimal setup
 	{
 		host_client->entgravity = ent->xv->gravity*sv_gravity.value;
+		SV_BankGravitySelect(host_client);
 		host_client->maxspeed = ent->xv->maxspeed;
 	}
 	else
@@ -6160,6 +7456,10 @@ static void SVNQ_Spawn_f (void)
 	ClientReliableWrite_Byte (host_client, 3);
 
 	host_client->send_message = true;
+
+	//FTESurf: 'begin' can start them now (as SVQW_Spawn_f).
+	host_client->spawnfinished = true;
+	host_client->spawnfinishedcount = svs.spawncount;
 }
 static void SVNQ_Begin_f (void)
 {
@@ -6167,6 +7467,15 @@ static void SVNQ_Begin_f (void)
 
 	if (host_client->state == cs_spawned)
 		return; // don't begin again
+
+	//FTESurf: nq sets up the entity in 'spawn', so don't start them without it (as SV_Begin_f).
+	if (!host_client->spawnfinished || host_client->spawnfinishedcount != svs.spawncount)
+	{
+		if (SV_ClientMayDPrint(host_client))
+			Con_DPrintf ("%s sent begin without spawn\n", host_client->name);
+		return;
+	}
+	host_client->spawnfinished = false;
 
 	host_client->state = cs_spawned;
 
@@ -6763,17 +8072,243 @@ ucmd_t nqucmds[] =
 SV_ExecuteUserCommand
 ==================
 */
-void SV_ExecuteUserCommand (const char *s, qboolean fromQC)
+/*FTESurf P2080 part A: a client command QC parses, or a csqc request, longer than
+  sv_clientqc_maxlen (honest max 812 bytes) is not run, and a request's text past it is never made into QC strings.
+  QC tokenizes without the engine's 80-argument cap, so length bounds what one command can make QC copy.*/
+static cvar_t sv_clientqc_maxlen = CVARD("sv_clientqc_maxlen", "4096", "Server setting: longest player command accepted, in bytes; longer ones are ignored. 0 no limit.");
+/*FTESurf P2080: each connection owes what its QC messages measurably cost -- temp bytes and temps
+  made (sv_qcgcstats, kept by qclib) and time -- decaying at a rate a second. A new connection starts owing most of each
+  burst, so reconnecting does not refill one. While owing more than a burst, its QC-bound messages are skipped before
+  they are tokenized or any QC text is made; a connection that keeps sending while skipped is dropped. Honest worst
+  case (a full save-sync listing) ~1.2 MB / ~70K temps in ~3 s; slowest honest message ~9 ms on x86.*/
+static cvar_t sv_clientqc_bytes = CVARD("sv_clientqc_bytes", "4194304", "Server setting: temporary script text in bytes one player's messages may use at once before they are skipped. 0 no limit.");
+static cvar_t sv_clientqc_bytesrate = CVARD("sv_clientqc_bytesrate", "1048576", "Server setting: how much of that text allowance is earned back each second.");
+static cvar_t sv_clientqc_temps = CVARD("sv_clientqc_temps", "131072", "Server setting: temporary script strings one player's messages may make at once. 0 no limit.");
+static cvar_t sv_clientqc_tempsrate = CVARD("sv_clientqc_tempsrate", "32768", "Server setting: how much of that string allowance is earned back each second.");
+static cvar_t sv_clientqc_ms = CVARD("sv_clientqc_ms", "500", "Server setting: milliseconds of server time one player's messages may use at once. 0 no limit.");
+static cvar_t sv_clientqc_msrate = CVARD("sv_clientqc_msrate", "150", "Server setting: how much of that time allowance is earned back each second.");
+static cvar_t sv_clientqc_startshare = CVARD("sv_clientqc_startshare", "0.6", "Server setting: share of each allowance a new player starts with, from 0 to 1.");
+static cvar_t sv_clientqc_skips = CVARD("sv_clientqc_skips", "4000", "Server setting: number of skipped messages after which a player is dropped. 0 never.");
+static cvar_t sv_clientqc_skipsrate = CVARD("sv_clientqc_skipsrate", "1600", "Server setting: how fast the skipped message count falls, per second.");
+typedef struct
+{
+	client_t *c;
+	size_t bytes, temps;
+	double t;
+} qcacctmark_t;
+static client_t *SV_QCOwner(void)
+{
+	return host_client->controller ? host_client->controller : host_client;
+}
+static void SV_QCAcctDecay(client_t *c)
+{
+	double now = Sys_DoubleTime(), dt;
+	if (!c->qcacct_open)
+	{
+		double owe = 1 - bound(0, sv_clientqc_startshare.value, 1);
+		c->qcacct_open = true;
+		c->qcacct_time = now;
+		c->qcacct_bytes = owe * max(0, sv_clientqc_bytes.value);
+		c->qcacct_temps = owe * max(0, sv_clientqc_temps.value);
+		c->qcacct_ms = owe * max(0, sv_clientqc_ms.value);
+		c->qcacct_skips = 0;
+		c->qcacct_steps = 0;
+		return;
+	}
+	dt = now - c->qcacct_time;
+	if (!(dt >= 0))
+		dt = 0;
+	else if (dt > 3600)
+		dt = 3600;
+	c->qcacct_time = now;
+	c->qcacct_bytes = max(0, c->qcacct_bytes - dt*max(0, sv_clientqc_bytesrate.value));
+	c->qcacct_temps = max(0, c->qcacct_temps - dt*max(0, sv_clientqc_tempsrate.value));
+	c->qcacct_ms = max(0, c->qcacct_ms - dt*max(0, sv_clientqc_msrate.value));
+	c->qcacct_skips = max(0, c->qcacct_skips - dt*max(0, sv_clientqc_skipsrate.value));
+	c->qcacct_steps = max(0, c->qcacct_steps - dt*4);
+}
+static qboolean SV_QCAcctInDebt(client_t *c)
+{
+	SV_QCAcctDecay(c);
+	if (c->netchan.remote_address.type == NA_LOOPBACK)
+		return false;	//FTESurf Patch 2751: the game's own player. Loading a long run owed for up to a minute, and their save and load keys did nothing
+	return (sv_clientqc_bytes.value > 0 && c->qcacct_bytes > sv_clientqc_bytes.value)
+		|| (sv_clientqc_temps.value > 0 && c->qcacct_temps > sv_clientqc_temps.value)
+		|| (sv_clientqc_ms.value > 0 && c->qcacct_ms > sv_clientqc_ms.value);
+}
+static void SV_QCAcctSkip(client_t *c)
+{
+	double now = Sys_DoubleTime();
+	c->qcacct_skips += 1;
+	if (now - c->qcacct_told >= 1)
+	{
+		c->qcacct_told = now;
+		Con_DPrintf("%s: QC messages skipped, over its budget\n", c->name);
+	}
+	if (sv_clientqc_skips.value > 0 && c->qcacct_skips > sv_clientqc_skips.value)
+	{
+		if (!c->drop)
+			Con_Printf("%s kept sending commands past this server's limits, dropped\n", c->name);
+		c->drop = true;
+		msg_badread = true;	//every client message loop stops reading this packet and drops them
+	}
+}
+/*FTESurf: a client sends these once and never again: skipping one stalls a join that a big download has put in debt.
+  In debt, 16 at once and 4 a second still run (and are still charged); past that they are skipped like the rest.*/
+static qboolean SV_QCAcctJoinStep(client_t *c, const char *s)
+{
+	static const char *const steps[] = {"download", "enablecsqc", "setinfo"};
+	size_t i, n;
+
+	for (i = 0; i < countof(steps); i++)
+	{
+		n = strlen(steps[i]);
+		if (!strncmp(s, steps[i], n) && (!s[n] || s[n] == ' '))
+		{
+			if (c->qcacct_steps >= 16)
+				return false;
+			c->qcacct_steps += 1;
+			return true;
+		}
+	}
+	return false;
+}
+static void SV_QCAcctBegin(qcacctmark_t *m)
+{
+	m->c = SV_QCOwner();
+	m->bytes = sv_qcgcstats.totalbytes;
+	m->temps = sv_qcgcstats.totalallocs;
+	m->t = Sys_DoubleTime();
+}
+static void SV_QCAcctEnd(qcacctmark_t *m)
+{
+	client_t *c = m->c;
+	SV_QCAcctDecay(c);
+	c->qcacct_bytes += (double)(sv_qcgcstats.totalbytes - m->bytes);
+	c->qcacct_temps += (double)(sv_qcgcstats.totalallocs - m->temps);
+	c->qcacct_ms += (Sys_DoubleTime() - m->t) * 1000;
+}
+static ucmd_t *SV_UCmds(void)
+{
+#ifdef Q2SERVER
+	if (ISQ2CLIENT(host_client))
+		return ucmdsq2;
+#endif
+#ifdef NQPROT
+	if (ISNQCLIENT(host_client))
+		return nqucmds;
+#endif
+	return ucmds;
+}
+static qboolean SV_IsEngineOnly(const char *name)
+{
+	ucmd_t *u;
+	for (u = SV_UCmds(); u->name; u++)
+		if (!strcmp(name, u->name))
+			return u->noqchandling == 1;
+	return false;
+}
+//cheap, before tokenizing: only text that STARTS with an engine-only (noqchandling 1) name ended by a space, a tab or the
+//end is passed; anything else (leading whitespace, or a name followed by punctuation) is treated as if it may reach QC.
+//SV_ExecuteUserCommandBody checks Cmd_Argv(0) again after tokenizing.
+static qboolean SV_CommandMayReachQC(const char *s)
+{
+	char name[64];
+	size_t n = 0;
+	while (*s && *s != ' ' && *s != '\t' && n < sizeof(name)-1)
+	{
+		if ((unsigned char)*s <= ' ')
+			return true;
+		name[n++] = *s++;
+	}
+	name[n] = 0;
+	if (*s && *s != ' ' && *s != '\t')
+		return true;	//longer than any command name
+	return !SV_IsEngineOnly(name);
+}
+
+static qboolean SV_ClientQCAdmit(size_t bytes)
+{
+	client_t *c = host_client->controller ? host_client->controller : host_client;
+
+	if (sv_clientqc_maxlen.ival > 0 && bytes > (size_t)sv_clientqc_maxlen.ival)
+	{
+		if (!c->qcadmit_warned)
+			Con_DPrintf("%s sent a %u-byte command, over sv_clientqc_maxlen: not run\n", c->name, (unsigned int)bytes);
+		c->qcadmit_warned = true;
+		return false;
+	}
+	return true;
+}
+
+/*FTESurf P1998: at developer 1 (how the lobbies run) every client command was echoed whole and without a limit. Each
+  echo is now cut short, and a connection's echoes are limited to sv_cmdecho_rate a second (sv_cmdecho_burst at once);
+  the number held back is printed with its next echo. Measured honest clients: at most 11 commands a second (37 in 10 s)
+  outside downloads, whose nextdl commands come at up to 1,900 a second.*/
+static cvar_t sv_cmdecho_rate = CVARD("sv_cmdecho_rate", "20", "FTESurf P1998: console lines about one connection's commands a second; the rest are counted. 0: no limit.");
+static cvar_t sv_cmdecho_burst = CVARD("sv_cmdecho_burst", "100", "FTESurf P1998: ...this many at once.");
+//takes one of the connection's lines; false if it has none left (counted, and the count is printed with its next line)
+static qboolean SV_ClientMayPrint(client_t *c)
+{
+	double now, burst;
+
+	if (sv_cmdecho_rate.value > 0)
+	{
+		now = Sys_DoubleTime();
+		burst = max(1, sv_cmdecho_burst.value);
+		if (!c->cmdecho_open)
+		{
+			c->cmdecho_open = true;
+			c->cmdecho_tokens = burst;
+			c->cmdecho_time = now;
+		}
+		if (now > c->cmdecho_time)
+			c->cmdecho_tokens = min(burst, c->cmdecho_tokens + (now - c->cmdecho_time) * sv_cmdecho_rate.value);
+		c->cmdecho_time = now;
+		if (c->cmdecho_tokens < 1)
+		{
+			c->cmdecho_held++;
+			return false;
+		}
+		c->cmdecho_tokens -= 1;
+	}
+	if (c->cmdecho_held)
+	{
+		Con_Printf("(%u lines about %s not shown)\n", c->cmdecho_held, c->name);
+		c->cmdecho_held = 0;
+	}
+	return true;
+}
+static qboolean SV_ClientMayDPrint(client_t *c)
+{
+	extern cvar_t log_developer;
+	return (developer.ival || log_developer.ival) && SV_ClientMayPrint(c);
+}
+static void SV_CommandEcho(client_t *c, const char *s)
+{
+	int level = (c->netchan.remote_address.type==NA_LOOPBACK)?2:1;
+	extern cvar_t log_developer;
+	char text[132];
+
+	if (developer.ival < level && !log_developer.ival)
+		return;	//Con_DLPrintf would not print it
+	if (SV_ClientMayPrint(c))
+		Con_DLPrintf(level, "Client command: %s\n", SV_OutsideText(s, text, sizeof(text)));
+}
+
+static void SV_ExecuteUserCommandRun (const char *s, qboolean fromQC, qboolean indebt)
 {
 	ucmd_t	*u;
 	client_t *oldhost = host_client;
 
-	if (host_client->state < cs_connected)
-		return;
-
-	Con_DLPrintf((host_client->netchan.remote_address.type==NA_LOOPBACK)?2:1, "Client command: %s\n", s);
+	SV_CommandEcho(SV_QCOwner(), s);	//FTESurf P1998
 
 	Cmd_TokenizeString (s, false, false);
+	if (indebt && !SV_IsEngineOnly(Cmd_Argv(0)))
+	{	//...and checked again on the name the tokenizer really read
+		SV_QCAcctSkip(SV_QCOwner());
+		return;
+	}
 	sv_player = host_client->edict;
 
 	Cmd_ExecLevel=1;
@@ -6795,6 +8330,11 @@ void SV_ExecuteUserCommand (const char *s, qboolean fromQC)
 		{
 			if (u->noqchandling==2)
 			{	//issue the command then let the QC handle it too
+				if (!fromQC && !SV_ClientQCAdmit(strlen(s)))	//FTESurf P2080
+				{
+					host_client = oldhost;
+					return;
+				}
 				if (!fromQC)
 				{
 					if (u->func)
@@ -6805,12 +8345,19 @@ void SV_ExecuteUserCommand (const char *s, qboolean fromQC)
 				host_client = oldhost;
 				return;
 			}
+			if (!fromQC && !u->noqchandling && !SV_ClientQCAdmit(strlen(s)))	//FTESurf P2080
+			{
+				host_client = oldhost;
+				return;
+			}
 			if (!fromQC && !u->noqchandling)
+			{
 				if (PR_KrimzonParseCommand(s))	//KRIMZON_SV_PARSECLIENTCOMMAND has the opportunity to parse out certain commands.
 				{
 					host_client = oldhost;
 					return;
 				}
+			}
 //			SV_BeginRedirect (RD_CLIENT, host_client->language);
 			if (u->func)
 				u->func();
@@ -6829,12 +8376,19 @@ void SV_ExecuteUserCommand (const char *s, qboolean fromQC)
 		}
 #endif
 
+		if (!fromQC && !SV_ClientQCAdmit(strlen(s)))	//FTESurf P2080
+		{
+			host_client = oldhost;
+			return;
+		}
 		if (!fromQC)
+		{
 			if (PR_UserCmd(s))			//Q2 and MVDSV command handling only happens if the engine didn't recognise it.
 			{
 				host_client = oldhost;
 				return;
 			}
+		}
 #ifdef SVRANKING
 		if (sv_cmdlikercon.value && host_client->rankid)
 		{
@@ -6880,11 +8434,77 @@ void SV_ExecuteUserCommand (const char *s, qboolean fromQC)
 			return;
 		}
 #endif
-		Con_TPrintf ("Bad user command: %s\n", Cmd_Argv(0));
+		if (SV_ClientMayDPrint(host_client))
+			Con_DPrintf ("Bad user command: %s\n", Cmd_Argv(0));	//FTESurf: developer only, a packet can hold 20,000 of them
 	}
 
 	host_client = oldhost;
 	SV_EndRedirect ();
+}
+
+/*FTESurf P2077: everything a client's command costs -- echo, tokenizing, length checks, the QC parse, and the engine
+  command's own body (setinfo, kill, dl...; they ran after the QC's cost was taken, and the engine-only ones were never
+  measured) -- goes on its connection's P2080 account. What is skipped while in debt is unchanged: QC-bound commands,
+  never "drop", an engine-only one or a few join steps a second (SV_QCAcctJoinStep). Measured honest clients use at most 13 ms a second of the 150 ms a second the
+  account earns back (x86-64, nextdl downloads included).*/
+static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
+{
+	qboolean indebt;
+	qcacctmark_t m;
+
+	if (host_client->state < cs_connected)
+		return;
+	if (fromQC)
+	{	//QC asked for it: its cost is on the account of whatever the QC is running for (a client message, or none)
+		SV_ExecuteUserCommandRun(s, true, false);
+		return;
+	}
+
+	//FTESurf P2080 D2: in debt, its QC-bound commands are skipped before they are even tokenized...
+	indebt = SV_QCAcctInDebt(SV_QCOwner());
+	if (indebt && (!strcmp(s, "drop") || SV_QCAcctJoinStep(SV_QCOwner(), s)))
+		indebt = false;	//leaving is always allowed (or it stays a ghost until the timeout)
+	if (indebt && SV_CommandMayReachQC(s))
+	{
+		SV_QCAcctSkip(SV_QCOwner());
+		return;
+	}
+
+	SV_QCAcctBegin(&m);
+	SV_ExecuteUserCommandRun(s, false, indebt);
+	SV_QCAcctEnd(&m);
+}
+
+#ifdef SERVERONLY
+sv_slowcmd_t sv_slowcmd;
+#endif
+void SV_ExecuteUserCommand (const char *s, qboolean fromQC)
+{
+	client_t *client = host_client;
+	SV_HeldSourceBoundary(client, fromQC ? HELD_EFFECT : HELD_COMMAND_ENTER);
+	if (!fromQC) SV_HeldSourceCommand(client,s,true);
+#ifdef SERVERONLY
+	if (!fromQC && sv_showwakes.value)
+	{	//FTESurf Patch 2783
+		double t = Sys_DoubleTime();
+		char name[sizeof(sv_slowcmd.name)];
+		size_t i;
+		for (i = 0; i < sizeof(name)-1 && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= '0' && s[i] <= '9') || s[i] == '_'); i++)
+			name[i] = s[i];	//a client's text: only what a command's name is made of
+		name[i] = 0;
+		SV_ExecuteUserCommandBody(s, fromQC);
+		t = Sys_DoubleTime() - t;
+		if (t > sv_slowcmd.secs)
+		{
+			sv_slowcmd.secs = t;
+			memcpy(sv_slowcmd.name, name, sizeof(name));
+		}
+	}
+	else
+#endif
+	SV_ExecuteUserCommandBody(s, fromQC);
+	if (!fromQC) SV_HeldSourceCommand(client,s,false);
+	SV_HeldSourceBoundary(client, fromQC ? HELD_EFFECT : HELD_COMMAND_EXIT);
 }
 
 int implevels[256];
@@ -6974,12 +8594,68 @@ float V_CalcRoll (vec3_t angles, vec3_t velocity)
 
 vec3_t	pmove_mins, pmove_maxs;
 
-static qboolean AddEntityToPmove(world_t *w, wedict_t *player, wedict_t *check)
+/*
+FTESurf P1929: gun gates require an eligible local or explicitly opted-in lobby player.
+Validate at movement/snapshot time as well as in game code: the once-a-frame QC sweep can run after a packet.
+*/
+qboolean SV_ContactPortalsAllowed(wedict_t *player)
+{
+#ifndef USEAREAGRID
+	return false;
+#else
+	extern cvar_t sv_public;
+	unsigned int owner;
+	int i, players = 0;
+	client_t *cl;
+	cvar_t *master, *key, *lobby;
+	if (!player || sv.state != ss_active || sv_nqplayerphysics.ival)
+		return false;
+	owner = NUM_FOR_EDICT(svprogfuncs, (edict_t*)player);
+	if (!owner || owner > sv.allocated_client_slots)
+		return false;
+	cl = &svs.clients[owner-1];
+	if (cl->state != cs_spawned || cl->spectator || cl->protocol == SCP_BAD || cl->controller || cl->controlled)
+		return false;
+	master = Cvar_FindVar("lobby_master");
+	key = Cvar_FindVar("lobby_master_key");
+	if (sv_portalgun_stage.ival == 1)
+		return sv_public.ival == 0 && (!master || !*master->string) && (!key || !*key->string);
+	lobby = Cvar_FindVar("lobby_enable");
+	if (sv_portalgun_lobbies.ival == 1)
+	{
+#ifdef PEXT_CSQC
+		cvar_t *nocollide = Cvar_FindVar("lobby_nocollide");
+		return lobby && lobby->ival && nocollide && nocollide->ival && cl->protocol == SCP_QUAKEWORLD &&
+			(cl->fteprotocolextensions & PEXT_CSQC);
+#else
+		return false;
+#endif
+	}
+	// Solo listen-server Practice is independent of the network and cheats switches.
+	if (isDedicated || sv_public.ival > 0 || (lobby && lobby->ival) || (master && *master->string) ||
+		(key && *key->string) || cl->netchan.remote_address.type != NA_LOOPBACK)
+		return false;
+	for (i = 0; i < svs.allocated_client_slots; i++)
+	{
+		client_t *cl = &svs.clients[i];
+		if (cl->state == cs_free || cl->state == cs_zombie)
+			continue;
+		if (cl->state != cs_spawned || cl->spectator || cl->protocol == SCP_BAD ||
+			cl->netchan.remote_address.type != NA_LOOPBACK || ++players > 1)
+			return false;
+	}
+	return players == 1;
+#endif
+}
+
+static qboolean AddPmovePhysent(world_t *w, wedict_t *player, wedict_t *check, qboolean contact)
 {
 	physent_t	*pe;
-	int			solid = check->v->solid;
+	int			solid = contact ? SOLID_PORTAL : check->v->solid;
 	enum q1contents_e			q1contents;
-
+	// Reject foreign copies before they consume a prediction slot.
+	if (!World_PuzzleAllows(check, player))
+		return true;
 	if (pmove.numphysent == MAX_PHYSENTS)
 		return false;
 	pe = &pmove.physents[pmove.numphysent];
@@ -6994,7 +8670,53 @@ static qboolean AddEntityToPmove(world_t *w, wedict_t *player, wedict_t *check)
 	pe->info = NUM_FOR_EDICT(w->progs, check);
 	pe->nonsolid = solid == SOLID_TRIGGER;
 	pe->isportal = solid == SOLID_PORTAL;
+	pe->portalhalf[0] = pe->portalhalf[1] = 0;
+	memset(pe->portaltransform, 0, sizeof(pe->portaltransform));
+	if (pe->isportal)
+	{
+		static const char *fields[] = {"lpd_ob", "lpd_fb", "lpd_rb", "lpd_ub"};
+		int p;
+		//FTESurf Patch 1911: remembered field lookups (reset on every progs load, SV_FS_ResetFieldCaches), not a name
+		//search per portal per player move; the world here is always the server's (svprogfuncs)
+		evalc_t *c = (w->progs == svprogfuncs) ? evalc_pmportal : NULL;
+		eval_t *hw = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_hw", ev_float, c ? &c[0] : NULL);
+		eval_t *hh = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_hh", ev_float, c ? &c[1] : NULL);
+		if (contact)
+		{
+			eval_t *shelf = w->progs->GetEdictFieldValue(w->progs, (void*)check, "pg_shelf", ev_float, c ? &c[6] : NULL);
+			pe->isportal = PM_PORTAL_CONTACT;
+			pe->portalshelf = shelf && shelf->_float == 1;
+		}
+		else
+		{
+			eval_t *dst = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_dst", ev_entity, c ? &c[7] : NULL);
+			if (dst && dst->edict > 0 && (unsigned)dst->edict < w->num_edicts)
+			{
+				edict_t *partner = EDICT_NUM_PB(w->progs, dst->edict);
+				eval_t *exitwidth = w->progs->GetEdictFieldValue(w->progs, partner, "lpd_hw", ev_float, c ? &c[0] : NULL);
+				if (exitwidth) pe->portalexitwidth = exitwidth->_float;
+			}
+		}
+		if (hw && hh)
+		{
+			pe->portalhalf[0] = hw->_float;
+			pe->portalhalf[1] = hh->_float;
+		}
+		for (p = 0; p < countof(fields); p++)
+		{
+			eval_t *basis = w->progs->GetEdictFieldValue(w->progs, (void*)check, fields[p], ev_vector, c ? &c[2+p] : NULL);
+			if (basis) VectorCopy(basis->_vector, pe->portaltransform[p]);
+		}
+	}
 	q1contents = (int)check->v->skin;
+	/* FTESurf Patch 280: a func_slide.  Its skin is a TAG, not a contents
+	   override -- the brush must collide exactly as a skin-0 SOLID_BSP does, so
+	   the switch below is fed 0 (safedefault: forcecontentsmask 0, solid) and
+	   only the flag byte remembers what it was.  pe is not memset (see the
+	   Patch 203 note below), so this is written on every path through here. */
+	pe->slideflags = PMSLIDE_FLAGS_FROM_SKIN((int)q1contents);
+	if (pe->slideflags)
+		q1contents = 0;
 	if (solid == SOLID_LADDER)
 		q1contents = Q1CONTENTS_LADDER;	//legacy crap
 	else if (solid == SOLID_CORPSE)
@@ -7023,12 +8745,117 @@ static qboolean AddEntityToPmove(world_t *w, wedict_t *player, wedict_t *check)
 		pe->forcecontentsmask = 0;
 		break;
 	}
+	/* FTESurf Patch 203.  pe is taken raw out of the array at :7045 and is NOT
+	   memset, so every field this function does not write is whatever the last
+	   occupant of the slot left there.  scale is one of those: nothing in this
+	   file has ever set it, and PM_TransformedHullCheck passes it to
+	   PM_HullTrace.  That path needs model->numhullplanes >= 4, which no
+	   SOLID_BSP brush has and no prop reaches (the filters above admit only
+	   TRIGGER/BSP/PORTAL/BBOX/SLIDEBOX/LADDER), so the garbage has never been
+	   read -- but it is one `if` away from being read, and PM_HullTrace's own
+	   `if (scale <= 0) scale = 1` says what the intended value is. */
+	pe->scale = 1;
+
 	if (solid == SOLID_PORTAL || solid == SOLID_BSP || solid == SOLID_BSPTRIGGER)
 	{
 		if(progstype != PROG_H2)
 			pe->angles[0]*=r_meshpitch.value;	//quake is wierd. I guess someone fixed it hexen2... or my code is buggy or something...
 		pe->model = sv.models[(int)(check->v->modelindex)];
 		VectorCopy (check->v->angles, pe->angles);
+
+		/* FTESurf Patch 203, gap G3 -- a modelless SOLID_PORTAL got garbage bounds.
+
+		   This branch never wrote mins/maxs; the `else` below was the only place
+		   they were set.  For a SOLID_BSP that is harmless, because pe->model is
+		   non-NULL and PM_PlayerTrace then takes a path that never reads them.
+
+		   A portal does not have to have a model.  Source's linked_portal_door is
+		   a point entity whose aperture comes from setsize, so modelindex is 0,
+		   pe->model comes back NULL, and PM_PlayerTrace fell into its `!pe->model`
+		   branch -- which read the stale mins/maxs as a box (a random size, at the
+		   portal's origin) and, worse, did not call PM_PortalCSG at all.  So the
+		   portal both blocked like a wall and never carved the wall behind it.
+
+		   Copying them here is free for the model case (still never read) and is
+		   the entire aperture for the modelless one.  NULL the model explicitly
+		   instead of trusting sv.models[0]: index 0 is the empty precache slot and
+		   nothing in the loader promises what sits in it. */
+		if (!(int)check->v->modelindex)
+			pe->model = NULL;
+		VectorCopy (check->v->mins, pe->mins);
+		VectorCopy (check->v->maxs, pe->maxs);
+	}
+	/*
+	FTESurf Patch 229 -- the server never gave a prop to its own pmove.
+
+	SOLID_PHYSICS_TRIMESH props were absent from AddLinksToPmove's solid filter
+	entirely, so they never got here; and this function only ever attached a
+	model in the SOLID_BSP branch above, so even once admitted they would have
+	collided as a bounding box.  Both halves are needed and either alone is inert.
+
+	The CLIENT has predicted these props as solid all along -- CL_SetSolidEntities
+	accepts an alias model that exposes NativeTrace (cl_ents.c:7232-7241) -- so the
+	disagreement ran the surprising way round: the client stopped the player at the
+	prop and the server, which had nothing there at all, said they never stopped.
+	That is the rubber-band, and it is a total absence rather than a mismatch.
+	Server-side traceline/bullets always worked, because those go through
+	World_Move (world.c:1268), which is why the code reads as though it were fine.
+
+	Everything downstream already exists from Patches 54-64: sv_ents.c:3601 encodes
+	this solid as ES_SOLID_BSP so the client predicts it, and PM_TransformedHullCheck
+	handles NativeTrace + hull + scale (pmovetst.c:304, 384-443).  pmovetst.c lives
+	in common/ and is compiled into both sides, so once pe->{model,origin,angles,
+	scale} match, both run the same function on the same data and agree by
+	construction.  This is only the wiring.
+
+	SEPARATE BRANCH, not an extension of the one above, for two reasons.  That one
+	multiplies pe->angles[0] by r_meshpitch BEFORE its VectorCopy overwrites it --
+	dead code operating on the previous slot's occupant, left alone here because
+	fixing it is not this patch's job.  And the order below is deliberate: it
+	mirrors CL_SetSolidEntities (cl_ents.c:7246-7248) EXACTLY, copy-then-multiply,
+	because prediction parity is between these two pmove feeds and nothing else.
+	(Note for whoever reads this next: pmovetst.c then calls AngleVectorsMesh, which
+	applies r_meshpitch AGAIN, while the server's non-pmove path in world.c:1156
+	applies it once to raw angles.  So pmove and World_Move already disagree for a
+	PITCHED or ROLLED prop.  Invisible today -- props are yaw-only -- and it is a
+	pre-existing inconsistency in the other path, not one introduced here.  Matching
+	the client is unambiguously right for THIS function.)
+	*/
+	else if (solid == SOLID_PHYSICS_TRIMESH || solid == SOLID_PHYSICS_BOX)
+	{
+		pe->model = ((int)check->v->modelindex) ? sv.models[(int)check->v->modelindex] : NULL;
+
+		VectorCopy (check->v->angles, pe->angles);
+		pe->angles[0] *= r_meshpitch.value;
+		pe->angles[2] *= r_meshroll.value;
+
+		//The value the CLIENT DECODES, not the raw float: sv_ents.c:3950-3953 sends
+		//`!scale ? 16 : bound(1, scale*16, 255)` and cl_ents.c:7791 divides by 16.
+		//Using the raw float here would desync any non-dyadic modelscale by up to
+		//1/16 -- and 52% of the props in this library carry a modelscale != 1.
+		//
+		//THE (int) IS THE WHOLE POINT AND IT WAS MISSING.  entity_state_t::scale is
+		//a qbyte (protocol.h:1434), so the wire value is trunc(scale*16); without
+		//the cast this computed the right EXPRESSION at the wrong PRECISION and the
+		//comment above described a parity the line did not deliver.  modelscale 1.4
+		//predicted as 1.3750 on the client and moved against 1.4000 here.  Measured
+		//at 1970 solid props across 97 maps, worst surf_spacemonkeys at 174
+		//(FTESurf tools/census/propsolid.py).
+		//
+		//FTESurf's SV_SpawnProp now floors .scale to 1/16 at the source, which makes
+		//this cast a no-op there and brings World_Move (world.c:1405, :1420, :1428,
+		//raw float) into line as well -- three readers no QC can reach from here.
+		//The cast stays because it is what makes the ENGINE self-consistent for a
+		//mod that does not quantise, and it is idempotent for one that does.
+		if (!check->xv->scale)
+			pe->scale = 1;
+		else
+			pe->scale = (float)(int)bound(1, check->xv->scale*16, 255) / 16.0;
+
+		//Kept for the model-less case: PM_PlayerTrace falls back to a box, exactly
+		//as the client does when its own model_precache slot is not loaded yet.
+		VectorCopy (check->v->mins, pe->mins);
+		VectorCopy (check->v->maxs, pe->maxs);
 	}
 	else
 	{
@@ -7038,6 +8865,11 @@ static qboolean AddEntityToPmove(world_t *w, wedict_t *player, wedict_t *check)
 		VectorClear (pe->angles);
 	}
 	return true;
+}
+
+static qboolean AddEntityToPmove(world_t *w, wedict_t *player, wedict_t *check)
+{
+	return AddPmovePhysent(w, player, check, false);
 }
 
 #if 1
@@ -7058,6 +8890,12 @@ static void AddLinksToPmove (world_t *w, wedict_t *player, areagridlink_t *node)
 	for (l = node->l.next ; l != &node->l ; l = next)
 	{
 		next = l->next;
+		for (i=0 ; i<3 ; i++)
+			if (((areagridlink_t*)l)->absmin[i] > pmove_maxs[i]
+			|| ((areagridlink_t*)l)->absmax[i] < pmove_mins[i])
+				break;
+		if (i != 3)
+			continue;
 		check = ((areagridlink_t*)l)->ed;
 
 		if (check->gridareasequence == areagridsequence)
@@ -7076,17 +8914,14 @@ static void AddLinksToPmove (world_t *w, wedict_t *player, areagridlink_t *node)
 			|| solid == SOLID_BBOX
 			|| solid == SOLID_SLIDEBOX
 			|| solid == SOLID_LADDER
+			//FTESurf Patch 229: Source props. Without these two the player's move
+			//never even considers a prop_dynamic/prop_physics on the SERVER, while
+			//the client predicts it solid -- see AddEntityToPmove for the whole story.
+			|| solid == SOLID_PHYSICS_TRIMESH
+			|| solid == SOLID_PHYSICS_BOX
 			//|| (solid == SOLID_PHASEH2 && progstype == PROG_H2) //logically matches hexen2, but I hate it
 			)
 		{
-
-			for (i=0 ; i<3 ; i++)
-				if (check->v->absmin[i] > pmove_maxs[i]
-				|| check->v->absmax[i] < pmove_mins[i])
-					break;
-			if (i != 3)
-				continue;
-
 			if (!AddEntityToPmove(w, player, check))
 				break;
 		}
@@ -7127,6 +8962,11 @@ static void AddPortalsToPmove (world_t *w, wedict_t *player, areagridlink_t *nod
 			|| solid == SOLID_BBOX
 			|| solid == SOLID_SLIDEBOX
 			|| solid == SOLID_LADDER
+			//FTESurf Patch 229: Source props. Without these two the player's move
+			//never even considers a prop_dynamic/prop_physics on the SERVER, while
+			//the client predicts it solid -- see AddEntityToPmove for the whole story.
+			|| solid == SOLID_PHYSICS_TRIMESH
+			|| solid == SOLID_PHYSICS_BOX
 			//|| (solid == SOLID_PHASEH2 && progstype == PROG_H2) //logically matches hexen2, but I hate it
 			)
 		{
@@ -7135,9 +8975,93 @@ static void AddPortalsToPmove (world_t *w, wedict_t *player, areagridlink_t *nod
 		}
 	}
 }
+/*
+FTESurf P1929: what stands at a contact portal's exit, so the server sees it as the client does.  The lists above reach
+256 units from the player and an exit can be anywhere.  Does nothing unless a contact portal is in the list, and those
+get there only when SV_ContactPortalsAllowed.  If the list fills up the exits cannot be checked, so the portals are
+left out and their surfaces stay solid.
+*/
+static void AddExitLinksToPmove (world_t *w, wedict_t *player, areagridlink_t *node, const vec3_t mins, const vec3_t maxs)
+{
+	link_t *l, *next;
+	int i, solid, pl = EDICT_TO_PROG(w->progs, player);
+	unsigned int num;
+
+	for (l = node->l.next ; l != &node->l ; l = next)
+	{
+		wedict_t *check = ((areagridlink_t*)l)->ed;
+		next = l->next;
+		if (check->v->owner == pl || check == player)
+			continue;
+		solid = check->v->solid;
+		if (!((solid == SOLID_TRIGGER && check->v->skin < 0) || solid == SOLID_BSP || solid == SOLID_BBOX || solid == SOLID_SLIDEBOX ||
+			solid == SOLID_LADDER || solid == SOLID_PHYSICS_TRIMESH || solid == SOLID_PHYSICS_BOX))
+			continue;	//the portals are all in the list already
+		for (i = 0; i < 3; i++)
+			if (check->v->absmin[i] > maxs[i] || check->v->absmax[i] < mins[i])
+				break;
+		if (i != 3)
+			continue;
+		num = NUM_FOR_EDICT(w->progs, check);
+		for (i = 1; i < pmove.numphysent; i++)
+			if (pmove.physents[i].info == num)
+				break;
+		if (i < pmove.numphysent)
+			continue;
+		if (!AddEntityToPmove(w, player, check))
+			return;
+	}
+}
+//everything solid in this box behind a portal
+static void AddExitToPmove (world_t *w, wedict_t *player, const vec3_t mins, const vec3_t maxs)
+{
+	int ming[2], maxg[2], g[2];
+	CALCAREAGRIDBOUNDS(w, mins, maxs);
+	AddExitLinksToPmove(w, player, &w->jumboarea, mins, maxs);
+	for (g[0] = ming[0]; g[0] < maxg[0]; g[0]++)
+		for (g[1] = ming[1]; g[1] < maxg[1]; g[1]++)
+			AddExitLinksToPmove(w, player, &w->gridareas[g[0] + g[1]*w->gridsize[0]], mins, maxs);
+}
+//Patch 3045: the same for the map's own doors that the player can reach with this command. Without it he comes out inside a
+//brush entity there, unseen until the next command. Older movements keep doing so, their recordings were made that way.
+static void AddDoorExitsToPmove (world_t *w, wedict_t *player)
+{
+	int i, count = pmove.numphysent;
+	vec3_t mins, maxs;
+	for (i = 1; i < count; i++)
+		if (PM_DoorExitBox(&pmove.physents[i], mins, maxs))
+			AddExitToPmove(w, player, mins, maxs);
+}
+static void AddContactExitsToPmove (world_t *w, wedict_t *player)
+{
+	int i, k, count = pmove.numphysent;
+	vec3_t mins, maxs;
+	for (i = 1; i < count; i++)
+	{
+		if (pmove.physents[i].isportal != PM_PORTAL_CONTACT)
+			continue;
+		for (k = 0; k < 3; k++)
+		{
+			mins[k] = pmove.physents[i].portaltransform[0][k] - 256;
+			maxs[k] = pmove.physents[i].portaltransform[0][k] + 256;
+		}
+		AddExitToPmove(w, player, mins, maxs);
+		if (pmove.numphysent == MAX_PHYSENTS)
+		{
+			for (k = 1; k < count; k++)
+				if (pmove.physents[k].isportal == PM_PORTAL_CONTACT)
+					pmove.physents[k].nonsolid = true;
+			return;
+		}
+	}
+}
 void AddAllLinksToPmove (world_t *w, wedict_t *player)
 {
 	int ming[2], maxg[2], g[2];
+	unsigned int i;
+	wedict_t *gate, *owners[2];
+	int o, nowners;
+	qboolean checked = false;
 	CALCAREAGRIDBOUNDS(w, pmove_mins, pmove_maxs);
 
 	areagridsequence++;
@@ -7148,6 +9072,92 @@ void AddAllLinksToPmove (world_t *w, wedict_t *player)
 			AddLinksToPmove(w, player, &w->gridareas[g[0] + g[1]*w->gridsize[0]]);
 
 	AddPortalsToPmove(w, player, &w->portallist);
+	if (w == &sv.world)
+		AddDoorExitsToPmove(w, player);
+	// Gun gates are SOLID_NOT in the world. Never let them fall back to map
+	// portal CSG (including on load before the game DLL has swept old gates).
+	if (w != &sv.world || !(nowners = SV_ContactMoverOwners(player, owners)))
+		return;
+	for (o = 0; o < nowners; ++o)
+		for (i = 0; i < countof(sv_contactgates); ++i)
+		{
+			gate = SV_ContactGateAt(i, owners[o]);
+			if (!gate || ED_ISFREE(gate) || gate->v->solid != SOLID_NOT || !gate->xv->camera_transform)
+				continue;
+			checked = true;
+			if (!AddPmovePhysent(w, player, gate, true))
+			{
+				o = nowners;
+				break;
+			}
+		}
+	if (checked)
+		AddContactExitsToPmove(w, player);
+}
+
+/* Patch 1467: AddAllLinksToPmove for a tas_rollout_batch worker: the same edicts in the same order, each visit kept
+ * in its own list instead of the shared stamp gridareasequence; no portals (a batch refuses maps with any). More
+ * visits than the list holds leaves the candidate to the main thread. */
+#define PMLOCAL_SEEN 1024
+static void AddLinksToPmoveLocal (world_t *w, wedict_t *player, areagridlink_t *node, wedict_t **seen, int *nseen, const vec3_t mins, const vec3_t maxs)
+{
+	link_t		*l, *next;
+	wedict_t	*check;
+	int			pl, i, s, solid;
+	pl = EDICT_TO_PROG(w->progs, player);
+	for (l = node->l.next ; l != &node->l ; l = next)
+	{
+		next = l->next;
+		check = ((areagridlink_t*)l)->ed;
+		for (s = 0; s < *nseen && seen[s] != check; s++)
+			;
+		if (s < *nseen)
+			continue;
+		if (*nseen == PMLOCAL_SEEN)
+		{
+			pm_threadabort = true;
+			return;
+		}
+		seen[(*nseen)++] = check;
+
+		if (check->v->owner == pl)
+			continue;		// player's own missile
+		if (check == player)
+			continue;
+		solid = check->v->solid;
+		if (
+			(solid == SOLID_TRIGGER && check->v->skin < 0)
+			|| solid == SOLID_BSP
+			|| solid == SOLID_PORTAL
+			|| solid == SOLID_BBOX
+			|| solid == SOLID_SLIDEBOX
+			|| solid == SOLID_LADDER
+			|| solid == SOLID_PHYSICS_TRIMESH
+			|| solid == SOLID_PHYSICS_BOX
+			)
+		{
+			for (i=0 ; i<3 ; i++)
+				if (check->v->absmin[i] > maxs[i]
+				|| check->v->absmax[i] < mins[i])
+					break;
+			if (i != 3)
+				continue;
+
+			if (!AddEntityToPmove(w, player, check))
+				break;
+		}
+	}
+}
+void AddAllLinksToPmoveLocal (world_t *w, wedict_t *player, const vec3_t mins, const vec3_t maxs)
+{
+	wedict_t *seen[PMLOCAL_SEEN];
+	int nseen = 0;
+	int ming[2], maxg[2], g[2];
+	CALCAREAGRIDBOUNDS(w, mins, maxs);
+	AddLinksToPmoveLocal(w, player, &w->jumboarea, seen, &nseen, mins, maxs);
+	for (g[0] = ming[0]; g[0] < maxg[0]; g[0]++)
+		for (g[1] = ming[1]; g[1] < maxg[1]; g[1]++)
+			AddLinksToPmoveLocal(w, player, &w->gridareas[g[0] + g[1]*w->gridsize[0]], seen, &nseen, mins, maxs);
 }
 #else
 /*
@@ -7185,6 +9195,11 @@ void AddLinksToPmove (world_t *w, wedict_t *player, areanode_t *node)
 			|| solid == SOLID_BBOX
 			|| solid == SOLID_SLIDEBOX
 			|| solid == SOLID_LADDER
+			//FTESurf Patch 229: Source props. Without these two the player's move
+			//never even considers a prop_dynamic/prop_physics on the SERVER, while
+			//the client predicts it solid -- see AddEntityToPmove for the whole story.
+			|| solid == SOLID_PHYSICS_TRIMESH
+			|| solid == SOLID_PHYSICS_BOX
 			//|| (solid == SOLID_PHASEH2 && progstype == PROG_H2) //logically matches hexen2, but I hate it
 			)
 		{
@@ -7241,6 +9256,11 @@ void AddLinksToPmove_Force (world_t *w, wedict_t *player, areanode_t *node)
 			|| solid == SOLID_BBOX
 			|| solid == SOLID_SLIDEBOX
 			|| solid == SOLID_LADDER
+			//FTESurf Patch 229: Source props. Without these two the player's move
+			//never even considers a prop_dynamic/prop_physics on the SERVER, while
+			//the client predicts it solid -- see AddEntityToPmove for the whole story.
+			|| solid == SOLID_PHYSICS_TRIMESH
+			|| solid == SOLID_PHYSICS_BOX
 			//|| (solid == SOLID_PHASEH2 && progstype == PROG_H2) //logically matches hexen2, but I hate it
 			)
 		{
@@ -7382,9 +9402,92 @@ Done before running a player command.  Clears the touch array
 qbyte *playertouch;
 size_t playertouchmax;
 
+/* Apply the actual QW per-client overrides to an already prepared base.
+ * Shared with pre-input capture so no later mover state is copied backward. */
+/*FTESurf Patch 1383: a player's own noclip speed.  Userinfo "ncspeed" (0.25..16, csprogs' Shift+wheel)
+  is that player's speed on the moves that fly by it -- noclip, a spectator -- and only those: the pin
+  records movevars, and TAS project identity compares the pin (review 2), so a walking move keeps the
+  shared value.  Released clients predict from serverinfo pm_noclipspeed, which only noclip prediction
+  reads, so this client alone is told its own value whatever it is doing, and again whenever the engine's
+  serverinfo sync sent it the shared one (ncspeed_spawn -1, sv_send.c) or a map's serverdata did.
+  %.9g so the client's atof gets the server's float exactly.*/
+static void SV_ClientNoclipSpeed(client_t *client)
+{
+	const char *s = InfoBuf_ValueForKey(&client->userinfo, "ncspeed");
+	//FTESurf Patch 2301: this player's smooth-noclip weight (cl_noclipsmooth_time), on every move: it only acts
+	//on a smooth noclip command, and each client sets it fresh (movevars is shared between clients).
+	movevars.noclipsmoothtau = PM_NoclipSmoothTau(InfoBuf_ValueForKey(&client->userinfo, "ncsmooth"));
+	float v = *s ? atof(s) : 0;
+	float shared = movevars.noclipspeed;
+	float want = shared;
+	float told;
+	char val[32];
+	sizebuf_t *buf;
+
+	if (v >= 0.25 && v <= 16)	//NaN fails it
+	{
+		int pmt = client->edict ? SV_PMTypeForClient(client, client->edict) : PM_NORMAL;
+		want = v;
+		//review 3: the mover's own set, not the movetype
+		if (pmt == PM_SPECTATOR || pmt == PM_OLD_SPECTATOR || pmt == PM_FLY || pmt == PM_6DOF)
+			movevars.noclipspeed = v;
+	}
+	if (client->ncspeed_spawn != svs.spawncount || client->ncspeed_global != shared)
+	{
+		client->ncspeed_spawn = svs.spawncount;
+		client->ncspeed_global = shared;
+		client->ncspeed_told = 0;
+	}
+	told = client->ncspeed_told ? client->ncspeed_told : shared;
+	if (want == told || !ISQWCLIENT(client) || client->num_backbuf
+		|| client->netchan.message.cursize >= MAX_BACKBUFLEN/2)
+		return;	//a backed-up reliable stream: a later move
+	Q_snprintfz(val, sizeof(val), "%.9g", want);
+	buf = ClientReliable_StartWrite(client, 2+strlen("pm_noclipspeed")+1+strlen(val)+1);
+	MSG_WriteByte(buf, svc_serverinfo);
+	MSG_WriteString(buf, "pm_noclipspeed");
+	MSG_WriteString(buf, val);
+	ClientReliable_FinishWrite(client);
+	client->ncspeed_told = (want == shared) ? 0 : want;
+}
+
+void SV_SetQWClientMoveVars(client_t *client)
+{
+	//FTESurf Patch 977: these six were latched at spawn (SV_SetMoveVars), so one
+	//set under sv_cheats 1 read back but never moved anyone; gravity always followed.
+	//The lock keeps them canonical otherwise, and the pin still snapshots movevars.
+	movevars.stopspeed = sv_stopspeed.value;
+	movevars.accelerate = sv_accelerate.value;
+	movevars.airaccelerate = sv_airaccelerate.value;
+	movevars.wateraccelerate = sv_wateraccelerate.value;
+	movevars.friction = sv_friction.value;
+	movevars.waterfriction = sv_waterfriction.value;
+	movevars.entgravity = client->entgravity/movevars.gravity;
+	movevars.maxspeed = client->maxspeed;
+	movevars.bunnyspeedcap = pm_bunnyspeedcap.value;
+	movevars.ktjump = pm_ktjump.value;
+	movevars.slidefix = (pm_slidefix.value != 0);
+	movevars.airstep = (pm_airstep.value != 0);
+	movevars.pground = (pm_pground.value != 0);
+	movevars.stepdown = (pm_stepdown.value != 0);
+	movevars.walljump = (pm_walljump.value);
+	movevars.slidyslopes = (pm_slidyslopes.value!=0);
+	movevars.bunnyfriction = (pm_bunnyfriction.value!=0);
+	movevars.autobunny = (pm_autobunny.value!=0);
+	movevars.watersinkspeed = *pm_watersinkspeed.string?pm_watersinkspeed.value:60;
+	movevars.flyfriction = *pm_flyfriction.string?pm_flyfriction.value:4;
+	movevars.edgefriction = *pm_edgefriction.string?pm_edgefriction.value:2;
+	movevars.coordtype = client->netchan.netprim.coordtype;
+	movevars.flags = MOVEFLAG_VALID|MOVEFLAG_NOGRAVITYONGROUND|(*pm_edgefriction.string?0:MOVEFLAG_QWEDGEBOX);
+	SV_SetSourceMoveVars();
+	SV_ClientNoclipSpeed(client);	//FTESurf Patch 1383
+}
+
 void SV_PreRunCmd(void)
 {
 	size_t max = (sv.world.num_edicts+512+7)&~7;
+	if (host_client)
+		host_client->cs16_postran = false;
 	if (max > playertouchmax)
 	{
 		playertouchmax = max;
@@ -7407,12 +9510,159 @@ void Sh_CalcPointLight(vec3_t point, vec3_t light);
 SV_RunCmd
 ===========
 */
-void SV_RunCmd (usercmd_t *ucmd, qboolean recurse)
+// FTESurf Patch 675: scoped provenance, not operation admission or an ACK.
+// Kind 1 is decoded QW input; kind 2 is FTE timestamp-derived execution.
+// Synthetic loss fill and legacy/server-tick callers use kind 0.
+static void SV_PublishCmdContext(const usercmd_t *ucmd, int kind, float totalmsec, float offsetmsec)
+{
+	globalptrs_t *g = pr_global_ptrs;
+	qboolean complete = g->input_cmd_kind && g->input_cmd_sequence_lo && g->input_cmd_sequence_hi &&
+		g->input_cmd_msec && g->input_cmd_piece_msec && g->input_cmd_offset_msec;
+	if (!complete || (kind != 1 && kind != 2) || !ucmd ||
+		!isfinite(totalmsec) || !isfinite(offsetmsec) || !isfinite(ucmd->msec) ||
+		totalmsec < 0 || totalmsec > 500 || offsetmsec < 0 || ucmd->msec < 0 ||
+		offsetmsec + ucmd->msec > totalmsec)
+		kind = 0;
+	if (g->input_cmd_kind) *g->input_cmd_kind = kind;
+	if (g->input_cmd_sequence_lo) *g->input_cmd_sequence_lo = kind ? (ucmd->sequence & 0xffffu) : 0;
+	if (g->input_cmd_sequence_hi) *g->input_cmd_sequence_hi = kind ? (ucmd->sequence >> 16) : 0;
+	if (g->input_cmd_msec) *g->input_cmd_msec = kind ? totalmsec : 0;
+	if (g->input_cmd_piece_msec) *g->input_cmd_piece_msec = kind ? ucmd->msec : 0;
+	if (g->input_cmd_offset_msec) *g->input_cmd_offset_msec = kind ? offsetmsec : 0;
+}
+
+#include "sv_bankgravity.inc"
+#include "sv_tas_rewind.inc"
+#include "sv_pm_snapshot.inc" /* P1827: ordinary save snapshots, not TAS gates */
+#include "sv_tas_plan.inc"
+#include "sv_tas_rollout.inc"
+
+static void SV_TASInvalidate(client_t *cl)
+{
+	static const char *const names[] = {"run_tas_ready", "run_tas_paused", "run_tas_pending"};
+	static const int fields[] = {TAS_READY, TAS_PAUSED, TAS_PENDING};
+	unsigned int i;
+	eval_t *f;
+	if (svs.gametype != GT_PROGS || !svprogfuncs || !cl->edict || sv.state != ss_active)
+		return;
+	SV_TASInputCancel(cl->edict); // P1065: no tape can outlive legacy/protocol invalidation
+	for (i = 0; i < countof(fields); ++i)
+	{
+		f = svprogfuncs->GetEdictFieldValue(svprogfuncs, cl->edict, names[i], ev_float, &evalc_tas[fields[i]]);
+		if (f) f->_float = 0;
+	}
+}
+
+// P1055: raw command debit precedes this gate. Blocked input never enters
+// per-command PreThink or the mover; neither carry nor movement state is consumed.
+static enum sv_tas_action SV_TASCommandPlan(usercmd_t *cmd, int kind, eval_t **f)
+{
+	static const char *const names[TAS_FIELDS] = {"run_tas_paused", "run_tas_used",
+		"run_tas_pending", "run_tas_done", "run_tas_ready", "run_tas_fault",
+		"run_tas_cmdkey", "rec_gh_on", "run_ms_phase", "run_pmhold",
+		"rec_sl_hold", "rec_wt_hold", "run_t_viewowner"};
+	uint32_t previous = 0;
+	int i, valid, fresh, supported, bodyfree, clockchanged = 0;
+	eval_t *rewindpin;
+	enum sv_tas_action action;
+
+	if (svs.gametype != GT_PROGS || !svprogfuncs)
+		return SV_TAS_NORMAL;
+	for (i = 0; i < TAS_FIELDS; ++i)
+	{
+		f[i] = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, names[i],
+			i == TAS_KEY ? ev_vector : ev_float, &evalc_tas[i]);
+		if (!f[i])
+		{
+			if (SV_TASTapeGuard(host_client, sv_player, 0, 0, 0) < 0) return SV_TAS_BLOCK;
+			return SV_TAS_NORMAL; // old QC/mods: no protocol, no behavior change
+		}
+	}
+	supported = !sv_nqplayerphysics.ival &&
+		!PR_FindFunction(svprogfuncs, "SV_RunClientCommand", PR_ANY) &&
+		host_client->protocol == SCP_QUAKEWORLD &&
+		!(host_client->fteprotocolextensions2 & PEXT2_VRINPUTS) &&
+		SV_TASClockForClient(host_client,&clockchanged);
+	if (clockchanged && f[TAS_USED]->_float > 0)
+	{
+		f[TAS_PENDING]->_float = 0;
+		f[TAS_FAULT]->_float = 1;
+	}
+	valid = f[TAS_KEY]->_vector[2] == 1 &&
+		isfinite(f[TAS_KEY]->_vector[0]) && isfinite(f[TAS_KEY]->_vector[1]) &&
+		f[TAS_KEY]->_vector[0] >= 0 && f[TAS_KEY]->_vector[0] <= 65535 &&
+		f[TAS_KEY]->_vector[1] >= 0 && f[TAS_KEY]->_vector[1] <= 65535 &&
+		floorf(f[TAS_KEY]->_vector[0]) == f[TAS_KEY]->_vector[0] &&
+		floorf(f[TAS_KEY]->_vector[1]) == f[TAS_KEY]->_vector[1];
+	if (valid)
+		previous = (uint32_t)f[TAS_KEY]->_vector[0] | ((uint32_t)f[TAS_KEY]->_vector[1] << 16);
+	else if (f[TAS_KEY]->_vector[2] != 0)
+		supported = false;
+	f[TAS_READY]->_float = supported;
+	fresh = SV_TASFresh(cmd->sequence, previous, valid);
+	bodyfree = sv_player->v->movetype == MOVETYPE_WALK && sv_player->v->health > 0 &&
+		!f[TAS_HOLD]->_float && !f[TAS_SAVEHOLD]->_float && !f[TAS_WATCHHOLD]->_float &&
+		!f[TAS_VIEWOWNER]->_float && !f[TAS_GHOST]->_float && !f[TAS_RESUME]->_float;
+	if (SV_TASTapeGuard(host_client, sv_player, supported, bodyfree,
+		kind == 1 && fresh && cmd->impulse) < 0) return SV_TAS_BLOCK;
+	action = SV_TASPlan(f[TAS_PAUSED]->_float != 0, f[TAS_USED]->_float > 0,
+		supported, bodyfree, kind == 1, fresh, cmd->impulse,
+		f[TAS_PENDING]->_float, f[TAS_DONE]->_float);
+	// P1061: our own rewind pin is a paused body, not an unrelated takeover.
+	// It consumes no move budget; transactional impulses must still escape.
+	if (action == SV_TAS_CANCEL)
+	{
+		rewindpin = SV_TASRewindField(sv_player, "run_tas_rwpin", ev_float);
+		if (rewindpin)
+		if (SV_TASRewindHold(f[TAS_PAUSED]->_float != 0, f[TAS_USED]->_float > 0,
+			rewindpin->_float == 1 && sv_player->v->movetype == MOVETYPE_NONE &&
+			!f[TAS_SAVEHOLD]->_float && !f[TAS_VIEWOWNER]->_float &&
+			!f[TAS_GHOST]->_float && !f[TAS_RESUME]->_float,
+			sv_player->v->health > 0, f[TAS_WATCHHOLD]->_float != 0, cmd->impulse))
+			action = SV_TAS_BLOCK;
+	}
+	if (kind == 1 && fresh)
+	{
+		f[TAS_KEY]->_vector[0] = cmd->sequence & 0xffffu;
+		f[TAS_KEY]->_vector[1] = cmd->sequence >> 16;
+		f[TAS_KEY]->_vector[2] = 1;
+	}
+	if (action == SV_TAS_CANCEL)
+		f[TAS_PAUSED]->_float = f[TAS_PENDING]->_float = 0;
+	return action;
+}
+
+//FTESurf Patch 893: later = a later part of a usercmd split per tick (a parameter, so nothing outlives it)
+// Source zero commands and AG sub-tick commands may not categorize. Resolve
+// this body's support identity against its rebuilt list, never a prior index.
+static void SV_SeedPlayerGround(unsigned int groundentity)
+{
+	int i;
+	pmove.groundent = -1;
+	for (i = 0; i < pmove.numphysent; i++)
+		if (pmove.physents[i].info == groundentity)
+		{
+			pmove.groundent = i;
+			return;
+		}
+	// Unknown support must not turn into a different nearby brush or an OOB read.
+	pmove.onground = false;
+}
+
+static void SV_RunCmdPart (usercmd_t *ucmd, qboolean recurse, int kind, float totalmsec, float offsetmsec, qboolean later)
 {
 	edict_t		*ent;
 	int			i, n;
-	int			oldmsec;
+	int			oldmsec, firstmsec;
 	qboolean jumpable;
+	qboolean held = false;	//FTESurf Patch 380
+	qboolean tas_step = false, tas_replay = false, tas_planned = false;
+	qboolean cs16_move = false;
+	eval_t *cs16_post = NULL;
+	usercmd_t tas_cmd;
+	sv_tas_input_t tas_input;
+	eval_t *tas[TAS_FIELDS];
+	enum sv_tas_action tas_action;
 	vec3_t new_vel;
 	vec3_t old_vel;
 
@@ -7421,12 +9671,36 @@ void SV_RunCmd (usercmd_t *ucmd, qboolean recurse)
 	{
 #ifdef NEWSPEEDCHEATPROT
 		if (ucmd->msec && host_client->msecs > 500)
+		{	//FTESurf P2315: the clipped time is real time the client has not yet claimed (an arrival gap: its commands
+			//are still coming). Without a pool the reserve stayed 500 - gap for good (the client claims real time, so the
+			//bank never refills) and later jitter dropped commands. Bounded: bank + pool <= 1000 ms at every payment; the
+			//pool also fills from ordinary late arrivals, so a client has up to ~1 s of reserve, not 0.5 s. Not after
+			//forced anti-hover steps (hoverms, cleared below only by a command that spends time): those already spent the
+			//gap, so its late commands get no pool and run exactly as before (a long hold is never simulated twice).
+			if (host_client->hoverms)
+				host_client->msecs_spare = 0;
+			else
+			{
+				host_client->msecs_spare += host_client->msecs - 500;
+				if (host_client->msecs_spare > 500)
+					host_client->msecs_spare = 500;
+			}
 			host_client->msecs = 500;
-		if (host_client->hoverms)
+		}
+		if (host_client->hoverms && ucmd->msec)	//FTESurf P2315: an msec 0 command must not clear it before the clip sees it
 		{
 			if (sv_showpredloss.ival)
 				Con_Printf("%s: forcing %g msecs (anti-hover)\n", host_client->name, cmd.msec);
 			host_client->hoverms = 0;
+		}
+		if (ucmd->msec > host_client->msecs && host_client->msecs_spare > 0 &&
+			((ucmd->msec > 10) ? ucmd->msec - 1 : ucmd->msec) <= host_client->msecs + host_client->msecs_spare)
+		{	//FTESurf P2315: the pool pays first, only for a command the truncation below will then accept
+			float take = ucmd->msec - host_client->msecs;
+			if (take > host_client->msecs_spare)
+				take = host_client->msecs_spare;
+			host_client->msecs += take;
+			host_client->msecs_spare -= take;
 		}
 		if (ucmd->msec > host_client->msecs)
 		{	//they're over their timeslice allocation
@@ -7487,26 +9761,132 @@ void SV_RunCmd (usercmd_t *ucmd, qboolean recurse)
 #endif
 	}
 
+	tas_action = SV_TASCommandPlan(ucmd, kind, tas);
+	if (tas_action == SV_TAS_BLOCK)
+	{
+		eval_t *laterg = PR_FindGlobal(svprogfuncs, "input_cmd_later", 0, NULL);
+		SV_PublishCmdContext(NULL, 0, 0, 0);
+		if (laterg) laterg->_float = 0;
+		return;
+	}
+	if (tas_action == SV_TAS_STEP)
+	{
+		tas_cmd = *ucmd;
+		tas_cmd.msec = SV_TASTickMsec(SV_TASCurrentTick()); // one admitted tick, preserving carry
+		tas_replay = SV_TASTapeOverlay(host_client, sv_player, &tas_cmd);
+		if (!tas_replay && SV_TASPlanActive(host_client))
+		{
+			SV_ClientGravityRefresh(host_client);	//P1211: as the mover below
+			SV_SetQWClientMoveVars(host_client);
+			tas_planned = SV_TASPlanOverlay(host_client, sv_player, &tas_cmd);
+		}
+		SV_TASInputCapture(&tas_cmd, &tas_input); // supplied input, before mover limits
+		ucmd = &tas_cmd;
+		tas_step = true;
+		// An effective TAS command is NOT the decoded command's duration/provenance.
+		kind = 0;
+		totalmsec = offsetmsec = 0;
+		later = false;
+	}
+	if (!tas_step) SV_TASInputInvalidate(host_client);
 	if (SV_RunFullQCMovement(host_client, ucmd))
 	{
+		SV_HeldSourceBoundary(host_client, HELD_EFFECT);
 		return;
 	}
 
 
+	// Budget enforcement can shorten input. Do not advertise the original boundary then.
+	if (!recurse && ucmd->msec != totalmsec)
+		kind = 0;
 	cmd = *ucmd;
 
-	// chop up very long commands
-	if (cmd.msec > 50)
+	//FTESurf Patch 893: one Source tick per part.  A command of several ticks ran QC once, so a
+	//trigger (a thin limit, a fail plate) entered and left between its first and last tick was never
+	//touched; Source runs one usercmd a tick.  A command the mover will run as n >= 2 ticks (counted
+	//with the carry, tick and epsilon of the movement's loop) runs as n parts of exactly one tick: the first
+	//completes the carried tick (+0.01 ms, so rounding cannot leave it short), the middle ones are a
+	//tick, the last takes the rest -- never a part of no tick or of two.  Only for progs that declare
+	//input_cmd_later: it is set on a later part, and the recorder marks that row (fl 8) so the angle
+	//check does not join it; older progs keep one part a command.  The parts keep the command's
+	//context, and only the first keeps the impulse, as the halving below does.  A later part is one
+	//tick already: it is not split again (a held part runs no tick, so its carry stays and it would
+	//count two) nor halved.  sv_tickparts is a locked movevar (sv_phys.c), so it holds for a run.
+	if (!tas_step && sv_tickparts.ival > 0 && svprogfuncs && !later)
+	{
+		extern cvar_t pm_physicsmode;
+		float tick = movevars.ticrate < 0.001f ? 0.015f : movevars.ticrate;
+		float gs = sv.gamespeed > 0 ? sv.gamespeed : 1;
+		float carry = host_client->pmsrc.msec_carry;
+		int n = (int)((carry + ucmd->msec * 0.001f * gs + 1e-5f) / tick);	//PMP_TICK_SLACK, pm_player.c
+		if (pm_physicsmode.ival == PHYSMODE_SOURCE && n >= 2 && carry >= 0 && carry < tick	//a carry past a changed tick: not split
+			&& PR_FindGlobal(svprogfuncs, "input_cmd_later", 0, NULL))
+		{
+			usercmd_t part = *ucmd;
+			float tickms = tick * 1000 / gs;
+			float off = offsetmsec, left = ucmd->msec;
+			int k;
+			for (k = 0; k < n - 1; k++)
+			{
+				usercmd_t one = part;
+				one.msec = k ? tickms : ((tick - carry) * 1000 / gs + 0.01f);
+				if (one.msec > left)
+					one.msec = left;
+				SV_RunCmdPart (&one, true, kind, totalmsec, off, k > 0);
+				part.impulse = 0;
+				off += one.msec;
+				left -= one.msec;
+			}
+			part.msec = left;
+			SV_RunCmdPart (&part, true, kind, totalmsec, off, true);
+			return;
+		}
+	}
+
+	// The Source CS16 lobby times zone crossings at the native step, not the packet.
+	// Keep the AG mover's whole-command budget and sub-tick remainder policy.
+	if (!tas_step && !host_client->spectator && movevars.physicsmode == PHYSMODE_AG &&
+		movevars.ticrate == 0.01f && sv.gamespeed == 1 && svprogfuncs &&
+		*InfoBuf_ValueForKey(&svs.info, "*lobby_cs16_source"))
+		cs16_post = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_cs16_nativepost", ev_float, &evalc_cs16_nativepost);
+	if (cs16_post && !later && PR_FindGlobal(svprogfuncs, "input_cmd_later", 0, NULL))
+	{
+		float parts[8];
+		int n = PMAg_CS16CommandParts(host_client->pmsrc.msec_carry, ucmd->msec, parts);
+		if (n >= 2)
+		{
+			usercmd_t part = *ucmd;
+			float off = offsetmsec;
+			int k;
+			for (k = 0; k < n; ++k)
+			{
+				part.msec = parts[k];
+				SV_RunCmdPart(&part, true, kind, totalmsec, off, k > 0);
+				part.impulse = 0;
+				off += parts[k];
+			}
+			return;
+		}
+	}
+
+	// AG owns the whole-command eight-step budget; generic recursive halves
+	// would multiply it and make prediction/server discard different time.
+	if (cmd.msec > 50 && !later && movevars.physicsmode != PHYSMODE_AG)
 	{
 		oldmsec = ucmd->msec;
-		cmd.msec = oldmsec/2;
-		SV_RunCmd (&cmd, true);
-		cmd.msec = oldmsec/2 + (oldmsec&1);	//give them back their msec.
+		// Preserve the existing integer split policy; P672 client splits differ.
+		firstmsec = oldmsec/2;
+		cmd.msec = firstmsec;
+		SV_RunCmdPart (&cmd, true, kind, totalmsec, offsetmsec, later);
+		// Keep the branch budget locally: recursive calls overwrite shared cmd.
+		cmd.msec = oldmsec - firstmsec;
 		cmd.impulse = 0;
-		SV_RunCmd (&cmd, true);
+		SV_RunCmdPart (&cmd, true, kind, totalmsec, offsetmsec + firstmsec, later);
 		return;
 	}
 
+	/* Count the real post-budget, final split piece before input installation. */
+	SV_HeldSourceBoundary(host_client, HELD_PIECE_BEGIN);
 	VALGRIND_MAKE_MEM_UNDEFINED(&pmove, sizeof(pmove));
 
 	host_frametime = ucmd->msec * 0.001;
@@ -7531,6 +9911,7 @@ void SV_RunCmd (usercmd_t *ucmd, qboolean recurse)
 
 		VectorCopy (host_client->specorigin, pmove.origin);
 		VectorCopy (host_client->specvelocity, pmove.velocity);
+		VectorClear (pmove.basevelocity);	//FTESurf Patch 240: pmove is one global -- a spectator must not inherit a player's carrier velocity
 
 		if (host_client->zquake_extensions & Z_EXT_PM_TYPE_NEW)
 			pmove.pm_type = PM_SPECTATOR;
@@ -7567,6 +9948,7 @@ void SV_RunCmd (usercmd_t *ucmd, qboolean recurse)
 			pmove_mins[i] = pmove.origin[i] - 256;
 			pmove_maxs[i] = pmove.origin[i] + 256;
 		}
+		pmove.momlimit = pmove.momslide = 0;	pmove.momcool = 0;	//FTESurf Patch 882: no trigger state here
 
 		PM_PlayerMove (sv.gamespeed);
 
@@ -7635,7 +10017,14 @@ void SV_RunCmd (usercmd_t *ucmd, qboolean recurse)
 		sv_player->xv->movement[2] = ucmd->upmove;
 	}
 
-	WPhys_CheckVelocity(&sv.world, (wedict_t*)sv_player);
+	// Smooth flight carries the last velocity, unlike classic noclip. A
+	// server-only clamp here would make prediction disagree above sv_maxvelocity.
+	if (!SV_PlayerPhysicsQC && ISQWCLIENT(host_client) && sv_player->v->movetype == MOVETYPE_NOCLIP &&
+		movevars.noclipsmooth && (ucmd->buttons & BUTTON_NOCLIP_SMOOTH) &&
+		(movevars.physicsmode == PHYSMODE_SOURCE || movevars.physicsmode == PHYSMODE_AG))
+		WPhys_CheckNoclipVelocity(&sv.world, (wedict_t*)sv_player);
+	else
+		WPhys_CheckVelocity(&sv.world, (wedict_t*)sv_player);
 
 //
 // angles
@@ -7711,7 +10100,18 @@ void SV_RunCmd (usercmd_t *ucmd, qboolean recurse)
 		else
 #endif
 			if (pr_global_ptrs->PlayerPreThink)
+			{
+				eval_t *laterg = PR_FindGlobal(svprogfuncs, "input_cmd_later", 0, NULL);	//FTESurf Patch 893
+				SV_PublishCmdContext(&cmd, kind, totalmsec, offsetmsec);
+				if (laterg)
+					laterg->_float = later;
+				SV_HeldSourceBoundary(host_client, HELD_PRE_ENTER);
 				PR_ExecuteProgram (svprogfuncs, *pr_global_ptrs->PlayerPreThink);
+				SV_HeldSourceBoundary(host_client, HELD_PRE_EXIT);
+				SV_PublishCmdContext(NULL, 0, 0, 0);
+				if (laterg)
+					laterg->_float = 0;
+			}
 
 		if (progstype != PROG_QW)
 		{
@@ -7772,6 +10172,141 @@ void SV_RunCmd (usercmd_t *ucmd, qboolean recurse)
 	pmove.pm_type = SV_PMTypeForClient (host_client, sv_player);
 	pmove.onground = ((int)sv_player->v->flags & FL_ONGROUND) != 0;
 	pmove.jump_held = host_client->jump_held;
+	PMPlayer_Restore(&host_client->pmsrc);	//FTESurf: duck/tick state carried between commands
+
+	/*
+	FTESurf Patch 240 -- basevelocity, Source's carrier velocity.
+
+	The Source movement has consumed pmove.basevelocity all along.  What was missing was a WRITER.
+	The only one in the tree is svhl_game.c's, behind a GT_HALFLIFE-only
+	FL_BASEVELOCITY test, so for a GT_PROGS game the field was permanently
+	'0 0 0' and all of that was dead code.
+
+	OPTIONAL FIELD, the fs_forceduck idiom above: a mod that does not declare
+	fs_basevelocity gets NULL back from GetEdictFieldValue -- cached NULL, so it
+	costs one failed lookup for the life of the progs -- and nothing happens.
+	quakers, sharing this tree, does not declare it.
+
+	READ AND CLEAR, AND THE ORDER IS THE WHOLE DESIGN.  The field is zeroed
+	HERE, before the move, not after it.  The touch loop runs AFTER
+	PM_PlayerMove, so a trigger's .touch writes the field and the NEXT command
+	consumes it and destroys it as it does.  Zero it after the touch loop
+	instead and you erase what QC has just written, and basevelocity reads zero
+	forever while looking perfectly correct.  One touch buys one command of
+	push; standing in the volume re-arms it every command.  That is Source's
+	"recomputed, not accumulated" without needing anything to remember to switch
+	it off.
+
+	THE ELSE-BRANCH IS NOT OPTIONAL.  pmove is a single global shared by every
+	client's SV_RunCmd, and the movement clears only basevelocity[2] -- X and Y
+	are never cleared there at all.  Without the else, client B inherits client
+	A's booster and rides it forever, and it only shows up with more than one
+	player.  svhl_game.c and SV_AntiKnockBack both clear it for the same reason.
+
+	NOT PREDICTED, and saying so is part of shipping it.  basevelocity is not in
+	pmsourcestate_t and is not networked; cl_pred.c does not mention it.  So the
+	client replays unacked commands with no push and trails the server by about
+	(push speed * unacked time) inside a volume.  The error is bounded by the
+	unacked window and resets on every server packet rather than integrating,
+	but it is visible on entry and exit.  Predicting it needs the field in
+	pmsourcestate_t, a network path, and CSQC knowledge of the volume -- or the
+	trigger moved into the engine's physent set, which is what Source does.
+	*/
+	{
+		eval_t *ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_basevelocity", ev_vector, &evalc_basevel);
+		if (ev)
+		{
+			VectorCopy(ev->_vector, pmove.basevelocity);
+			VectorClear(ev->_vector);
+		}
+		else
+			VectorClear(pmove.basevelocity);
+	}
+
+	{
+		eval_t *ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_pmhold", ev_float, &evalc_pmhold);
+		held = ev && ev->_float;
+	}
+
+	//FTESurf Patch 882: the limitmovement/slide triggers QC found where this move starts.
+	//Bounded here (and in the replay) so the pin and the stats carry what ran.
+	{
+		eval_t *ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_momlimit", ev_float, &evalc_momlimit);
+		float f = ev ? ev->_float : 0;
+		pmove.momlimit = (f > 0 && f < 512) ? (int)f : 0;
+		ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_momcool", ev_float, &evalc_momcool);
+		f = ev ? ev->_float : 0;
+		pmove.momcool = (f > 0 && f <= 60) ? f : 0;
+		ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_momslide", ev_float, &evalc_momslide);
+		f = ev ? ev->_float : 0;
+		pmove.momslide = (f > 0 && f < 16) ? (int)f : 0;
+		host_client->momlimit = pmove.momlimit;
+		host_client->momcool = pmove.momcool;
+		host_client->momslide = pmove.momslide;
+	}
+
+	//FTESurf Patch 142 -- let QC hand the duck state back.
+	//
+	//pmove.ducked is carried across commands inside host_client->pmsrc and is
+	//the one part of a player's position QC cannot save or restore. That is
+	//fine for movement and fatal for a save-lock: save while crouched under a
+	//lip, load standing, and the 72-unit hull spawns inside the ceiling.
+	//
+	//OPTIONAL FIELD, same idiom as the Patch 131 telemetry below: a mod that
+	//does not declare fs_forceduck gets NULL from GetEdictFieldValue and this
+	//costs one cached lookup per command. quakers, sharing this tree, does not
+	//declare it.
+	//
+	//ONE-SHOT, AND ZERO IS THE NO-OP. 1 stands the player up, 2 crouches them,
+	//0 does nothing -- deliberately that way round rather than "-1 means leave
+	//it alone", because a QC field is ZERO when the edict is spawned and this
+	//has to be inert without anything remembering to initialise it. The engine
+	//clears the field itself, so QC cannot leave it latched and pin a player
+	//crouched forever.
+	//
+	//ducking/ducktime are cleared with it: those describe a transition IN
+	//PROGRESS, and a restored state is a finished one. PMPlayer_PutBox rebuilds
+	//player_maxs from pmove.ducked at the top of PM_PlayerMove, so the hull
+	//follows without anything here touching it.
+	{
+		eval_t *ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_forceduck", ev_float, &evalc_forceduck);
+		if (ev && ev->_float)
+		{
+			pmove.ducked   = (ev->_float == 2);
+			pmove.ducking  = false;
+			pmove.ducktime = 0;
+			// Match pre-input prediction; preserve jump and the other button latches.
+			if (ev->_float == 1)
+				pmove.oldbuttons &= ~BUTTON_DUCK;
+			ev->_float = 0;
+		}
+		//Patch 3045: QC writes -1 where it puts a player to a spawn point or a start: no key of before stays taken away there.
+		ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_movekeys", ev_float, &evalc_mkeys);
+		if (ev && ev->_float < 0)
+		{
+			pmove.movekeys = 0;
+			pmove.movelegs = 0;
+			ev->_float = 0;
+		}
+	}
+
+	{
+		eval_t *pending = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_forceagwater", ev_float, NULL);
+		if (pending && pending->_float)
+		{
+			eval_t *active = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_agwateractive", ev_float, NULL);
+			eval_t *timer = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_agwatertime", ev_float, NULL);
+			eval_t *push = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_agwaterpush", ev_vector, NULL);
+			pending->_float = 0;
+			if (!PMAg_ContextValid(&movevars) || !active || !timer || !push ||
+				(active->_float != 0 && active->_float != 1) || !(timer->_float >= 0 && timer->_float <= 2) ||
+				!(fabs(push->_vector[0]) <= 50 && fabs(push->_vector[1]) <= 50))
+				Host_Error("Refusing mismatched or malformed AG waterjump restore");
+			pmove.agwaterjump = active->_float != 0;
+			pmove.waterjumpremaining = timer->_float;
+			Vector2Copy(push->_vector, pmove.waterjumpdir);
+		}
+	}
 	pmove.jump_msec = 0;
 	if (progstype != PROG_QW)	//this is just annoying.
 		pmove.waterjumptime = sv_player->v->teleport_time - sv.time;
@@ -7780,26 +10315,18 @@ void SV_RunCmd (usercmd_t *ucmd, qboolean recurse)
 	pmove.numphysent = 1;
 	pmove.physents[0].model = sv.world.worldmodel;
 	pmove.cmd = *ucmd;
+	//FTESurf Patch 380: a held body (QC .run_pmhold, a spectate) runs ZERO mover ticks.
+	//Zeroed here, after the anti-hover debit above, so the budget and back-fill are
+	//untouched; with no tick nothing in pmsrc, origin, velocity or the tick count moves.
+	if (held)
+		pmove.cmd.msec = 0;
 	pmove.skipent = -1;
 	pmove.capsule = (sv_player->xv->geomtype == GEOMTYPE_CAPSULE);
 
-	movevars.entgravity = host_client->entgravity/movevars.gravity;
-	movevars.maxspeed = host_client->maxspeed;
-	movevars.bunnyspeedcap = pm_bunnyspeedcap.value;
-	movevars.ktjump = pm_ktjump.value;
-	movevars.slidefix = (pm_slidefix.value != 0);
-	movevars.airstep = (pm_airstep.value != 0);
-	movevars.pground = (pm_pground.value != 0);
-	movevars.stepdown = (pm_stepdown.value != 0);
-	movevars.walljump = (pm_walljump.value);
-	movevars.slidyslopes = (pm_slidyslopes.value!=0);
-	movevars.bunnyfriction = (pm_bunnyfriction.value!=0);
-	movevars.autobunny = (pm_autobunny.value!=0);
-	movevars.watersinkspeed = *pm_watersinkspeed.string?pm_watersinkspeed.value:60;
-	movevars.flyfriction = *pm_flyfriction.string?pm_flyfriction.value:4;
-	movevars.edgefriction = *pm_edgefriction.string?pm_edgefriction.value:2;
-	movevars.coordtype = host_client->netchan.netprim.coordtype;
-	movevars.flags				= MOVEFLAG_VALID|MOVEFLAG_NOGRAVITYONGROUND|(*pm_edgefriction.string?0:MOVEFLAG_QWEDGEBOX);
+	//FTESurf Patch 1211: the gravity PlayerPreThink and the last move's touches left, not the
+	//last send's: a map's write takes the next move, as Source's does.
+	SV_ClientGravityRefresh(host_client);
+	SV_SetQWClientMoveVars(host_client);
 
 // should already be folded into host_client->maxspeed
 //	if (sv_player->xv->hasted)
@@ -7812,6 +10339,11 @@ void SV_RunCmd (usercmd_t *ucmd, qboolean recurse)
 	}
 	sv_player->xv->pmove_flags = (int)sv_player->xv->pmove_flags & ~PMF_LADDER;	//assume not touching ladder trigger
 	AddAllLinksToPmove (&sv.world, (wedict_t*)sv_player);
+	if (pmove.onground && (movevars.physicsmode == PHYSMODE_AG ||
+		(movevars.physicsmode == PHYSMODE_SOURCE && !held &&
+		 pmove.pm_type == PM_NORMAL && pmove.cmd.msec == 0)))
+		SV_SeedPlayerGround(NUM_FOR_EDICT(svprogfuncs,
+			PROG_TO_EDICT(svprogfuncs, sv_player->v->groundentity)));
 
 	if ((int)sv_player->xv->pmove_flags & PMF_LADDER)
 		pmove.onladder = true;
@@ -7819,6 +10351,21 @@ void SV_RunCmd (usercmd_t *ucmd, qboolean recurse)
 		pmove.onladder = false;
 
 	pmove.world = &sv.world;
+
+	//FTESurf Patch 346: snapshot what the mover is about to be handed -- after every
+	//input above is final, so the pin is what ran and not what was configured.
+	//Not while held (Patch 380): the pin carries pmtype, and a held move is not a move.
+	if ((movevars.physicsmode == PHYSMODE_SOURCE || movevars.physicsmode == PHYSMODE_AG) && !held)
+	{
+		float pin[SV_PMPIN_COUNT];
+		SV_PMPinFill(pin);
+		if (!host_client->pmepoch || memcmp(pin, host_client->pmpin, sizeof(pin)))
+		{
+			memcpy(host_client->pmpin, pin, sizeof(pin));
+			host_client->pmepoch++;
+		}
+		host_client->physcrc = SV_PhysentDigest();
+	}
 #if 0
 {
 	int before, after;
@@ -7831,8 +10378,97 @@ if (sv_player->v->health > 0 && before && !after )
 	Con_Printf ("player %s got stuck in playermove!!!!\n", host_client->name);
 }
 #else
-	PM_PlayerMove (sv.gamespeed);
+	{
+		eval_t *meta, *plane, *hit, *crash;
+		vec3_t normal, point;
+		float distance;
+		int kind, j;
+		qboolean observe, capable;
+
+		meta = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player,
+			"run_tas_contactinfo", ev_vector, &evalc_tascontactinfo);
+		plane = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player,
+			"run_tas_contactplane", ev_vector, &evalc_tascontactplane);
+		hit = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player,
+			"run_tas_contactpoint", ev_vector, &evalc_tascontactpoint);
+		capable = meta && plane && hit && movevars.physicsmode == PHYSMODE_SOURCE;
+		observe = capable && !held;
+		PMPlayer_WatchContacts(observe);
+		crash = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "qp_crash_loss", ev_float, &evalc_qpcrash[0]);
+		pmove.qp_crash_track = crash && !held && !host_client->spectator && movevars.physicsmode == PHYSMODE_SOURCE;
+		pmove.qp_crash_loss = 0;
+		SV_HeldSourceBoundary(host_client, HELD_MOVER_ENTER);
+		PMPlayer_WatchGravity(!held && movevars.physicsmode == PHYSMODE_SOURCE && SV_BankGravityEnabled());
+		PM_PlayerMove (sv.gamespeed);
+		SV_HeldSourceBoundary(host_client, HELD_MOVER_EXIT);
+		if (pmove.qp_crash_track && pmove.qp_crash_loss > 0 && !pmove.portalcrossings && pmove.pm_type == PM_NORMAL &&
+			PMPlayer_Crashed(pmove.qp_crash_vel, pmove.velocity))
+		{
+			// Preserve an impact across later commands in this packet/fail touches.
+			// QC consumes the snapshot once; none of it feeds back into movement.
+			eval_t *org = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "qp_crash_org", ev_vector, &evalc_qpcrash[1]);
+			eval_t *n = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "qp_crash_normal", ev_vector, &evalc_qpcrash[2]);
+			eval_t *v = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "qp_crash_vel", ev_vector, &evalc_qpcrash[3]);
+			if (org && n && v && crash->_float < pmove.qp_crash_loss)
+			{
+				crash->_float = pmove.qp_crash_loss;
+				VectorCopy(pmove.qp_crash_org, org->_vector);
+				VectorCopy(pmove.qp_crash_normal, n->_vector);
+				VectorCopy(pmove.qp_crash_vel, v->_vector);
+			}
+		}
+		pmove.qp_crash_track = false;
+		if (PMPlayer_GravityMattered())
+			SV_BankGravityUsed(host_client);
+		kind = PMPlayer_Contact(normal, &distance, point);
+		if (observe)
+		{
+			if (pmove.ticksrun != 1 || pmove.pm_type != PM_NORMAL ||
+				pmove.srcladder || pmove.waterlevel > 1 || pmove.portalcrossings ||
+				pmove.numtouch < 0 || pmove.numtouch > MAX_PHYSENTS ||
+				pmove.numphysent < 1 || pmove.numphysent > MAX_PHYSENTS)
+				kind = 3;
+			// A nonworld touch in either trial is conservatively unsupported.
+			for (j = 0; kind != 3 && j < pmove.numtouch; ++j)
+			{
+				int index = pmove.touchindex[j];
+				if (index < 0 || index >= pmove.numphysent ||
+					pmove.physents[index].info != 0) kind = 3;
+			}
+		}
+		if (meta)
+		{
+			meta->_vector[0] = capable ? 1 : 0;
+			meta->_vector[1] = observe ? kind : 3;
+			meta->_vector[2] = observe && kind == 1 ? distance : 0;
+		}
+		if (plane)
+		{
+			VectorClear(plane->_vector);
+			if (observe && kind == 1) VectorCopy(normal, plane->_vector);
+		}
+		if (hit)
+		{
+			VectorClear(hit->_vector);
+			if (observe && kind == 1) VectorCopy(point, hit->_vector);
+		}
+	}
 #endif
+	if (tas_step)
+	{
+		if (movevars.physicsmode == PHYSMODE_SOURCE && pmove.ticksrun == 1)
+		{
+			tas[TAS_DONE]->_float += 1;
+			tas[TAS_PENDING]->_float = max(0, tas[TAS_PENDING]->_float - 1);
+		}
+		else if (held || sv_player->v->movetype != MOVETYPE_WALK || !tas[TAS_PAUSED]->_float)
+			tas[TAS_PAUSED]->_float = tas[TAS_PENDING]->_float = 0;
+		else
+		{
+			tas[TAS_PENDING]->_float = 0;
+			tas[TAS_FAULT]->_float = 1; // fail closed; status, never a false completion
+		}
+	}
 	pmove.world = NULL;
 
 	if (host_client->state && host_client->protocol != SCP_BAD)
@@ -7860,6 +10496,168 @@ if (sv_player->v->health > 0 && before && !after )
 	}
 
 	host_client->jump_held = pmove.jump_held;
+	PMPlayer_Store(&host_client->pmsrc);	//FTESurf
+
+	//FTESurf: the engine owns the hull while the Source movement is driving, so push
+	//the ducked size back onto the edict.  Without this the entity keeps its
+	//standing bbox and trigger/touch tests use the wrong box while crouched.
+	if (movevars.physicsmode == PHYSMODE_SOURCE || movevars.physicsmode == PHYSMODE_AG)
+	{
+		if (sv_player->v->maxs[2] != pmove.player_maxs[2])
+		{
+			VectorCopy(pmove.player_mins, sv_player->v->mins);
+			VectorCopy(pmove.player_maxs, sv_player->v->maxs);
+			VectorSubtract(sv_player->v->maxs, sv_player->v->mins, sv_player->v->size);
+		}
+		sv_player->xv->pmove_flags = (int)sv_player->xv->pmove_flags & ~PMF_DUCKED;
+		if (pmove.ducked)
+			sv_player->xv->pmove_flags = (int)sv_player->xv->pmove_flags | PMF_DUCKED;
+
+		//...and the eye height, which unlike the hull moves SMOOTHLY through
+		//the crouch (slow at both ends, as Source's does).  It has
+		//to come from here rather than from QC because the fraction lives in
+		//pmove's carried duck state and nothing else can reconstruct it.
+		//SV_UpdateClientStats copies view_ofs[2] into STAT_VIEWHEIGHT as a
+		//float (sv_send.c:2221), so the whole curve survives to the client.
+		sv_player->v->view_ofs[2] = pmove.viewheight;
+
+		//FTESurf board telemetry (Patch 131).  These are published into
+		//OPTIONAL QC fields, which is what makes the patch inert for every
+		//other game sharing this tree: a mod that does not declare them gets
+		//NULL back from GetEdictFieldValue and nothing is written at all.
+		//Same idiom as the playermodel/ping lookups at sv_user.c:2346-2354.
+		//
+		//The normal and the entry velocity are only meaningful on the move
+		//where fs_boardcount changed, and QC is written to read them only
+		//then -- so a value left over from another client's move is never
+		//consulted.
+		//
+		//THE CACHES ARE FILE-SCOPE AND ARE RESET ON PROGS LOAD.  See
+		//SV_FS_ResetFieldCaches below; do not move them back inside this
+		//block as function statics, which is what they were and which is
+		//what crashed.
+		{
+			eval_t *ev;
+
+			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_boardnormal", ev_vector, &evalc_bnorm);
+			if (ev)
+				VectorCopy(pmove.boardnormal, ev->_vector);
+			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_boardvelocity", ev_vector, &evalc_bvel);
+			if (ev)
+				VectorCopy(pmove.boardvelocity, ev->_vector);
+			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_boardcount", ev_float, &evalc_bcount);
+			if (ev)
+				ev->_float = pmove.boardcount;
+			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_rampcontact", ev_float, &evalc_rcontact);
+			if (ev)
+				ev->_float = pmove.rampcontact;
+
+			//Patch 137.  Unlike fs_boardnormal above this one is valid EVERY
+			//move rampcontact is set, not only on the move the count changed,
+			//because it answers "which plane am I on now" rather than "what
+			//did I land on".  The strafe bar reads it; the board grade does
+			//not, and must not.
+			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_rampnormal", ev_vector, &evalc_rnorm);
+			if (ev)
+				VectorCopy(pmove.rampnormal, ev->_vector);
+
+			/*
+			  FTESurf Patch 325 -- THE RUN CLOCK, COUNTED.
+
+			  The run clock has always been SAMPLED: SV_TimerTicks is
+			  floor((time - run_t_start)/tick + 0.5), `time` in a think hook is
+			  sv.time, and sv.time advances ONCE PER SERVER FRAME.  So every
+			  usercmd inside one frame reads the same clock, and the stored time
+			  is a function of when packets happened to arrive and where the
+			  frame loop happened to land -- neither of which is in the input
+			  stream.  A run time therefore cannot be reproduced by re-simulating
+			  the usercmds that produced it, which is what a verifier must do.
+			  It is worse than one frame, too: PlayerPostThink is called from
+			  SV_PostRunCmd, which sits OUTSIDE the per-usercmd loop, so the QC
+			  timer runs once per PACKET.
+
+			  This is the same run measured in the unit the mover actually works
+			  in.  Accumulated HERE, in the caller, because `pmove` is one global
+			  shared by every client -- see the note on playermove_t.ticksrun.
+
+			  THREE FIELDS, NOT ONE, and the second is the one that prevents a
+			  silent disaster.  A tick count is not a duration without a rate,
+			  and QC gets its rate from `cvar("pm_ticrate")` with a compile-time
+			  fallback of 0.015 while the mover uses movevars.ticrate with a
+			  fallback of its own.  While the clock was seconds, a disagreement
+			  cost rounding; once the stored quantity IS ticks, the same
+			  disagreement MULTIPLIES every leaderboard time by their ratio.
+			  This tree has already shipped that bug once in the other direction
+			  (build 64, bhop maps at 0.01 read against a 0.015 constant), so the
+			  rate the mover really used is published beside the count rather than
+			  left to be re-derived.  The third is the sub-tick remainder, which
+			  is what lets an elapsed SECONDS reading stay exact -- without it a
+			  counted clock can only answer in whole ticks, and the recorder's
+			  timestamps and the save-state resume both need finer than that.
+
+			  OUTPUT ONLY and optional, on the Patch 131 precedent: a mod that
+			  does not declare these fields gets NULL and nothing is written.
+			*/
+			host_client->movetickcount += pmove.ticksrun;
+			cs16_move = cs16_post && pmove.ticksrun == 1 && !held;
+			if (pmove.ticksrun > 1 && movevars.physicsmode == PHYSMODE_AG &&
+				*InfoBuf_ValueForKey(&svs.info, "*lobby_cs16_source"))
+			{
+				ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_cs16_lastbatch", ev_float, &evalc_cs16_lastbatch);
+				if (ev) ev->_float = host_client->movetickcount;
+			}
+			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_movetick", ev_float, &evalc_mtick);
+			if (ev)
+				ev->_float = host_client->movetickcount;
+			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_movetickrate", ev_float, &evalc_mtickrate);
+			if (ev)
+				ev->_float = pmove.tickused;
+			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_movecarry", ev_float, &evalc_mcarry);
+			if (ev)
+				ev->_float = pmove.msec_carry;
+			//Patch 1589: CS 1.6's tiredness, which the phase stat hands the client's replay seed.
+			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_movestamina", ev_float, &evalc_mstamina);
+			if (ev)
+				ev->_float = pmove.stamina;
+			//Patch 3045: and what a jump did to the keys and legs in the new ahop, which rides in the same stat.
+			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_movekeys", ev_float, &evalc_mkeys);
+			if (ev)
+				ev->_float = PMMover_KeysToWire(pmove.movekeys, pmove.movelegs);
+			if (tas_step)
+				SV_TASInputComplete(host_client, sv_player, &tas_input,
+					movevars.physicsmode == PHYSMODE_SOURCE && pmove.ticksrun == 1);
+
+			//FTESurf Patch 346: the pin's epoch, the physent digest, and the
+			//portal crossings the mover committed (with their post-move state).
+			host_client->portalx += pmove.portalcrossings;
+			if (pmove.gunportalcrossings)
+			{
+				ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "pg_moveevents", ev_float, &evalc_gunportalx);
+				if (ev) ev->_float += pmove.gunportalcrossings;
+			}
+			if (pmove.portalcrossings)
+			{
+				VectorCopy(pmove.origin, host_client->portalorg);
+				VectorCopy(pmove.velocity, host_client->portalvel);
+			}
+			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_pmepoch", ev_float, &evalc_pmepoch);
+			if (ev)
+				ev->_float = host_client->pmepoch;
+			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_physcrc", ev_float, &evalc_physcrc);
+			if (ev)
+				ev->_float = host_client->physcrc;
+			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_portalx", ev_float, &evalc_portalx);
+			if (ev)
+				ev->_float = host_client->portalx;
+			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_portalorg", ev_vector, &evalc_portalorg);
+			if (ev)
+				VectorCopy(host_client->portalorg, ev->_vector);
+			ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "run_portalvel", ev_vector, &evalc_portalvel);
+			if (ev)
+				VectorCopy(host_client->portalvel, ev->_vector);
+		}
+	}
+
 	if (progstype != PROG_QW)	//this is just annoying.
 	{
 		if (pmove.waterjumptime)
@@ -7947,11 +10745,13 @@ if (sv_player->v->health > 0 && before && !after )
 	if (progstype == PROG_QW)
 		VectorCopy(new_vel, sv_player->v->velocity);
 
+	/* Observe the actually committed counter/Source state, before any touch. */
+	SV_HeldSessionMoved(host_client);
 
 	if (!host_client->spectator)
 	{
-		// link into place and touch triggers
-		World_LinkEdict (&sv.world, (wedict_t*)sv_player, true);
+		// link into place and touch triggers -- none while held (Patch 380)
+		World_LinkEdict (&sv.world, (wedict_t*)sv_player, !held);
 
 /*		for (i = 0; i < pmove.numphysent; i++)
 		{
@@ -8009,6 +10809,24 @@ if (sv_player->v->health > 0 && before && !after )
 		if (VectorCompare(sv_player->v->velocity, old_vel))
 			VectorCopy(new_vel, sv_player->v->velocity);
 	}
+
+	// P1074: touches can snap view/velocity after the mover (e.g. teleport).
+	// Carry the final view and leave any genuine touch-owned fixangle intact.
+	if (tas_planned) SV_TASPlanComplete(host_client, sv_player);
+	if ((tas_replay || tas_planned) && !sv_player->v->fixangle)
+		SV_SendFixAngle(host_client, NULL, FIXANGLE_FIXED, true);
+
+	// QW runs its normal PostThink after the packet (including loss recovery),
+	// not after these parts. In CS16 Source lobbies scan here, after native
+	// movement and touches but before any next step changes the origin.
+	if (cs16_move)
+	{
+		// 1 is the first part (or an unpacked command), 2 a later native part.
+		cs16_post->_float = later ? 2 : 1;
+		SV_PostRunCmdImpl();
+		cs16_post->_float = 0;
+		host_client->cs16_postran = true;
+	}
 }
 
 /*
@@ -8017,7 +10835,28 @@ SV_PostRunCmd
 ===========
 Done after running a player command.
 */
+// Existing callers are deliberately uncorrelatable (spawn, tick, gap-fill).
+void SV_RunCmd(usercmd_t *ucmd, qboolean recurse)
+{
+	SV_RunCmdPart(ucmd, recurse, 0, ucmd->msec, 0, false);
+}
+
+static void SV_RunCmdNetwork(usercmd_t *ucmd, int kind)
+{
+	SV_RunCmdPart(ucmd, false, kind, ucmd->msec, 0, false);
+}
+
 void SV_PostRunCmd(void)
+{
+	if (host_client && host_client->cs16_postran)
+	{
+		host_client->cs16_postran = false;
+		return;
+	}
+	SV_PostRunCmdImpl();
+}
+
+static void SV_PostRunCmdImpl(void)
 {
 	// run post-think
 
@@ -8040,7 +10879,11 @@ void SV_PostRunCmd(void)
 			pr_global_struct->self = EDICT_TO_PROG(svprogfuncs, sv_player);
 
 			if (pr_global_ptrs->PlayerPostThink)
+			{
+				SV_HeldSourceBoundary(host_client, HELD_POST_ENTER);
 				PR_ExecuteProgram (svprogfuncs, *pr_global_ptrs->PlayerPostThink);
+				SV_HeldSourceBoundary(host_client, HELD_POST_EXIT);
+			}
 
 			WPhys_RunNewmis (&sv.world);
 		}
@@ -8051,11 +10894,14 @@ void SV_PostRunCmd(void)
 			PR_ExecuteProgram (svprogfuncs, SpectatorThink);
 		}
 	}
+	// Map-owned PostThink/new-missile view changes settle the executed head.
+	SV_TASPlanPostComplete(host_client, sv_player);
 }
 
 static void SV_ReadPrydonCursor(usercmd_t *cmd)
 {
 	eval_t *cursor_screen, *cursor_start, *cursor_impact, *cursor_entitynumber;
+	usercmd_t oldcmd = *cmd;
 
 	cmd->cursor_screen[0] = MSG_ReadShort() * (1.0f / 32767.0f);
 	cmd->cursor_screen[1] = MSG_ReadShort() * (1.0f / 32767.0f);
@@ -8066,6 +10912,13 @@ static void SV_ReadPrydonCursor(usercmd_t *cmd)
 	cmd->cursor_impact[1] = MSG_ReadFloat();
 	cmd->cursor_impact[2] = MSG_ReadFloat();
 	cmd->cursor_entitynumber = MSGSV_ReadEntity(host_client);
+
+	if (msg_badread)
+	{	//it's incomplete, so don't save or use any of it.
+		Con_Printf("SV_ReadPrydonCursor: badread at %s:%i\n", __FILE__, __LINE__);
+		*cmd = oldcmd;
+		return;
+	}
 
 	/* client is sending junk or trying to crash us -eukara */
 	if (cmd->cursor_entitynumber < 0 || cmd->cursor_entitynumber >= sv.world.num_edicts) {
@@ -8113,12 +10966,17 @@ void SV_ReadQCRequest(void)
 	client_t *cl = host_client;
 	edict_t *ed;
 	char *p;
+	size_t qcbytes = 0, cap = sv_clientqc_maxlen.ival > 0 ? (size_t)sv_clientqc_maxlen.ival : 0;	//FTESurf P2080
+	qboolean skip;
+	qcacctmark_t m;
 
 	if (!svprogfuncs)
 	{
 		msg_badread = true;
 		return;
 	}
+	skip = SV_QCAcctInDebt(SV_QCOwner());	//FTESurf P2080 D2: in debt: read it without QC strings, then skip it
+	SV_QCAcctBegin(&m);
 
 	pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
 
@@ -8181,16 +11039,46 @@ void SV_ReadQCRequest(void)
 			break;
 		case ev_string:
 			args[i] = 's';
-			G_INT(OFS_PARM0+i*3) = PR_TempString(svprogfuncs, MSG_ReadString());
+			{	//FTESurf P2080: past sv_clientqc_maxlen the text stays in the read buffer (SV_ClientQCAdmit refuses the request)
+				const char *str = MSG_ReadString();
+				qcbytes += strlen(str);
+				G_INT(OFS_PARM0+i*3) = (skip || (cap && qcbytes > cap)) ? 0 : PR_TempString(svprogfuncs, str);
+			}
 			break;
 		case ev_pointer:
 			args[i] = 'p';
+			//FTESurf P2070: refused, its argument slot would keep an older value and its data would be read as more
+			//arguments, so the whole request is refused (the reader drops the sender, as for any malformed request)
 			if (i == 0 || args[i-1] != 'i')
-				break;	//requires the last to have been an int
+			{	//requires the last to have been an int (its length)
+				msg_badread = true;
+				return;
+			}
 			e = G_UINT(OFS_PARM0+(i-1)*3);
 			if (e < 0 || e > 1<<16)
-				break;	//and not excessive
+			{	//and not excessive
+				msg_badread = true;
+				return;
+			}
+			if (e > net_message.cursize - MSG_GetReadCount())
+			{	//don't allocate anything for data that isn't there.
+				msg_badread = true;
+				return;
+			}
+			qcbytes += e;
+			if (skip || (cap && qcbytes > cap))
+			{	//FTESurf P2080: as ev_string
+				MSG_ReadSkip(e);
+				G_INT(OFS_PARM0+i*3) = 0;
+				break;
+			}
+			p = NULL;
 			G_INT(OFS_PARM0+i*3) = svprogfuncs->AllocTempString(svprogfuncs, &p, e+1);
+			if (!G_INT(OFS_PARM0+i*3) || !p)
+			{	//FTESurf: the table can refuse ("panic!" in PR_AllocTempStringLen) and leave p unset
+				msg_badread = true;
+				return;
+			}
 			p[e] = 0; //always null terminate. because we can.
 			MSG_ReadData(p, e);
 			break;
@@ -8209,12 +11097,26 @@ void SV_ReadQCRequest(void)
 			G_INT(OFS_PARM0+i*3) = EDICT_TO_PROG(svprogfuncs, ed);
 			break;
 		}
+		if (msg_badread)
+			return;	//it's incomplete, so don't look for a function or run it.
 		i++;
 	}
 
 done:
 	args[i] = 0;
 	rname = MSG_ReadString();
+	if (msg_badread)
+		return;
+	if (skip)
+	{
+		SV_QCAcctSkip(SV_QCOwner());
+		return;
+	}
+	if (!SV_ClientQCAdmit(qcbytes))	//FTESurf P2080: over the length cap: not run
+	{
+		SV_QCAcctEnd(&m);
+		return;
+	}
 	//We used to use Cmd_foo_args, but that conflicts with a zquake extension and would cause [e]zquake mods that use it to be remotely exploitable (mostly crashes from uninitialised args though).
 	//Instead, we've switched to some more weird prefix that's much less likly to conflict.
 	if (i)
@@ -8250,6 +11152,20 @@ done:
 	}
 	else
 		SV_ClientPrintf(host_client, PRINT_HIGH, "qcrequest \"%s\" not supported\n", fname);
+	SV_QCAcctEnd(&m);	//FTESurf P2080 D2: what reading it and running it cost
+}
+
+//FTESurf P2036: a -1 ack asks for every entity to be sent again, which marks them in a scan of every entity slot
+//(max_net_ents, up to 32,767). Until the server sends that client something more the marks can't change, so further
+//-1 acks in between (a packet can hold thousands) skip the scan.
+static qboolean SV_ResendAllDue(client_t *cl)
+{
+	if (cl->resendall_done && cl->resendall_seq == cl->netchan.outgoing_sequence && cl->resendall_unrel == cl->netchan.outgoing_unreliable)
+		return false;
+	cl->resendall_done = true;
+	cl->resendall_seq = cl->netchan.outgoing_sequence;
+	cl->resendall_unrel = cl->netchan.outgoing_unreliable;
+	return true;
 }
 
 static double SVFTE_ExecuteClientMove(client_t *controller, unsigned int moveseq)
@@ -8276,10 +11192,21 @@ static double SVFTE_ExecuteClientMove(client_t *controller, unsigned int moveseq
 		return 0;
 	}
 
+	//nothing here may depend on a count alone, as these can be far bigger than the message.
+	if (msg_badread || seats > MAX_SPLITS || frames > UPDATE_BACKUP || numacks > (unsigned int)net_message.cursize/4)
+	{
+		msg_badread = true;
+		return 0;
+	}
+	memset(&newcmd, 0, sizeof(newcmd));
+
 	for (a = 0; a < numacks; a++)
 	{
-		controller->delta_sequence = MSG_ReadLong();
-		if (controller->delta_sequence == -1)
+		int ack = MSG_ReadLong();
+		if (msg_badread)
+			return 0;
+		controller->delta_sequence = ack;
+		if (controller->delta_sequence == -1 && SV_ResendAllDue(controller))
 		{
 			unsigned int e;
 			if (controller->pendingdeltabits)
@@ -8292,11 +11219,11 @@ static double SVFTE_ExecuteClientMove(client_t *controller, unsigned int moveseq
 		SV_AckEntityFrame(controller, controller->delta_sequence);
 	}
 
-	for (seat = 0; seat < seats; seat++)
+	for (seat = 0; seat < seats && !msg_badread; seat++)
 	{
 		if (!split)
 		{	//err, they sent too many seats... assume we kicked one. swallow the extra data.
-			for (frame = 0; frame < frames; frame++)
+			for (frame = 0; frame < frames && !msg_badread; frame++)
 				MSGFTE_ReadDeltaUsercmd(&nullcmd, &newcmd);
 			continue;
 		}
@@ -8315,6 +11242,8 @@ static double SVFTE_ExecuteClientMove(client_t *controller, unsigned int moveseq
 		for (frame = 0; frame < frames; frame++)
 		{
 			MSGFTE_ReadDeltaUsercmd(&oldcmd, &newcmd);
+			if (msg_badread)
+				break;	//it's incomplete, so don't save or run it.
 			newcmd.sequence = moveseq - (frames-frame-1);
 			oldcmd = newcmd;
 
@@ -8368,7 +11297,7 @@ static double SVFTE_ExecuteClientMove(client_t *controller, unsigned int moveseq
 						split->lastcmd.msec = split->lastcmd.servertime - split->lastruncmd;
 
 						SV_Prompt_Input(split, &split->lastcmd);
-						SV_RunCmd (&split->lastcmd, false);
+						SV_RunCmdNetwork (&split->lastcmd, 2);
 						split->lastruncmd = split->lastcmd.servertime;
 					}
 				}
@@ -8407,13 +11336,14 @@ SV_ExecuteClientMessage
 The current net_message is parsed for the given client
 ===================
 */
-void SV_ExecuteClientMessage (client_t *cl)
+static void SV_ExecuteClientMessageBody (client_t *cl)
 {
 	client_t *split = cl;
 	int		c;
 	char	*s;
 	usercmd_t	oldest, oldcmd, newcmd;
 	client_frame_t	*frame;
+	unsigned int frameidx;
 	vec3_t o;
 	int		checksumIndex;
 	qbyte	checksum, calculatedChecksum;
@@ -8427,7 +11357,8 @@ void SV_ExecuteClientMessage (client_t *cl)
 	}
 
 // calc ping time
-	frame = &cl->frameunion.frames[cl->netchan.incoming_acknowledged & UPDATE_MASK];
+	frameidx = cl->netchan.incoming_acknowledged & UPDATE_MASK;
+	frame = &cl->frameunion.frames[frameidx];
 
 	if (cl->lastsequence_acknowledged + UPDATE_BACKUP > cl->netchan.incoming_acknowledged && cl->netchan.incoming_sequence-cl->netchan.incoming_acknowledged<UPDATE_BACKUP)
 	{
@@ -8529,7 +11460,18 @@ void SV_ExecuteClientMessage (client_t *cl)
 			break;
 
 		case clcfte_move:
-			frame->ping_time -= SVFTE_ExecuteClientMove(cl, host_client->netchan.incoming_sequence);
+			if (!(cl->fteprotocolextensions2 & PEXT2_VRINPUTS))
+			{	//we never agreed to use these.
+				msg_badread = true;
+				break;
+			}
+			{
+				double delay = SVFTE_ExecuteClientMove(cl, host_client->netchan.incoming_sequence);
+				if (cl->state < cs_connected || !cl->frameunion.frames)
+					return;
+				frame = &cl->frameunion.frames[frameidx];	//the frames may have been replaced since the start of the message.
+				frame->ping_time -= delay;
+			}
 			break;
 		case clc_move:
 			if (split == cl)
@@ -8548,6 +11490,9 @@ void SV_ExecuteClientMessage (client_t *cl)
 					split->lossage = cl->lossage;
 			}
 			MSGQW_ReadDeltaUsercmd (&nullcmd, &oldest, PROTOCOL_VERSION_QW);
+			if (cl->state < cs_connected || !cl->frameunion.frames)
+				return;
+			frame = &cl->frameunion.frames[frameidx];	//the frames may have been replaced since the start of the message.
 			oldest.fservertime = frame->laggedtime;	//not very accurate, but our best guess.
 			oldest.servertime = frame->laggedtime*1000;	//not very accurate
 			if (split)
@@ -8559,6 +11504,8 @@ void SV_ExecuteClientMessage (client_t *cl)
 			}
 			MSGQW_ReadDeltaUsercmd (&oldest, &oldcmd, PROTOCOL_VERSION_QW);
 			MSGQW_ReadDeltaUsercmd (&oldcmd, &newcmd, PROTOCOL_VERSION_QW);
+			if (msg_badread)
+				break;	//they're incomplete, so don't save or run any of them.
 			oldest.sequence = cl->netchan.incoming_sequence-2;
 			oldcmd.sequence = cl->netchan.incoming_sequence-1;
 			newcmd.sequence = cl->netchan.incoming_sequence;
@@ -8582,7 +11529,8 @@ void SV_ExecuteClientMessage (client_t *cl)
 
 					if (calculatedChecksum != checksum)
 					{
-						Con_DPrintf ("Failed command checksum for %s(%d) (%d != %d)\n",
+						if (SV_ClientMayDPrint(cl))
+							Con_DPrintf ("Failed command checksum for %s(%d) (%d != %d)\n",
 							split->name, split->netchan.incoming_sequence, checksum, calculatedChecksum);
 						break;
 					}
@@ -8619,6 +11567,7 @@ void SV_ExecuteClientMessage (client_t *cl)
 				{
 					if (sv_nqplayerphysics.ival || split->state < cs_spawned)
 					{
+						SV_TASInvalidate(split);
 						//store the info for the physics code to pick up the next time it ticks.
 						//yeah, nq sucks.
 						split->isindependant = false;
@@ -8652,16 +11601,16 @@ void SV_ExecuteClientMessage (client_t *cl)
 							if (net_drop > 1)
 							{
 								SV_Prompt_Input(split, &oldest);
-								SV_RunCmd (&oldest, false);
+								SV_RunCmdNetwork (&oldest, 1);
 							}
 							if (net_drop > 0)
 							{
 								SV_Prompt_Input(split, &oldcmd);
-								SV_RunCmd (&oldcmd, false);
+								SV_RunCmdNetwork (&oldcmd, 1);
 							}
 						}
 						SV_Prompt_Input(split, &newcmd);
-						SV_RunCmd (&newcmd, false);
+						SV_RunCmdNetwork (&newcmd, 1);
 						split->lastruncmd = sv.time*1000;
 
 						if (!SV_PlayerPhysicsQC || split->spectator)
@@ -8676,6 +11625,8 @@ void SV_ExecuteClientMessage (client_t *cl)
 				}
 
 				split->lastcmd = newcmd;
+				if (split == cl)
+					SV_AngleCauseAck(cl, &newcmd);	// P1865
 			}
 			split = split->controlled;	//so the next splitscreen client gets the next packet.
 			host_client = cl;
@@ -8707,7 +11658,8 @@ void SV_ExecuteClientMessage (client_t *cl)
 			//fall through
 		case clc_stringcmd:
 			s = MSG_ReadString ();
-			SV_ExecuteUserCommand (s, false);
+			if (!msg_badread)	//if it's incomplete then don't run it. they're about to be dropped.
+				SV_ExecuteUserCommand (s, false);
 #ifdef NETPREPARSE
 			NPP_Flush();	//flush it just in case there was an error and we stopped preparsing. This is only really needed while debugging.
 #endif
@@ -8719,6 +11671,9 @@ void SV_ExecuteClientMessage (client_t *cl)
 			o[0] = MSG_ReadCoord();
 			o[1] = MSG_ReadCoord();
 			o[2] = MSG_ReadCoord();
+			//don't use a position that's cut off or too far away for any map. this form also refuses nans and infinities.
+			if (msg_badread || !(fabs(o[0]) <= 1048576) || !(fabs(o[1]) <= 1048576) || !(fabs(o[2]) <= 1048576))
+				break;
 			// only allowed by spectators
 #ifdef SERVER_DEMO_PLAYBACK
 			if (sv.mvdplayback)
@@ -8744,7 +11699,7 @@ void SV_ExecuteClientMessage (client_t *cl)
 #endif
 		case clcdp_ackframe:
 			cl->delta_sequence = MSG_ReadLong();
-			if (cl->delta_sequence == -1)
+			if (cl->delta_sequence == -1 && SV_ResendAllDue(cl))
 			{
 				unsigned int e;
 				if (cl->pendingdeltabits)
@@ -8764,6 +11719,25 @@ void SV_ExecuteClientMessage (client_t *cl)
 	host_client = NULL;
 	sv_player = NULL;
 }
+void SV_ExecuteClientMessage (client_t *cl)
+{
+	SV_HeldSourceBoundary(cl, HELD_MESSAGE_ENTER);
+	SV_ExecuteClientMessageBody(cl);
+	SV_HeldSourceBoundary(cl, HELD_MESSAGE_EXIT);
+}
+
+void SV_HeldFrameBoundary(held_boundary_t boundary)
+{
+	int i;
+	for (i = 0; i < sv.allocated_client_slots; ++i)
+		SV_HeldSourceBoundary(&svs.clients[i], boundary);
+}
+
+void SV_HeldEffectAll(void)
+{
+	SV_HeldFrameBoundary(HELD_EFFECT);
+}
+
 #ifdef Q2SERVER
 static void SVQ2_ClientThink(q2edict_t *ed, usercmd_t *cmd)
 {
@@ -8853,6 +11827,7 @@ void SVQ2_ExecuteClientMessage (client_t *cl)
 	{
 		Con_Printf("Q2 client without Q2 server\n");
 		SV_DropClient(cl);
+		return;
 	}
 
 	// make sure the reply sequence number matches the incoming
@@ -8979,7 +11954,8 @@ nextseat:
 
 					if (calculatedChecksum != checksum)
 					{
-						Con_DPrintf ("Failed command checksum for %s(%d) (%d != %d)\n",
+						if (SV_ClientMayDPrint(cl))
+							Con_DPrintf ("Failed command checksum for %s(%d) (%d != %d)\n",
 							cl->name, cl->netchan.incoming_sequence, checksum, calculatedChecksum);
 						return;
 					}
@@ -9033,6 +12009,8 @@ nextseat:
 		case clcq2_userinfo:
 			//FIXME: allows the client to set * keys mid-game.
 			s = MSG_ReadString();
+			if (msg_badread)
+				break;	//FTESurf: cut off, as the stringcmd readers: don't apply part of it, they're about to be dropped
 			if (cl->protocol == SCP_QUAKE2EX)
 			{
 				int seat;
@@ -9069,7 +12047,8 @@ nextseat:
 
 			//regular stringcmd
 			s = MSG_ReadString ();
-			SV_ExecuteUserCommand (s, false);
+			if (!msg_badread)	//if it's incomplete then don't run it. they're about to be dropped.
+				SV_ExecuteUserCommand (s, false);
 
 			host_client = cl;
 			sv_player = cl->edict;
@@ -9180,9 +12159,14 @@ void SVNQ_ReadClientMove (qboolean forceangle16, qboolean quakeex)
 	else
 		cmd.weapon = 0;
 
+	if (msg_badread)
+		return;	//it's incomplete, so don't save or use it.
+
 	//cursor extension
 	if (cmd.buttons & (1u<<31))
 		SV_ReadPrydonCursor(&cmd);
+	if (msg_badread)
+		return;
 
 	//clear out extension buttons that are part of the protocol rather than actual buttons..
 	cmd.buttons &= ~((1u<<30)|(1u<<31));
@@ -9215,7 +12199,7 @@ void SVNQ_ReadClientMove (qboolean forceangle16, qboolean quakeex)
 	{
 		qboolean tracknext = false;
 		unsigned int pressed = cmd.buttons & ~from->buttons;
-		if (pressed & BUTTON_ATTACK)
+		if ((pressed & BUTTON_ATTACK) && !SV_TourneyTrackOnly(host_client))
 		{	//enable/disable tracking
 			if (host_client->spec_track)
 			{	//disable tracking
@@ -9371,6 +12355,11 @@ void SVNQ_ExecuteClientMessage (client_t *cl)
 //			break;
 
 		case clcfte_move:
+			if (!(cl->fteprotocolextensions2 & PEXT2_VRINPUTS))
+			{	//we never agreed to use these.
+				msg_badread = true;
+				break;
+			}
 			{
 				int seq = (unsigned short)MSG_ReadShort ();
 
@@ -9459,7 +12448,8 @@ void SVNQ_ExecuteClientMessage (client_t *cl)
 
 		case clc_stringcmd:
 			s = MSG_ReadString ();
-			SV_ExecuteUserCommand (s, false);
+			if (!msg_badread)	//if it's incomplete then don't run it. they're about to be dropped.
+				SV_ExecuteUserCommand (s, false);
 #ifdef NETPREPARSE
 			NPP_Flush();	//flush it just in case there was an error and we stopped preparsing. This is only really needed while debugging.
 #endif
@@ -9480,7 +12470,7 @@ void SVNQ_ExecuteClientMessage (client_t *cl)
 
 		case clcdp_ackframe:
 			cl->delta_sequence = MSG_ReadLong();
-			if (cl->delta_sequence == -1)
+			if (cl->delta_sequence == -1 && SV_ResendAllDue(cl))
 			{
 				unsigned int e;
 				if (cl->pendingdeltabits)
@@ -9531,6 +12521,7 @@ SV_UserInit
 */
 void SV_UserInit (void)
 {
+	Cvar_Register (&sv_tas_threads, "FTESurf TAS");	//Patch 1467
 #ifdef VOICECHAT
 	Cvar_Register (&sv_voip, cvargroup_serverpermissions);
 	Cvar_Register (&sv_voip_echo, cvargroup_serverpermissions);
@@ -9554,6 +12545,7 @@ void SV_UserInit (void)
 	Cvar_Register (&sv_cheatpc, cvargroup_servercontrol);
 	Cvar_Register (&sv_cheatspeedchecktime, cvargroup_servercontrol);
 #endif
+	Cvar_Register (&sv_tickparts, cvargroup_servercontrol);	//FTESurf Patch 893
 	Cvar_Register (&sv_showpredloss, cvargroup_servercontrol);
 	Cvar_Register (&sv_playermodelchecks, cvargroup_servercontrol);
 
@@ -9573,6 +12565,18 @@ void SV_UserInit (void)
 	Cvar_Register (&sv_floodprotect, cvargroup_servercontrol);
 	Cvar_Register (&sv_floodprotect_interval, cvargroup_servercontrol);
 	Cvar_Register (&sv_floodprotect_messages, cvargroup_servercontrol);
+	Cvar_Register (&sv_clientqc_maxlen, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientqc_bytes, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientqc_bytesrate, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientqc_temps, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientqc_tempsrate, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientqc_ms, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientqc_msrate, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientqc_startshare, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientqc_skips, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientqc_skipsrate, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_cmdecho_rate, cvargroup_servercontrol);	//FTESurf P1998
+	Cvar_Register (&sv_cmdecho_burst, cvargroup_servercontrol);	//FTESurf P1998
 	Cvar_Register (&sv_floodprotect_silencetime, cvargroup_servercontrol);
 	Cvar_Register (&sv_floodprotect_suicide, cvargroup_servercontrol);
 	Cvar_Register (&sv_floodprotect_sendmessage, cvargroup_servercontrol);

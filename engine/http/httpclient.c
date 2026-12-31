@@ -137,10 +137,18 @@ typedef struct cookie_s
 static cookie_t *cookies;
 
 
+//FTESurf: the jar is bounded (it grew with every new name any server sent, for the session): a cookie of more than
+//COOKIE_MAXSIZE bytes, or a new one past COOKIE_MAXPERSERVER for its server or COOKIE_MAXTOTAL in all, is not stored.
+#define COOKIE_MAXSIZE 4096		//RFC 6265's minimum per cookie
+#define COOKIE_MAXPERSERVER 50	//...per domain
+#define COOKIE_MAXTOTAL 300
+static unsigned int cookie_count;
+
 //set a specific cookie.
 void Cookie_Feed(char *domain, int secure, char *name, char *value)
 {
 	cookie_t **link, *c;
+	unsigned int sameserver = 0;
 	Sys_LockMutex(com_resourcemutex);
 	for(link = &cookies; (c=*link)!=NULL; link = &(*link)->next)
 	{
@@ -152,6 +160,15 @@ void Cookie_Feed(char *domain, int secure, char *name, char *value)
 	{
 		*link = c->next;
 		Z_Free(c);
+		cookie_count--;
+	}
+	if (value && *value)
+	{
+		for (c = cookies; c; c = c->next)
+			if (!strcmp(c->domain, domain) && c->secure == secure)
+				sameserver++;
+		if (strlen(name) + strlen(value) > COOKIE_MAXSIZE || sameserver >= COOKIE_MAXPERSERVER || cookie_count >= COOKIE_MAXTOTAL)
+			value = NULL;
 	}
 	if (value && *value)
 	{
@@ -166,6 +183,7 @@ void Cookie_Feed(char *domain, int secure, char *name, char *value)
 		strcpy(c->value, value);
 		c->next = cookies;
 		cookies = c;
+		cookie_count++;
 	}
 	else
 	{
@@ -184,6 +202,7 @@ void Cookie_Monster(void)
 		cookies = c->next;
 		Z_Free(c);
 	}
+	cookie_count = 0;
 }
 
 //parses Set-Cookie: THISPARTONLY\r\n
@@ -195,7 +214,7 @@ void Cookie_Monster(void)
 //expires) gah, parsing time values sucks! plus we don't have persistent storage. All cookies are session cookies.
 void Cookie_Parse(char *domain, int secure, char *line, char *end)
 {
-	char *e;
+	char *e, *p, saveeq, saveend;
 	while (*line == ' ' && line < end)
 		line++;
 	for (e = line; e < end; e++)
@@ -205,63 +224,54 @@ void Cookie_Parse(char *domain, int secure, char *line, char *end)
 	for (e = line; e < end; e++)
 		if (*e == '=')
 			break;
+	//FTESurf Patch 1965: no '=' is no cookie; the value stops before the line's \r; control characters are refused
+	//(they would go back out in a Cookie line); and the line is restored, so the headers after it are still read.
+	if (e == end)
+		return;
+	while (end > e+1 && (end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t'))
+		end--;
+	for (p = line; p < end; p++)
+		if ((unsigned char)*p < ' ' || *p == 0x7f)
+			return;
 
+	saveeq = *e;
+	saveend = *end;
 	*e = 0;
 	*end = 0;
 	Cookie_Feed(domain, secure, line, e+1);
+	*e = saveeq;
+	*end = saveend;
 }
 //outputs a complete http line: Cookie: a=v1; b=v2\r\n
+//FTESurf Patch 1965: everything written counts against buffersize; a cookie that doesn't fit is left out whole.
 void Cookie_Regurgitate(char *domain, int secure, char *buffer, size_t buffersize)
 {
-	qboolean hascookies = false;
+	size_t used = 0;
 	cookie_t *c;
-//	char *l = buffer;
-	buffersize -= 3;	//\r\n\0
 	*buffer = 0;
 	Sys_LockMutex(com_resourcemutex);
 	for (c = cookies; c; c = c->next)
 	{
 		if (!strcmp(c->domain, domain) && c->secure == secure)
 		{
-			int nlen,vlen;
-			if (!hascookies)
-			{
-				if (buffersize < 8)
-					break;
-				strcpy(buffer, "Cookie: ");
-				buffersize -= 8;
-				hascookies=true;
-			}
-			else
-			{
-				if (buffersize < 2)
-					break;
-				strcpy(buffer, "; ");
-				buffersize -= 2;
-			}
-			buffer += strlen(buffer);
+			const char *lead = used?"; ":"Cookie: ";
+			size_t llen = strlen(lead), nlen = strlen(c->name), vlen = strlen(c->value);
 
-			nlen = strlen(c->name);
-			vlen = strlen(c->value);
-			
-			if (buffersize < nlen+1+vlen)
-				break;
-			memcpy(buffer, c->name, nlen);
-			buffer += nlen;
-			*buffer++ = '=';
-			memcpy(buffer, c->value, vlen);
-			buffer += vlen;
+			if (llen + nlen + 1 + vlen + 3 > buffersize - used)	//and \r\n\0
+				continue;
+			memcpy(buffer + used, lead, llen);
+			used += llen;
+			memcpy(buffer + used, c->name, nlen);
+			used += nlen;
+			buffer[used++] = '=';
+			memcpy(buffer + used, c->value, vlen);
+			used += vlen;
 		}
 	}
 	Sys_UnlockMutex(com_resourcemutex);
 
-	if (hascookies)
-		strcpy(buffer, "\r\n");
-	else
-		*buffer = 0;
-
-//	if (*l)
-//		Con_Printf("Sending cookie(s) to http%s://%s/ %s\n", secure?"s":"", domain, l);
+	if (used)
+		memcpy(buffer + used, "\r\n", 3);
 }
 #endif
 
@@ -283,7 +293,10 @@ struct http_dl_ctx_s {
 
 	struct vfsfile_s *file;	//if gzipping, this is a temporary file. we'll write to the real file from this after the transfer is complete.
 	qboolean gzip;
+	struct httpdecodelimit_s *decodelimit;	//FTESurf: between the gzip decoder and dl->file
 	qboolean chunking;
+	qboolean lastchunk;	//FTESurf Patch 1965: the zero-size chunk arrived
+	unsigned int continues;	//FTESurf: "100" replies so far
 	size_t chunksize;
 	size_t chunked;
 
@@ -291,17 +304,55 @@ struct http_dl_ctx_s {
 
 	size_t contentlength;
 };
+#define HTTP_MAXHEADERS (256*1024)	//FTESurf Patch 1965: when dl->headerlimit is 0 (Chromium's limit)
+#define HTTP_MAXCHUNKLINE 4096		//FTESurf Patch 1965: chunk-size line, or text between a chunk and its \n
+
+//FTESurf: a gzip reply's decoded bytes count against dl->sizelimit as its wire bytes do: past it the write fails and
+//the download with it (was unlimited: a small reply could decode to any size).
+typedef struct httpdecodelimit_s
+{
+	vfsfile_t pub;
+	vfsfile_t *out;
+	size_t written, limit;
+	qboolean over;
+} httpdecodelimit_t;
+#ifdef AVAIL_GZDEC
+static int QDECL HTTP_DecodeLimit_Write(vfsfile_t *f, const void *buffer, int len)
+{
+	httpdecodelimit_t *l = (httpdecodelimit_t*)f;
+	if (len < 0 || l->over || (size_t)len > l->limit - l->written)
+	{
+		l->over = true;
+		return -1;
+	}
+	l->written += len;
+	return VFS_WRITE(l->out, buffer, len);
+}
+static qboolean QDECL HTTP_DecodeLimit_Close(vfsfile_t *f)
+{	//the connection frees it; never closes dl->file
+	return true;
+}
+#endif
 
 void HTTP_Cleanup(struct dl_download *dl)
 {
 	struct http_dl_ctx_s *con = dl->ctx;
 	dl->ctx = NULL;
 
-	if (con->stream)
-		VFS_CLOSE(con->stream);
-	con->stream = NULL;
-	free(con->buffer);
-	free(con);
+	if (con)	//FTESurf Patch 1746: an upload whose compression failed has none yet
+	{
+		if (con->stream)
+			VFS_CLOSE(con->stream);
+		con->stream = NULL;
+		if (con->decodelimit)
+			con->decodelimit->over = true;	//dl->file may be closed already: closing the decoder writes nothing more to it
+		if (con->gzip && con->file)
+			VFS_CLOSE(con->file);	//FTESurf: a gzip decoder left open by a failed download (it leaked). any other con->file is dl->file, its owner's
+		con->file = NULL;
+		free(con->decodelimit);
+		free(con->buffer);
+		free(con);
+	}
 
 	dl->abort = NULL;
 	dl->status = DL_PENDING;
@@ -309,12 +360,61 @@ void HTTP_Cleanup(struct dl_download *dl)
 	dl->totalsize = 0;
 }
 
-static void ExpandBuffer(struct http_dl_ctx_s *con, int quant)
+//FTESurf Patch 1965: size_t (was int, so a large request body wrapped to a small buffer). False if the buffer can't
+//grow: the old one is kept, and the caller fails the download.
+static qboolean ExpandBuffer(struct http_dl_ctx_s *con, size_t quant)
 {
-	int newlen;
-	newlen = con->bufferlen + quant;
-	con->buffer = realloc(con->buffer, newlen);
-	con->bufferlen = newlen;
+	char *grown;
+	if (quant > (size_t)-1 - con->bufferlen)
+		return false;
+	grown = realloc(con->buffer, con->bufferlen + quant);
+	if (!grown)
+		return false;
+	con->buffer = grown;
+	con->bufferlen += quant;
+	return true;
+}
+
+//FTESurf Patch 1965: a Content-Length value up to the end of its line: digits with only spaces around them, in range.
+static qboolean HTTP_ParseLength(const char *s, const char *end, size_t *out)
+{	//FTESurf: also a comma-separated list whose values are all the same (RFC 9110 8.6); differing ones are refused
+	const char *digits;
+	size_t v, first = 0;
+	qboolean have = false;
+	for (;;)
+	{
+		v = 0;
+		while (s < end && (*s == ' ' || *s == '\t'))
+			s++;
+		for (digits = s; s < end && *s >= '0' && *s <= '9'; s++)
+		{
+			if (v > ((size_t)-2 - (*s - '0')) / 10)
+				return false;	//(size_t)-1 means none was given
+			v = v*10 + (*s - '0');
+		}
+		if (s == digits || (have && v != first))
+			return false;
+		first = v;
+		have = true;
+		while (s < end && (*s == ' ' || *s == '\t' || *s == '\r'))
+			s++;
+		if (s == end)
+			break;
+		if (*s++ != ',')
+			return false;
+	}
+	*out = first;
+	return true;
+}
+
+//FTESurf Patch 1965: the \n ending chunk framing text that starts at `from`, looking past any NUL. NULL until it
+//arrives; *bad when more than HTTP_MAXCHUNKLINE arrived without one.
+static char *HTTP_ChunkLineEnd(struct http_dl_ctx_s *con, size_t from, qboolean *bad)
+{
+	char *nl = memchr(con->buffer + from, '\n', con->bufferused - from);
+	if (!nl && con->bufferused - from > HTTP_MAXCHUNKLINE)
+		*bad = true;
+	return nl;
 }
 
 static int VFSError_To_HTTP(int vfserr)
@@ -342,6 +442,29 @@ static int VFSError_To_HTTP(int vfserr)
 #ifdef HAVE_EPOLL
 #include <poll.h>
 #endif
+//FTESurf Patch 1963: the address a Location header leads to from `cur`. A path keeps cur's scheme, server and port;
+//anything else replaces cur (DL_Decide accepts only http:// and https://). False when it does not fit: never
+//shortened into another address. `out` may be `cur`.
+static qboolean HTTP_RedirectAddress(char *out, size_t outsize, const char *cur, const char *location)
+{
+	size_t keep = 0, len = strlen(location);
+
+	if (*location == '/')
+	{
+		const char *host = cur;
+		if (!strnicmp(host, "https://", 8))
+			host += 8;
+		else if (!strnicmp(host, "http://", 7))
+			host += 7;
+		keep = (host - cur) + strcspn(host, "/?#");
+	}
+	if (keep + len >= outsize)
+		return false;
+	memmove(out, cur, keep);
+	memcpy(out + keep, location, len + 1);
+	return true;
+}
+
 static qboolean HTTP_DL_Work(struct dl_download *dl)
 {
 	struct http_dl_ctx_s *con = dl->ctx;
@@ -352,6 +475,8 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 	char *msg;
 	int ammount;
 	qboolean transfercomplete = false;
+	qboolean badchunk = false;
+	size_t headerlimit = dl->headerlimit?dl->headerlimit:HTTP_MAXHEADERS;	//FTESurf Patch 1965: headers that never end
 
 #ifdef MULTITHREAD
 	//if we're running in a thread, wait for some actual activity instead of busylooping like an moron.
@@ -400,15 +525,42 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 
 		con->bufferused -= ammount;
 		memmove(con->buffer, con->buffer+ammount, con->bufferused);
+		dl->postsent += ammount;
+		if (!con->bufferused && dl->postfile && dl->postsent < dl->posttotal)
+		{	//FTESurf Patch 1746: the file body, a buffer at a time
+			//never past Content-Length, should the file have grown since
+			int got = VFS_READ(dl->postfile, con->buffer, (int)min((qofs_t)min(con->bufferlen, 256*1024), dl->posttotal - dl->postsent));
+			if (got <= 0)
+			{
+				dl->status = DL_FAILED;
+				dl->replycode = 0;
+				return false;
+			}
+			con->bufferused = got;
+		}
 		if (!con->bufferused)	//that's it, all sent.
+		{
 			con->state = HC_GETTINGHEADER;
+			dl->postphase = 3;
+		}
 		break;
 
 	case HC_GETTINGHEADER:
-		if (con->bufferlen - con->bufferused < 1530)
-			ExpandBuffer(con, 1530);
+		if (con->bufferused >= headerlimit)
+		{
+			dl->status = DL_FAILED;
+			return false;
+		}
+		if (con->bufferlen - con->bufferused < 1530 && !ExpandBuffer(con, 1530))
+		{
+			dl->status = DL_FAILED;
+			return false;
+		}
 
-		ammount = VFS_READ(con->stream, con->buffer+con->bufferused, con->bufferlen-con->bufferused-15);
+		ammount = con->bufferlen-con->bufferused-15;
+		if (ammount > headerlimit-con->bufferused)
+			ammount = headerlimit-con->bufferused;
+		ammount = VFS_READ(con->stream, con->buffer+con->bufferused, ammount);
 		if (!ammount)
 			return true;
 		if (ammount < 0)
@@ -429,10 +581,13 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 		*mimetype = 0;
 		*Location = 0;
 		if (strnicmp(msg, "HTTP/", 5))
-		{	//pre version 1 (lame servers). no response headers at all.
-			con->state = HC_GETTING;
-			dl->status = DL_ACTIVE;
-			dl->replycode = 200;
+		{	//FTESurf: pre version 1, or not HTTP at all: no status, so not a download that completed (it was taken as a
+			//200 body, as was a first read shorter than "HTTP/")
+			if (con->bufferused < 5 && !strnicmp(msg, "HTTP/", con->bufferused))
+				break;	//only its first bytes so far
+			Con_Printf("HTTP: %s: no status line in the reply\n", dl->url);
+			dl->status = DL_FAILED;
+			return false;
 		}
 		else
 		{
@@ -493,8 +648,17 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 				if (!nl)
 					break;//not complete, don't bother trying to parse it.
 
-				if (!strnicmp(msg, "Content-Length: ", 16))
-					con->contentlength = atoi(msg+16);
+				if (!strnicmp(msg, "Content-Length:", 15))
+				{	//FTESurf Patch 1965: was atoi; a value that isn't a size, or a second different one, fails
+					size_t length;
+					if (!HTTP_ParseLength(msg+15, nl, &length) || (con->contentlength != (size_t)-1 && con->contentlength != length))
+					{
+						Con_Printf("HTTP: bad Content-Length from %s\n", con->server);
+						dl->status = DL_FAILED;
+						return false;
+					}
+					con->contentlength = length;
+				}
 				else if (!strnicmp(msg, "Content-Type:", 13))
 				{
 					*nl = '\0';
@@ -513,16 +677,38 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 					}
 					*nl = '\n';
 				}
-				else if (!strnicmp(msg, "Content-Encoding: ", 18))
+				else if (!strnicmp(msg, "Content-Encoding:", 17))
 				{
-					char *chunk = strstr(msg, "gzip");
-					if (chunk < nl)
-						con->gzip = true;
+					if (dl->identityonly)
+					{
+						char encoding[64];
+						*nl = 0;
+						if (!COM_TrimString(msg+17, encoding, sizeof(encoding)) ||
+							stricmp(encoding, "identity"))
+						{
+							dl->status = DL_FAILED;
+							return false;
+						}
+						*nl = '\n';
+					}
+					else
+					{
+						char *chunk = strstr(msg, "gzip");
+						if (chunk && chunk < nl)
+							con->gzip = true;
+					}
 				}
-				else if (!strnicmp(msg, "Transfer-Encoding: ", 19))
+				else if (!strnicmp(msg, "Transfer-Encoding:", 18))
 				{
 					char *chunk = strstr(msg, "chunked");
-					if (chunk < nl)
+					/*Tiny identity-only replies reject transfer coding too:
+					  incomplete chunk framing must not evade their bounds.*/
+					if (dl->identityonly)
+					{
+						dl->status = DL_FAILED;
+						return false;
+					}
+					if (chunk && chunk < nl)
 						con->chunking = true;
 				}
 #ifdef COOKIECOOKIECOOKIE
@@ -540,11 +726,21 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 
 			msg = COM_ParseOut(con->buffer, buffer, sizeof(buffer));
 			msg = COM_ParseOut(msg, buffer, sizeof(buffer));
+			if (!msg)
+			{	//FTESurf Patch 1965: no status code (msg was used as text below)
+				dl->status = DL_FAILED;
+				return false;
+			}
 
 			dl->replycode = atoi(buffer);
 
 			if (!stricmp(buffer, "100"))
 			{	//http/1.1 servers can give this. We ignore it.
+				if (++con->continues > 4)
+				{	//FTESurf: one is normal; each was another header block (and its cookies) without end
+					dl->status = DL_FAILED;
+					return false;
+				}
 				con->bufferused -= ammount;
 				memmove(con->buffer, con->buffer+ammount, con->bufferused);
 				return true;
@@ -557,7 +753,14 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 				if (nl)
 					*nl = '\0';
 				COM_TrimString(msg, trimmed, sizeof(trimmed));
-				Con_Printf(S_COLOR_GRAY "%s: %s %s (%s)\n", dl->url, buffer, trimmed, Location);
+				//FTESurf Patch 903: routine (the zone mirror answers 302 with a presigned R2 URL), so developer
+				//only, and never the query string: a signed URL does not belong in a log a player pastes.
+				{
+					char shown[256];
+					const char *q = strchr(Location, '?');
+					Q_strncpyz(shown, Location, q ? min((int)sizeof(shown), (int)(q - Location) + 1) : (int)sizeof(shown));
+					Con_DPrintf(S_COLOR_GRAY "%s: %s %s (%s%s)\n", dl->url, buffer, trimmed, shown, q ? "?..." : "");
+				}
 				if (!*Location)
 				{
 					Con_Printf("Server redirected to null location\n");
@@ -571,25 +774,16 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 						return false;
 					}
 					HTTP_Cleanup(dl);
-					if (*Location == '/')
-					{
-						char *cur = *dl->redir?dl->redir:dl->url;
-						char *curserver = cur;
-						char *curpath;
-						/*same server+protocol*/
-						if (!strncmp(curserver, "http://", 7))
-							curserver += 7;
-						curpath = strchr(curserver, '/');
-						if (!curpath)
-							curpath = curserver + strlen(curserver);
-						if (cur == dl->redir)
-							*curpath = 0;
-						else
-							Q_strncpyz(dl->redir, cur, (curpath-cur) + 1);
-						Q_strncatz(dl->redir, Location, sizeof(dl->redir));
+					if (!strnicmp(*dl->redir?dl->redir:dl->url, "https://", 8) && !strnicmp(Location, "http://", 7))
+					{	//FTESurf: a download that began encrypted stays so
+						Con_Printf("HTTP: refusing a redirect from https to http\n");
+						return false;
 					}
-					else
-						Q_strncpyz(dl->redir, Location, sizeof(dl->redir));
+					if (!HTTP_RedirectAddress(dl->redir, sizeof(dl->redir), *dl->redir?dl->redir:dl->url, Location))
+					{
+						Con_Printf("HTTP: redirect address too long\n");
+						return false;
+					}
 					dl->poll = DL_Decide;
 					dl->status = DL_PENDING;
 				}
@@ -604,7 +798,13 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 				if (nl>msg&&nl[-1] == '\r')
 					nl--;
 				*nl = '\0';
-				Con_Printf("%s: %s%s\n", dl->url, buffer, msg);
+				//FTESurf Patch 1026: an optional game file the web mirror lacks falls back to the server.
+#if defined(HAVE_CLIENT) && defined(DLLF_ALLOWWEB)
+				if (dl->replycode == 404 && (dl->qdownload.flags & DLLF_ALLOWWEB) && !(dl->qdownload.flags & (DLLF_REQUIRED|DLLF_VERBOSE)))
+					Con_DPrintf("%s: %s%s\n", dl->url, buffer, msg);
+				else
+#endif
+					Con_Printf("%s: %s%s\n", dl->url, buffer, msg);
 				return false;	//something went wrong.
 			}
 
@@ -658,7 +858,18 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 		if (con->gzip)
 		{
 #ifdef AVAIL_GZDEC
-			con->file = FS_GZ_WriteFilter(dl->file, false, false);
+			con->decodelimit = calloc(1, sizeof(*con->decodelimit));
+			if (!con->decodelimit)
+			{
+				dl->status = DL_FAILED;
+				return false;
+			}
+			con->decodelimit->pub.WriteBytes = HTTP_DecodeLimit_Write;
+			con->decodelimit->pub.Close = HTTP_DecodeLimit_Close;
+			con->decodelimit->pub.seekstyle = SS_UNSEEKABLE;
+			con->decodelimit->out = dl->file;
+			con->decodelimit->limit = dl->sizelimit;
+			con->file = FS_GZ_WriteFilter(&con->decodelimit->pub, false, false);
 #else
 			Con_Printf("HTTP: no support for gzipped files \"%s\"\n", dl->localname);
 			dl->status = DL_FAILED;
@@ -671,8 +882,11 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 		dl->status = DL_ACTIVE;
 		goto firstread;	//oh noes! an evil goto! this is the easiest way to avoid the 'return' here when no data follows a 0-byte download
 	case HC_GETTING:
-		if (con->bufferlen - con->bufferused < 1530)
-			ExpandBuffer(con, 1530);
+		if (con->bufferlen - con->bufferused < 1530 && !ExpandBuffer(con, 1530))
+		{
+			dl->status = DL_FAILED;
+			return false;
+		}
 
 		ammount = VFS_READ(con->stream, con->buffer+con->bufferused, con->bufferlen-con->bufferused-1);
 		if (ammount == 0)
@@ -701,7 +915,7 @@ firstread:
 
 					if (con->chunksize == trim)
 					{	//we need to find the next \n and trim it.
-						nl = strchr(con->buffer+con->chunked+trim, '\n');
+						nl = HTTP_ChunkLineEnd(con, con->chunked+trim, &badchunk);
 						if (!nl)
 							break;
 						nl++;
@@ -725,14 +939,23 @@ firstread:
 				else
 				{
 					size_t nextsize;
-					nl = strchr(con->buffer+con->chunked, '\n');
+					char *digits = con->buffer+con->chunked, *end;
+					nl = HTTP_ChunkLineEnd(con, con->chunked, &badchunk);
 					if (!nl)
 						break;
-					nextsize = strtoul(con->buffer+con->chunked, NULL, 16);	//it's hex.
+					while (*digits == ' ' || *digits == '\t')
+						digits++;
+					nextsize = strtoul(digits, &end, 16);	//it's hex.
+					if (end == digits || (!(*digits >= '0' && *digits <= '9') && !((*digits|0x20) >= 'a' && (*digits|0x20) <= 'f')))
+					{	//FTESurf Patch 1965: not a size (was read as 0, the last chunk)
+						badchunk = true;
+						break;
+					}
 					nl++;
 					if (!nextsize) //eof. make sure we skip its \n too
 					{
-						nl = strchr(nl, '\n');
+						con->lastchunk = true;
+						nl = HTTP_ChunkLineEnd(con, nl - con->buffer, &badchunk);
 						if (!nl)
 							break;
 						transfercomplete = true;
@@ -741,7 +964,15 @@ firstread:
 					trim = nl - (con->buffer+con->chunked);
 					memmove(con->buffer + con->chunked, nl, con->buffer+con->bufferused-nl+1);
 					con->bufferused -= trim;
+					if (transfercomplete)
+						break;	//FTESurf Patch 1965: what follows the last chunk isn't read as more chunks
 				}
+			}
+			if (badchunk)
+			{
+				Con_Printf("HTTP: bad chunked reply from %s\n", con->server);
+				dl->status = DL_FAILED;
+				return false;
 			}
 
 			con->totalreceived+=con->chunked;
@@ -756,7 +987,13 @@ firstread:
 			{	//write it
 				if (VFS_WRITE(con->file, con->buffer, con->chunked) != con->chunked)
 				{
-					Con_Printf("Write error whilst downloading %s\nDisk full?\n", dl->localname);
+					if (con->decodelimit && con->decodelimit->over)
+					{
+						dl->replycode = 413;
+						Con_Printf(CON_WARNING"Request exceeds size limit once decoded - %s\n", dl->url);
+					}
+					else
+						Con_Printf("Write error whilst downloading %s\nDisk full?\n", dl->localname);
 					return false;
 				}
 
@@ -784,13 +1021,19 @@ firstread:
 			{	//write it
 				if (VFS_WRITE(con->file, con->buffer, chunk) != chunk)
 				{
-					Con_Printf("Write error whilst downloading %s\nDisk full?\n", dl->localname);
+					if (con->decodelimit && con->decodelimit->over)
+					{
+						dl->replycode = 413;
+						Con_Printf(CON_WARNING"Request exceeds size limit once decoded - %s\n", dl->url);
+					}
+					else
+						Con_Printf("Write error whilst downloading %s\nDisk full?\n", dl->localname);
 					return false;
 				}
 
 				//and move the unparsed chunk to the front.
-				memmove(con->buffer, con->buffer+con->bufferused, con->bufferused-chunk);
 				con->bufferused -= chunk;
+				memmove(con->buffer, con->buffer+chunk, con->bufferused);	//FTESurf Patch 1965: was read from past the received data
 			}
 			if (con->totalreceived == con->contentlength)
 				transfercomplete = true;
@@ -799,8 +1042,8 @@ firstread:
 		if (!ammount || transfercomplete)
 		{	//server closed off the connection (or signalled eof/sent enough data).
 			//if (ammount) then we can save off the connection for reuse.
-			if (con->chunksize)
-				dl->status = DL_FAILED;
+			if (con->chunksize || (con->chunking && !con->lastchunk))
+				dl->status = DL_FAILED;	//FTESurf Patch 1965: also a chunked reply that ended before its last chunk
 			else
 			{
 #ifdef AVAIL_GZDEC
@@ -810,7 +1053,12 @@ firstread:
 					con->file = NULL;
 				}
 #endif
-				if (con->contentlength != -1 && con->totalreceived != con->contentlength)
+				if (con->decodelimit && con->decodelimit->over)
+				{	//FTESurf: its last output went past the limit as the decoder closed
+					dl->replycode = 413;
+					dl->status = DL_FAILED;
+				}
+				else if (con->contentlength != -1 && con->totalreceived != con->contentlength)
 					dl->status = DL_FAILED;	//file was truncated
 				else
 					dl->status = (dl->replycode == 200)?DL_FINISHED:DL_FAILED; 
@@ -825,18 +1073,58 @@ firstread:
 	return true;
 }
 
+//FTESurf Patch 1965: an address after its scheme: copies the server name, returns the path. NULL rather than a shortened
+//name or path: an empty name, one that doesn't fit, a path of pathsize or more, or control characters in either.
+static const char *HTTP_SplitAddress(const char *url, char *server, size_t serversize, size_t pathsize)
+{
+	const char *slash = strchr(url, '/'), *p;
+	size_t len = slash?(size_t)(slash - url):strlen(url);
+
+	if (!len || len >= serversize || (slash && strlen(slash) >= pathsize))
+		return NULL;
+	for (p = url; *p; p++)
+		if ((unsigned char)*p < ' ' || *p == 0x7f)
+			return NULL;
+	memcpy(server, url, len);
+	server[len] = 0;
+	return slash?slash:"/";
+}
+
 void HTTPDL_Establish(struct dl_download *dl)
 {
 	struct http_dl_ctx_s *con;
 	qboolean https = false;
+
+	if (dl->postfile && dl->postgzip)
+	{	//FTESurf Patch 1746: compressed whole first, so the length is known; before connecting, so no socket idles
+		qboolean zok = false;
+		qofs_t zlen = 0;
+#ifdef AVAIL_GZDEC
+		vfsfile_t *tmp = FS_OpenTemp();
+		dl->postphase = 1;
+		dl->posttotal = dl->postfilelen;
+		dl->postsent = 0;
+		if (tmp)
+			zok = FS_GZ_CompressFile(dl->postfile, tmp, dl->postfilelen, &dl->postsent, &zlen) && VFS_SEEK(tmp, 0);
+		VFS_CLOSE(dl->postfile);
+		dl->postfile = tmp;
+		dl->postgzip = false;
+#endif
+		if (!zok)
+		{
+			dl->status = DL_FAILED;
+			return;
+		}
+		dl->postfilelen = zlen;
+	}
 
 #ifdef COOKIECOOKIECOOKIE
 	char cookies[8192];
 #else
 	char *cookies = "";
 #endif
-	char uri[MAX_OSPATH];
-	char *slash;
+	const char *uri;
+	char auth[256] = "";
 	const char *url = dl->redir;
 	if (!*url)
 		url = dl->url;
@@ -850,19 +1138,20 @@ void HTTPDL_Establish(struct dl_download *dl)
 		url+=7;
 
 	con = malloc(sizeof(*con));
+	if (!con)
+	{
+		dl->status = DL_FAILED;
+		return;
+	}
 	memset(con, 0, sizeof(*con));
 
-	slash = strchr(url, '/');
-	if (!slash)
+	uri = HTTP_SplitAddress(url, con->server, sizeof(con->server), MAX_OSPATH);
+	if (!uri)
 	{
-		Q_strncpyz(con->server, url, sizeof(con->server));
-		Q_strncpyz(uri, "/", sizeof(uri));
-	}
-	else
-	{
-		Q_strncpyz(uri, slash, sizeof(uri));
-		Q_strncpyz(con->server, url, sizeof(con->server));
-		con->server[slash-url] = '\0';
+		Con_Printf("HTTP: refused address (empty, too long, or control characters)\n");
+		free(con);
+		dl->status = DL_FAILED;
+		return;
 	}
 
 	dl->ctx = con;
@@ -905,38 +1194,78 @@ void HTTPDL_Establish(struct dl_download *dl)
 #ifdef COOKIECOOKIECOOKIE
 	Cookie_Regurgitate(con->server, con->secure, cookies, sizeof(cookies));
 #endif
-	if (dl->postdata)
+	//FTESurf Patch 2398: the credential goes to the url it was made for, never to a redirect's target
+	if (dl->authorization && !*dl->redir)
+		Q_snprintfz(auth, sizeof(auth), "Authorization: %s\r\n", dl->authorization);
+	if (dl->postdata || dl->postfile)
 	{
-		ExpandBuffer(con, 1024 + strlen(uri) + strlen(con->server) + strlen(cookies) + strlen(dl->postmimetype) + dl->postlen);
+		size_t head = 1024 + strlen(uri) + strlen(con->server) + strlen(cookies) + strlen(auth) + strlen(dl->postmimetype);
+		const char *m;
+		for (m = dl->postmimetype; *m; m++)
+			if ((unsigned char)*m < ' ' || *m == 0x7f)
+			{	//FTESurf: it goes into the request as a header value (uri_post's mimetype is csprogs text)
+				Con_Printf("HTTP: refused content type (control characters)\n");
+				dl->status = DL_FAILED;
+				return;
+			}
+		if (dl->postlen > (size_t)-1 - head || !ExpandBuffer(con, head + dl->postlen))
+		{
+			dl->status = DL_FAILED;
+			return;
+		}
 		Q_snprintfz(con->buffer, con->bufferlen,
 			"POST %s HTTP/1.1\r\n"
 			"Host: %s\r\n"
 			/*Cookie:*/ "%s"
+			/*Authorization:*/ "%s"
 			"Content-Length: %u\r\n"
 			"Content-Type: %s\r\n"
 			"Connection: close\r\n"
 #ifdef AVAIL_GZDEC
-			"Accept-Encoding: gzip\r\n"
+			"Accept-Encoding: %s\r\n"
 #endif
 			"User-Agent: "FULLENGINENAME"\r\n"
-			"\r\n", uri, con->server, cookies, (unsigned int)dl->postlen, dl->postmimetype);
+			"\r\n", uri, con->server, cookies, auth, (unsigned int)(dl->postlen + dl->postfilelen), dl->postmimetype
+#ifdef AVAIL_GZDEC
+			, dl->identityonly ? "identity" : "gzip"
+#endif
+			);
 		con->bufferused = strlen(con->buffer);
-		memcpy(con->buffer + con->bufferused, dl->postdata, dl->postlen);
+		if (dl->postlen > con->bufferlen - con->bufferused)
+		{
+			dl->status = DL_FAILED;
+			return;
+		}
+		if (dl->postlen)
+			memcpy(con->buffer + con->bufferused, dl->postdata, dl->postlen);
 		con->bufferused += dl->postlen;
+		dl->postsent = 0;
+		dl->posttotal = con->bufferused + dl->postfilelen;
+		dl->postphase = 2;
+		if (dl->postfile && con->bufferlen < 256*1024 && !ExpandBuffer(con, 256*1024))
+		{
+			dl->status = DL_FAILED;
+			return;
+		}
 	}
 	else
 	{
-		ExpandBuffer(con, 512*1024);
+		if (!ExpandBuffer(con, 512*1024))
+		{
+			dl->status = DL_FAILED;
+			return;
+		}
 		Q_snprintfz(con->buffer, con->bufferlen,
 			"GET %s HTTP/1.1\r\n"
 			"Host: %s\r\n"
 			/*Cookie:*/ "%s"
+			/*Authorization:*/ "%s"
 			"Connection: close\r\n"			//theoretically, this is not needed. but as our code will basically do it anyway, it might as well be here FIXME: implement connection reuse.
 #ifdef AVAIL_GZDEC
 			"Accept-Encoding: gzip\r\n"
 #endif
 			"User-Agent: "FULLENGINENAME"\r\n"
-			"\r\n", uri, con->server, cookies);
+			"\r\n", uri, con->server, cookies, auth);
 		con->bufferused = strlen(con->buffer);
 	}
 	con->contentlength = -1;
@@ -946,6 +1275,9 @@ qboolean HTTPDL_Poll(struct dl_download *dl)
 {
 	/*failed previously*/
 	if (dl->status == DL_FAILED)
+		return false;
+	/*done already: HTTP_CL_Think polls once more after a download thread ended*/
+	if (dl->status == DL_FINISHED)
 		return false;
 
 	if (!dl->ctx)
@@ -1161,7 +1493,7 @@ qboolean DL_Decide(struct dl_download *dl)
 	else*/
 	if (!strnicmp(url, "http://", 7))
 		dl->poll = HTTPDL_Poll;
-	else if (!strnicmp(url, "https://", 7))
+	else if (!strnicmp(url, "https://", 8))
 		dl->poll = HTTPDL_Poll;
 	else
 	{
@@ -1172,14 +1504,25 @@ qboolean DL_Decide(struct dl_download *dl)
 }
 #endif	/*!defined(FTE_TARGET_WEB)*/
 
+static int http_reaping;		//FTESurf Patch 1114: inside HTTP_CL_Think, or a DL_Close callback
+static qboolean http_fromwake;	//...and that HTTP_CL_Think is HTTP_Wake_Think's
 #ifdef MULTITHREAD
 static unsigned int dlthreads = 0;
 #define MAXDOWNLOADTHREADS 4
-#if defined(LOADERTHREAD) 
+#if defined(LOADERTHREAD)
 static void HTTP_Wake_Think(void *ctx, void *data, size_t a, size_t b)
 {
+	//FTESurf Patch 1114: reaped from here as before -- a blocking COM_WorkerPartialSync on an
+	//http image waits for exactly this -- but not inside HTTP code already running, and not a
+	//threaded map download (reaponframe), whose callback renames and reloads: the frame's
+	//HTTP_CL_Think reaps that one, not whichever main-queue drain this lands in.
 	dlthreads--;
-	HTTP_CL_Think(NULL, NULL);
+	if (!http_reaping)
+	{
+		http_fromwake = true;
+		HTTP_CL_Think(NULL, NULL);
+		http_fromwake = false;
+	}
 }
 #endif
 static int DL_Thread_Work(void *arg)
@@ -1246,6 +1589,39 @@ qboolean DL_CreateThread(struct dl_download *dl, vfsfile_t *file, void (*NotifyF
 }
 #endif
 
+/*FTESurf Patch 1114: a frame-polled download (HTTP_CL_Get) moved onto a download thread, its
+  file opened HERE, on the calling thread: creating one adds to the fs hash unlocked
+  (fs_win32.c:478), so the worker must only write to an open handle. FALSE: it stays polled,
+  as it does when the download threads are all busy (a map should not queue behind them).*/
+qboolean HTTP_CL_Thread(struct dl_download *dl)
+{
+#ifdef MULTITHREAD
+#if defined(LOADERTHREAD)
+	if (dlthreads >= MAXDOWNLOADTHREADS)
+	{
+		Con_DPrintf("http: %s on the main thread (download threads busy)\n", dl->url);
+		return false;
+	}
+#endif
+	if (!dl->file && *dl->localname)
+	{
+		FS_Remove(dl->localname, dl->fsroot);	//Windows' "w+b" keeps a stale .tmp's tail (fs_win32.c:457)
+		FS_CreatePath(dl->localname, dl->fsroot);
+		dl->file = FS_OpenVFS(dl->localname, "w+b", dl->fsroot);
+	}
+	dl->reaponframe = true;		//before the thread can finish
+	if (dl->file && DL_CreateThread(dl, NULL, NULL))
+	{
+		Con_DPrintf("http: %s threaded\n", dl->url);
+		return true;
+	}
+	dl->reaponframe = false;
+	dl->threadenable = false;
+#endif
+	Con_DPrintf("http: %s on the main thread\n", dl->url);
+	return false;
+}
+
 /*create a standalone download context*/
 struct dl_download *DL_Create(const char *url)
 {
@@ -1292,6 +1668,9 @@ void DL_Close(struct dl_download *dl)
 	if (cls.download == &dl->qdownload)
 		cls.download = NULL;
 #endif
+	if (dl->mainpolls > 1 || dl->reaponframe)	//FTESurf Patch 1114: the frame-polled ones, and the threaded maps
+		Con_DPrintf("http: %s closed: %.1f ms on the main thread over %u frame polls, the longest %.1f ms\n",
+		            dl->url, dl->mainpolltime * 1000, dl->mainpolls, dl->mainpollmax * 1000);
 
 #ifdef MULTITHREAD
 	dl->threadenable = false;
@@ -1303,14 +1682,25 @@ void DL_Close(struct dl_download *dl)
 #endif
 	if (dl->file && dl->file->seekstyle < SS_PIPE)
 		VFS_SEEK(dl->file, 0);
+	http_reaping++;		//FTESurf Patch 1114: its renames drain the main queue: no nested reap
 	if (dl->notifycomplete)
 		dl->notifycomplete(dl);
+	http_reaping--;
 	if (dl->abort)
 		dl->abort(dl);
 	if (dl->file)
 		VFS_CLOSE(dl->file);
 	if (dl->postdata)
 		BZ_Free(dl->postdata);
+	if (dl->authorization)
+	{	//P2398
+		memset(dl->authorization, 0, strlen(dl->authorization));
+		Z_Free(dl->authorization);
+		dl->authorization = NULL;
+	}
+	if (dl->postfile)	//FTESurf Patch 1746
+		VFS_CLOSE(dl->postfile);
+	dl->postfile = NULL;
 	free(dl);
 }
 
@@ -1396,11 +1786,13 @@ void HTTP_CL_Think(const char **curname, float *curpercent)
 	struct dl_download **link = NULL;
 #ifndef SERVERONLY
 	float currenttime;
+	size_t total;
 	if (!activedownloads)
 		return;
 	currenttime = Sys_DoubleTime();
 #endif
 
+	http_reaping++;		//FTESurf Patch 1114: see HTTP_Wake_Think
 	link = &activedownloads;
 	while (*link)
 	{
@@ -1408,7 +1800,7 @@ void HTTP_CL_Think(const char **curname, float *curpercent)
 #ifdef MULTITHREAD
 		if (dl->threadctx)
 		{
-			if (dl->status == DL_FINISHED || dl->status == DL_FAILED)
+			if ((dl->status == DL_FINISHED || dl->status == DL_FAILED) && !(http_fromwake && dl->reaponframe))
 			{
 				Sys_WaitOnThread(dl->threadctx);
 				dl->threadctx = NULL;
@@ -1429,7 +1821,24 @@ void HTTP_CL_Think(const char **curname, float *curpercent)
 		else
 #endif
 		{
-			if (!dl->poll(dl))
+			//FTESurf Patch 983: one poll is one socket read (about 32 KB through TLS),
+			//so a frame-polled download ran at a read per frame: 3.2 MB/s at 100 fps
+			//against curl's ~10 MB/s from R2. Drain what has arrived, up to 2 ms.
+			double started = Sys_DoubleTime();
+			double until = started + 0.002;
+			size_t before;
+			qboolean alive;
+			do
+			{
+				before = dl->completed;
+				alive = dl->poll(dl);
+			} while (alive && dl->status == DL_ACTIVE && dl->completed != before && Sys_DoubleTime() < until);
+			started = Sys_DoubleTime() - started;	//FTESurf Patch 1114
+			dl->mainpolltime += started;
+			if (started > dl->mainpollmax)
+				dl->mainpollmax = started;
+			dl->mainpolls++;
+			if (!alive)
 			{
 				*link = dl->next;
 				DL_Close(dl);
@@ -1475,13 +1884,15 @@ void HTTP_CL_Think(const char **curname, float *curpercent)
 			dl->qdownload.percent = 100;
 		else if (dl->status != DL_ACTIVE)
 			dl->qdownload.percent = 0;
-		else if (dl->totalsize <= 0)
+		else if ((total = dl->totalsize) <= 0)	//FTESurf Patch 1114: read once, a worker may reset it
 		{
 			dl->qdownload.sizeunknown = true;
 			dl->qdownload.percent = 50;
 		}
 		else
-			dl->qdownload.percent = dl->completed*100.0f/dl->totalsize;
+			dl->qdownload.percent = dl->completed*100.0f/total;
+		if (dl->completed != dl->qdownload.completedbytes || !dl->qdownload.progresstime)
+			dl->qdownload.progresstime = Sys_DoubleTime();	//FTESurf Patch 1670: CL_MapDownloadHolds' stall test
 		dl->qdownload.completedbytes = dl->completed;
 
 		if (dl->qdownload.ratetime < currenttime)
@@ -1492,6 +1903,7 @@ void HTTP_CL_Think(const char **curname, float *curpercent)
 		}
 #endif
 	}
+	http_reaping--;
 }
 
 void HTTP_CL_Terminate(void)

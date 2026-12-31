@@ -43,6 +43,10 @@ int		d_lightstylevalue[MAX_NET_LIGHTSTYLES];	// 8.8 fraction of base light value
   Bumped here on any change, and directly by Surf_NewMap on map load.*/
 unsigned int r_modellight_seq = 1;	//never 0: a zeroed cache entry must never validate
 
+static int R_LightStyleColourKey(const vec3_t c)
+{	//compacted colours, compared against each surface's cached_colour
+	return (int)(c[0]*0x400) ^ (int)(c[1]*0x100000) ^ (int)(c[2]*0x40000000);
+}
 void R_BumpLightstyles(unsigned int maxstyle)
 {
 	int style = cl_max_lightstyles;
@@ -50,7 +54,12 @@ void R_BumpLightstyles(unsigned int maxstyle)
 	{
 		Z_ReallocElements((void**)&cl_lightstyle, &cl_max_lightstyles, maxstyle+1, sizeof(*cl_lightstyle));
 		for (; style < cl_max_lightstyles; style++)
+		{
 			VectorSet(cl_lightstyle[style].colours, 1,1,1);
+			//FTESurf Patch 1284: and their key. Left 0, every lightmap built before the server's lightstyle(0) was
+			//rebuilt, unchanged, the first time it was drawn (surf_monolith: 2,548 surfaces in one frame, 34 ms).
+			cl_lightstyle[style].colourkey = R_LightStyleColourKey(cl_lightstyle[style].colours);
+		}
 	}
 }
 void R_UpdateLightStyle(unsigned int style, const char *stylestring, float r, float g, float b)
@@ -72,7 +81,7 @@ void R_UpdateLightStyle(unsigned int style, const char *stylestring, float r, fl
 	}
 	else
 		VectorSet(cl_lightstyle[style].colours, r,g,b);
-	cl_lightstyle[style].colourkey = (int)(cl_lightstyle[style].colours[0]*0x400) ^ (int)(cl_lightstyle[style].colours[1]*0x100000) ^ (int)(cl_lightstyle[style].colours[2]*0x40000000);
+	cl_lightstyle[style].colourkey = R_LightStyleColourKey(cl_lightstyle[style].colours);
 }
 
 void Sh_CalcPointLight(vec3_t point, vec3_t light);
@@ -109,6 +118,55 @@ void R_UpdateHDR(vec3_t org)
 	}
 	else
 		r_refdef.hdr_value = 1;
+	{	//FTESurf Patch 1732: a fixed exposure on top (linear; the lightmap is sRGB, so its 1/2.2 power)
+		extern float r_autoexposure_value;	//FTESurf Patch 1764
+		float e = R_FixedExposure();
+		if (!(r_refdef.flags & RDF_NOWORLDMODEL))
+			e *= r_autoexposure_value;	//not on a model preview without the world
+		if (e != 1)
+			r_refdef.hdr_value *= pow(e, 1/2.2);
+	}
+}
+
+//nettest: dump every lightstyle's live value.
+//
+//GoldSrc maps light most brush entities with SWITCHABLE styles (hlrad hands out
+//32 and up to any light with a targetname).  A face whose styles[] names only
+//such a style contributes NOTHING to the lightmap unless the game announces
+//that style, because Surf_BuildLightMap skips a style whose scale is zero
+//(r_surf.c:1571, `if (scale) ... else src += size*3`).  The result is a surface
+//that is EXACTLY black - not dim, not mis-textured - with a perfectly valid
+//texture, a perfectly valid lightmap allocation, and real light data sitting
+//unused in the bsp.  th_ep1_01's func_door_rotating *538 is lit by styles 32
+//and 47 and by nothing else, which is the whole of that bug.
+//
+//It is invisible from the outside and unreadable from the map: d_lightstylevalue
+//is a zeroed global and R_AnimateLight's "unset style reads as normal" fallback
+//(:146-150) only runs for j < cl_max_lightstyles, which grows solely as styles
+//are RECEIVED.  So a style nobody ever sent is not 264-and-bright, it is 0-and-
+//black, and the two cases are indistinguishable without printing them.
+void R_LightStyles_f(void)
+{
+	size_t j, shown = 0, lim;
+	int all = (Cmd_Argc() > 1);
+	lim = countof(d_lightstylevalue);
+	if (lim > 256)
+		lim = 256;	//GoldSrc never allocates past 63; 256 is already far past anything real
+	Con_Printf("cl_max_lightstyles = %u  (a style at or past this was NEVER sent by the server,\n"
+	           "                          so R_AnimateLight never writes it and it stays 0 = black)\n",
+	           (unsigned)cl_max_lightstyles);
+	for (j = 0; j < lim; j++)
+	{
+		qboolean known = (j < cl_max_lightstyles);
+		const char *map = known?cl_lightstyle[j].map:"";
+		if (!all && !d_lightstylevalue[j] && !known && j >= 12)
+			continue;	//silent, never-sent, never-used: the overwhelming majority
+		Con_Printf("  style %3u: value=%4i %-9s map=\"%s\"\n",
+			(unsigned)j, d_lightstylevalue[j],
+			known?"(sent)":"^1(NEVER SENT)^7", map);
+		shown++;
+	}
+	Con_Printf("%u shown. 'r_lightstyles all' lists every slot.\n", (unsigned)shown);
 }
 
 /*
@@ -176,7 +234,7 @@ void R_AnimateLight (void)
 			if (r_fullbright.value)
 				cl_lightstyle[j].colourkey = 0xff;
 			else
-				cl_lightstyle[j].colourkey = (int)(cl_lightstyle[j].colours[0]*0x400) ^ (int)(cl_lightstyle[j].colours[1]*0x100000) ^ (int)(cl_lightstyle[j].colours[2]*0x40000000);
+				cl_lightstyle[j].colourkey = R_LightStyleColourKey(cl_lightstyle[j].colours);
 		}
 	}
 
@@ -200,6 +258,20 @@ void R_AnimateLight (void)
 		MLHASH_U(r_modellight_bilinear.ival);
 		MLHASH_U(r_modellight_fallback.ival);
 		MLHASH_F(mod_lightpoint_distance.value);
+		{	//Patch 894: the hl2 plugin's sampler (VBSP_LightPointValues) reads these; found by name
+			//since the plugin owns them, so a hud_gfx change relights models without a reload.
+			//Looked up every frame: a gamedir change frees plugin-created cvars (Cvar_GamedirChange).
+			static const char *plugcvars[] = {"hl2_lt_scale", "hl2_lt_srgb_mag", "hl2_lt_min", "hl2_lt_face",
+				"hl2_lt_dirsign", "hl2_lt_fold", "hl2_lt_worldlight",
+				"hl2_lt_occlusion", "hl2_lt_blend", "hl2_lt_illumpos", "hl2_cubelight", "hl2_lt_vcache", "hl2_lt_sun"};	//FTESurf Patch 1289
+			size_t k;
+			for (k = 0; k < countof(plugcvars); k++)
+			{
+				cvar_t *pv = Cvar_FindVar(plugcvars[k]);
+				if (pv)
+					MLHASH_F(pv->value);
+			}
+		}
 #ifdef RTLIGHTS
 		MLHASH_U(r_shadow_realtime_world.ival);		//scales the result at gl_rlight.c:3247
 		MLHASH_F(r_shadow_realtime_world_lightmaps.value);
@@ -536,7 +608,12 @@ void R_RenderDlights (void)
 
 					//FIXME: in terms of performance, mixing reads+draws is BAD BAD BAD. SERIOUSLY BAD
 					//it would be an improvement to calculate all of these at once.
-					qglReadPixels(out[0], out[1], 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+					{	//FTESurf Patch 1260: a multisampled scene is read through its resolve target
+						qboolean msread = GLBE_SceneMSAA_ReadBegin(out[0], out[1], 1, 1, true);
+						qglReadPixels(out[0], out[1], 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+						if (msread)
+							GLBE_SceneMSAA_ReadEnd();
+					}
 					if (depth < out[2])
 						continue;
 					break;
@@ -780,6 +857,10 @@ void R_PushDlights (void)
 	r_dlightframecount++;	// because the count hasn't
 											//  advanced yet for this frame
 
+	//P1348: current scene policy, without overwriting cache/realtime lightmap eligibility.
+	if (r_refdef.flags & RDF_WORLDONLY)
+		return;
+
 #ifdef RTLIGHTS
 	/*if we're doing full rtlighting only, then don't bother calculating old-style dlights as they won't be visible anyway*/
 	if (r_shadow_realtime_world.ival && r_shadow_realtime_world_lightmaps.value < 0.1)
@@ -836,6 +917,209 @@ static qboolean r_editlights_locked = false;		//don't change the selected light
 static int r_editlights_selected = -1;				//the light closest to the cursor
 static vec3_t r_editlights_cursor;					//the position of the crosshair/cursor (new lights will be spawned here)
 static dlight_t r_editlights_copybuffer;			//written by r_editlights_copyinfo, read by r_editlights_pasteinfo. FIXME: use system clipboard?
+
+cvar_t r_source_rtlights = CVARFD("r_source_rtlights", "0", CVAR_NOTFROMSERVER, "Use extra lights from Source maps. 0 off, 1 skip shine-only lights (faster), 2 use all lights.");
+
+// The FTE light pass approximates Strata's falloff with a bounded sphere and
+// a single spot cone. These are BSP-authored positions, not Source networked
+// entities: this importer does not execute I/O or follow a parent entity.
+static qboolean r_source_import_fillonly;	//FTESurf Patch 2171: R_ImportSourceFillLights
+static int r_source_import_filelights;	//its end of the lights the .rtlights file loaded
+
+//FTESurf Patch 2189: a light with a 50% distance is as bright at each distance as Source's lamps are, 1/(c + l*d + q*d^2).
+//Patch 3047: the three numbers come from a file of its own. 0 0 0 = no such curve for this light, it keeps 1-d^2/r^2.
+#include "gl_lampfade.h"
+
+static qboolean R_ImportSourceRTLights(const char *ents, infobuf_t *targets)
+{
+	char key[128], val[1024], target[256];
+	int seen = 0, points = 0, spots = 0, skipped = 0, bakedskip = 0;
+	qboolean usehdr = !Cvar_VariableValue("hl2_favour_ldr");
+	qboolean baked = Cvar_VariableValue("hl2_lt_strata_baked") > 0;	//FTESurf Patch 2162
+	qboolean inpass = Cvar_VariableValue("r_strata_inpass") > 0;	//FTESurf Patch 2171: the plugin did not bake them; they are cheap
+	const char *p = ents;
+	while ((p = COM_ParseOut(p, key, sizeof(key))) && !strcmp(key, "{"))
+	{
+		int kind = 0, spawnflags = 0, direct = 2, specular = 2, style = -1;
+		float halfdist = 0, zerodist = 0, distance = 0, hardradius = 0, nearz = 0;
+		float cone = 45, pitch = 0, radius, brightness, hdrscale = 1;
+		vec3_t org = {0}, angles = {0}, attn;
+		vec4_t light = {255, 255, 255, 200}, hdr = {-1, -1, -1, 1};
+		qboolean origin = false, havepitch = false, perpixel, unshadow;
+		dlight_t *dl;
+		*target = 0;
+		while ((p = COM_ParseOut(p, key, sizeof(key))) && strcmp(key, "}"))
+		{
+			p = COM_ParseOut(p, val, sizeof(val));
+			if (!p) break;
+			if (!Q_strcasecmp(key, "classname"))
+				kind = !Q_strcasecmp(val, "light_rt")?1:!Q_strcasecmp(val, "light_rt_spot")?2:0;
+			else if (!Q_strcasecmp(key, "origin"))
+				origin = sscanf(val, "%f %f %f", &org[0], &org[1], &org[2]) == 3;
+			else if (!Q_strcasecmp(key, "angles"))
+				sscanf(val, "%f %f %f", &angles[0], &angles[1], &angles[2]);
+			else if (!Q_strcasecmp(key, "pitch"))
+				havepitch = sscanf(val, "%f", &pitch) == 1;
+			else if (!Q_strcasecmp(key, "target"))
+				Q_strncpyz(target, val, sizeof(target));
+			else if (!Q_strcasecmp(key, "_light"))
+				sscanf(val, "%f %f %f %f", &light[0], &light[1], &light[2], &light[3]);
+			else if (!Q_strcasecmp(key, "_lightHDR"))
+				sscanf(val, "%f %f %f %f", &hdr[0], &hdr[1], &hdr[2], &hdr[3]);
+			else if (!Q_strcasecmp(key, "_lightscaleHDR")) hdrscale = atof(val);
+			else if (!Q_strcasecmp(key, "_fifty_percent_distance")) halfdist = atof(val);
+			else if (!Q_strcasecmp(key, "_zero_percent_distance")) zerodist = atof(val);
+			else if (!Q_strcasecmp(key, "_distance")) distance = atof(val);
+			else if (!Q_strcasecmp(key, "_hard_radius_override")) hardradius = atof(val);
+			else if (!Q_strcasecmp(key, "_cone")) cone = atof(val);
+			else if (!Q_strcasecmp(key, "nearz")) nearz = atof(val);
+			else if (!Q_strcasecmp(key, "spawnflags")) spawnflags = atoi(val);
+			else if (!Q_strcasecmp(key, "style")) style = atoi(val);
+			else if (!Q_strcasecmp(key, "_directmode")) direct = atoi(val);
+			else if (!Q_strcasecmp(key, "_specularmode")) specular = atoi(val);
+		}
+		if (!p || !kind) continue;
+		seen++;
+		//FTESurf Patch 2171: where the renderer sums specular-only lights per pixel the plugin did not bake them, so they are
+		//imported at any r_source_rtlights; below 2 a shadowed one comes without its shadows (summed per pixel, no shadow maps)
+		perpixel = inpass && direct != 2 && specular == 2;
+		unshadow = perpixel && (spawnflags & 2) && r_source_rtlights.ival < 2;
+		if ((spawnflags & 1) || (r_source_import_fillonly && !perpixel) || (direct == 2 && !r_source_rtlights.ival) ||
+			(direct != 2 && (specular != 2 || (r_source_rtlights.ival < 2 && !perpixel))))
+		{
+			skipped++;
+			continue;
+		}
+		if (direct != 2 && specular == 2 && baked)
+		{	//FTESurf Patch 2162: the hl2 plugin baked these specular-only lights as fill (hl2_lt_strata_baked)
+			bakedskip++;
+			continue;
+		}
+		if (!origin || !isfinite(org[0]) || !isfinite(org[1]) || !isfinite(org[2]) ||
+			fabs(org[0]) > 1048576 || fabs(org[1]) > 1048576 || fabs(org[2]) > 1048576 ||
+			points + spots >= 4096)
+		{
+			skipped++;
+			continue;
+		}
+		if (usehdr)
+		{
+			if (hdr[0] >= 0 && hdr[1] >= 0 && hdr[2] >= 0)
+				Vector4Copy(hdr, light);
+			light[3] *= hdrscale;
+		}
+		radius = hardradius > 0?hardradius:distance > 0?distance:
+			(halfdist > 0 && zerodist >= halfdist)?zerodist:halfdist > 0?halfdist * 2:light[3] * 2;
+		if (!isfinite(radius) || !(radius >= 1) || !isfinite(light[3]) || !(light[3] > 0) ||
+			!isfinite(light[0]) || !isfinite(light[1]) || !isfinite(light[2]))
+		{
+			skipped++;
+			continue;
+		}
+		radius = min(radius, 131072);
+		brightness = min(16, light[3] / 255);
+		if (halfdist > 0 && isfinite(halfdist) && isfinite(zerodist))
+			LampFade_Curve(halfdist, zerodist, radius, attn);	//FTESurf Patch 2189
+		else
+			VectorClear(attn);
+		if (r_source_import_fillonly)
+		{	//an .rtlights file saved after an import holds it already, without the Source flag (r_editlights_save): that copy is
+			//this light, so it gets the flag back rather than a twin.  The same spot, radius, cone and specular-only scales,
+			//and not claimed yet.  (A file cannot move or delete one: the map's copy comes back.)
+			int k;
+			float wantfov = kind == 2 ? (isfinite(cone) ? bound(1, 2 * cone, 178) : 90) : 0;
+			for (k = rtlights_first; k < r_source_import_filelights; k++)
+			{
+				dlight_t *f = &cl_dlights[k];
+				if (f->radius && !(f->flags & LFLAG_SOURCE_RT) && !f->lightcolourscales[0] && !f->lightcolourscales[1] &&
+					f->lightcolourscales[2] && fabs(f->radius - radius) < 1 && fabs(f->fov - wantfov) < 0.5f &&
+					fabs(f->origin[0] - org[0]) < 1 && fabs(f->origin[1] - org[1]) < 1 && fabs(f->origin[2] - org[2]) < 1)
+					break;
+			}
+			if (k < r_source_import_filelights)
+			{
+				cl_dlights[k].flags |= LFLAG_SOURCE_RT;
+				VectorCopy(attn, cl_dlights[k].sourceattn);	//FTESurf Patch 2189: the file does not carry it
+				skipped++;
+				continue;
+			}
+		}
+		dl = CL_AllocSlight();
+		VectorCopy(org, dl->origin);
+		dl->radius = radius;
+		VectorSet(dl->color, bound(0, light[0], 255) * brightness / 255,
+			bound(0, light[1], 255) * brightness / 255,
+			bound(0, light[2], 255) * brightness / 255);
+		VectorSet(dl->lightcolourscales, 0, direct == 2, specular == 2);
+		VectorCopy(attn, dl->sourceattn);
+		// Spawnflag 2 is the Source shadow toggle, separate from flag 4 (Always Update).
+		dl->flags = LFLAG_NORMALMODE | LFLAG_REALTIMEMODE | LFLAG_SOURCE_RT |
+			(((spawnflags & 2) && !unshadow)?LFLAG_SHADOWMAP:LFLAG_NOSHADOWS);
+		// Unknown server lightstyles are not guaranteed to have initialized RGB.
+		// Nonzero Source styles are assigned to named lights for entity I/O.
+		dl->style = style > 0 && style < cl_max_lightstyles && cl_lightstyle[style].length?style:-1;
+		if (kind == 2)
+		{
+			const char *to = *target?InfoBuf_ValueForKey(targets, target):"";
+			vec3_t axis;
+			if (havepitch && isfinite(pitch)) angles[0] = -pitch; // FGD angle_negative_pitch
+			if (!isfinite(angles[0]) || !isfinite(angles[1]) || !isfinite(angles[2]))
+				VectorClear(angles);
+			if (*to && sscanf(to, "%f %f %f", &axis[0], &axis[1], &axis[2]) == 3)
+			{
+				VectorSubtract(axis, org, axis);
+				if (isfinite(DotProduct(axis, axis)) && DotProduct(axis, axis) > 0)
+					VectorAngles(axis, NULL, angles, false);
+			}
+			VectorCopy(angles, dl->angles);
+			AngleVectorsFLU(angles, dl->axis[0], dl->axis[1], dl->axis[2]);
+			dl->fov = isfinite(cone)?bound(1, 2 * cone, 178):90;
+			dl->nearclip = isfinite(nearz) && nearz > 0?min(nearz, radius * 0.5f):0;
+			spots++;
+		}
+		else points++;
+	}
+	if (seen)
+		Con_Printf("Source realtime lights: %d point, %d spot (%d in BSP, %d skipped, %d baked as fill; r_source_rtlights %d)\n",
+			points, spots, seen, skipped, bakedskip, r_source_rtlights.ival);
+	return r_source_rtlights.ival ? seen != 0 : points + spots != 0;	//off: only Patch 2171's, and nothing else changes
+}
+
+//FTESurf Patch 2171: an .rtlights file stands in for a Source map's light_rt, but the hl2 plugin left the specular-only
+//ones to the per-pixel path (r_strata_inpass): import just those, and change nothing else
+void R_ImportSourceFillLights(const char *entlump)
+{
+	infobuf_t targets;
+	char key[256], value[1024], targetname[256];
+	vec3_t origin;
+	const char *p;
+	if (!cl.worldmodel || !(cl.worldmodel->engineflags & MDLF_SOURCEBSP) || Cvar_VariableValue("r_strata_inpass") <= 0 || !entlump)
+		return;
+	memset(&targets, 0, sizeof(targets));
+	for (p = entlump; (p = COM_ParseOut(p, key, sizeof(key))) && !strcmp(key, "{"); )
+	{	//spotlights' targets, as R_ImportRTLights collects them
+		*targetname = 0;
+		VectorClear(origin);
+		while ((p = COM_ParseOut(p, key, sizeof(key))) && strcmp(key, "}"))
+		{
+			if (!(p = COM_ParseOut(p, value, sizeof(value))))
+				break;
+			if (!strcmp(key, "targetname"))
+				Q_strncpyz(targetname, value, sizeof(targetname));
+			else if (!strcmp(key, "origin"))
+				sscanf(value, "%f %f %f", &origin[0], &origin[1], &origin[2]);
+		}
+		if (*targetname && (origin[0] || origin[1] || origin[2]))
+			InfoBuf_SetStarKey(&targets, targetname, va("%f %f %f", origin[0], origin[1], origin[2]));
+		if (!p)
+			break;
+	}
+	r_source_import_fillonly = true;
+	r_source_import_filelights = rtlights_max;
+	R_ImportSourceRTLights(entlump, &targets);
+	r_source_import_fillonly = false;
+	InfoBuf_Clear(&targets, true);
+}
 
 qboolean R_ImportRTLights(const char *entlump, int importmode)
 {
@@ -921,6 +1205,14 @@ qboolean R_ImportRTLights(const char *entlump, int importmode)
 		//if we found an ent with a targetname and an origin, then record where it was.
 		if (*targetname && (origin[0] || origin[1] || origin[2]))
 			InfoBuf_SetStarKey(&targets, targetname, va("%f %f %f", origin[0], origin[1], origin[2]));
+	}
+
+	if ((r_source_rtlights.ival || Cvar_VariableValue("r_strata_inpass") > 0) && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) &&
+		R_ImportSourceRTLights(entlump, &targets))
+	{
+		InfoBuf_Clear(&targets, true);
+		r_shadow_realtime_world_lightmaps_force = 1;
+		return true; // Do not reinterpret a Strata map's baked lights as Quake lights.
 	}
 
 	if (!importmode && !rerelease)
@@ -1344,7 +1636,7 @@ qboolean R_LoadRTLights(void)
 	rtlights_max = RTL_FIRST;
 
 	COM_StripExtension(cl.worldmodel->name, fname, sizeof(fname));
-	strncat(fname, ".rtlights", MAX_QPATH-1);
+	Q_strncatz(fname, ".rtlights", sizeof(fname));
 
 	file = COM_LoadTempFile(fname, 0, NULL);
 	if (file)
@@ -1515,8 +1807,18 @@ static void R_SaveRTLights_f(void)
 	char displayname[MAX_OSPATH];
 	vec3_t ang;
 	int ver = 0;
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
+	if (!cl.worldmodel)
+	{
+		Con_Printf("No world loaded\n");
+		return;
+	}
 	COM_StripExtension(cl.worldmodel->name, fname, sizeof(fname));
-	strncat(fname, ".rtlights", MAX_QPATH-1);
+	Q_strncatz(fname, ".rtlights", sizeof(fname));
 
 	FS_CreatePath(fname, FS_GAMEONLY);
 	f = FS_OpenVFS(fname, "wb", FS_GAMEONLY);
@@ -1641,7 +1943,10 @@ static void R_ReloadRTLights_f(void)
 	if (!strcmp(Cmd_Argv(1), "bsp"))
 		R_ImportRTLights(Mod_GetEntitiesString(cl.worldmodel), 1);
 	else if (!strcmp(Cmd_Argv(1), "rtlights"))
+	{
 		R_LoadRTLights();
+		R_ImportSourceFillLights(Mod_GetEntitiesString(cl.worldmodel));	//FTESurf Patch 2171
+	}
 	else if (!strcmp(Cmd_Argv(1), "statics"))
 	{
 		for (i = 0; i < cl.num_statics; i++)
@@ -1652,8 +1957,8 @@ static void R_ReloadRTLights_f(void)
 	else
 	{
 		//try to load .rtlights file
-		if (rtlights_first == rtlights_max)
-			R_LoadRTLights();
+		if (rtlights_first == rtlights_max && R_LoadRTLights())
+			R_ImportSourceFillLights(Mod_GetEntitiesString(cl.worldmodel));	//FTESurf Patch 2171
 		//if there's a static entity with rtlights set, then assume the mod is taking care of it for us.
 		if (rtlights_first == rtlights_max)
 			for (i = 0; i < cl.num_statics; i++)
@@ -2033,24 +2338,24 @@ static void R_EditLights_Edit_f(void)
 	if (!*cmd)
 	{
 		Con_Print("Selected light's properties:\n");
-		Con_Printf("Origin       : ^[%f %f %f\\type\\r_editlights_edit origin %g %g %g^]\n", dl->origin[0],dl->origin[1],dl->origin[2], dl->origin[0],dl->origin[1],dl->origin[2]);
-		Con_Printf("Angles       : ^[%f %f %f\\type\\r_editlights_edit angles %g %g %g^]\n", dl->angles[0],dl->angles[1],dl->angles[2], dl->angles[0],dl->angles[1],dl->angles[2]);
-		Con_Printf("Colour       : ^[%f %f %f\\type\\r_editlights_edit avel %g %g %g^]\n", dl->color[0],dl->color[1],dl->color[2], dl->color[0],dl->color[1],dl->color[2]);
-		Con_Printf("Radius       : ^[%f\\type\\r_editlights_edit radius %g^]\n", dl->radius, dl->radius);
-		Con_Printf("Corona       : ^[%f\\type\\r_editlights_edit corona %g^]\n", dl->corona, dl->corona);
-		Con_Printf("Style        : ^[%i\\type\\r_editlights_edit style %i^]\n", dl->style, dl->style);
-		Con_Printf("Style String : ^[%s\\type\\r_editlights_edit stylestring %s^]\n", dl->customstyle?dl->customstyle:"---", dl->customstyle?dl->customstyle:"");
-		Con_Printf("Shadows      : ^[%s\\type\\r_editlights_edit shadows %s^]\n", ((dl->flags&LFLAG_NOSHADOWS)?"no":"yes"), ((dl->flags&LFLAG_NOSHADOWS)?"no":"yes"));
-		Con_Printf("Cubemap      : ^[\"%s\"\\type\\r_editlights_edit cubemap \"%s\"^]\n", dl->cubemapname, dl->cubemapname);
-		Con_Printf("CoronaSize   : ^[%f\\type\\r_editlights_edit coronasize %g^]\n", dl->coronascale, dl->coronascale);
-		Con_Printf("Ambient      : ^[%f\\type\\r_editlights_edit ambient %g^]\n", dl->lightcolourscales[0], dl->lightcolourscales[0]);
-		Con_Printf("Diffuse      : ^[%f\\type\\r_editlights_edit diffuse %g^]\n", dl->lightcolourscales[1], dl->lightcolourscales[1]);
-		Con_Printf("Specular     : ^[%f\\type\\r_editlights_edit specular %g^]\n", dl->lightcolourscales[2], dl->lightcolourscales[2]);
-		Con_Printf("NormalMode   : ^[%s\\type\\r_editlights_edit normalmode %s^]\n", ((dl->flags&LFLAG_NORMALMODE)?"yes":"no"), ((dl->flags&LFLAG_NORMALMODE)?"yes":"no"));
-		Con_Printf("RealTimeMode : ^[%s\\type\\r_editlights_edit realtimemode %s^]\n", ((dl->flags&LFLAG_REALTIMEMODE)?"yes":"no"), ((dl->flags&LFLAG_REALTIMEMODE)?"yes":"no"));
-		Con_Printf("Spin         : ^[%f %f %f\\type\\r_editlights_edit avel %g %g %g^]\n", dl->rotation[0],dl->rotation[1],dl->rotation[2], dl->origin[0],dl->origin[1],dl->origin[2]);
-		Con_Printf("Cone         : ^[%f\\type\\r_editlights_edit outercone %g^]\n", dl->fov, dl->fov);
-		Con_Printf("NearClip     : ^[%f\\type\\r_editlights_edit nearclip %g^]\n", dl->nearclip, dl->nearclip);
+		Con_Printf("Origin       : ^[%f %f %f\\type\\r_editlights_edit origin %g %g %g%s^]\n", dl->origin[0],dl->origin[1],dl->origin[2], dl->origin[0],dl->origin[1],dl->origin[2], Cmd_LinkTag(NULL, NULL));
+		Con_Printf("Angles       : ^[%f %f %f\\type\\r_editlights_edit angles %g %g %g%s^]\n", dl->angles[0],dl->angles[1],dl->angles[2], dl->angles[0],dl->angles[1],dl->angles[2], Cmd_LinkTag(NULL, NULL));
+		Con_Printf("Colour       : ^[%f %f %f\\type\\r_editlights_edit avel %g %g %g%s^]\n", dl->color[0],dl->color[1],dl->color[2], dl->color[0],dl->color[1],dl->color[2], Cmd_LinkTag(NULL, NULL));
+		Con_Printf("Radius       : ^[%f\\type\\r_editlights_edit radius %g%s^]\n", dl->radius, dl->radius, Cmd_LinkTag(NULL, NULL));
+		Con_Printf("Corona       : ^[%f\\type\\r_editlights_edit corona %g%s^]\n", dl->corona, dl->corona, Cmd_LinkTag(NULL, NULL));
+		Con_Printf("Style        : ^[%i\\type\\r_editlights_edit style %i%s^]\n", dl->style, dl->style, Cmd_LinkTag(NULL, NULL));
+		Con_Printf("Style String : ^[%s\\type\\r_editlights_edit stylestring %s%s^]\n", dl->customstyle?dl->customstyle:"---", dl->customstyle?dl->customstyle:"", Cmd_LinkTag(dl->customstyle, NULL));
+		Con_Printf("Shadows      : ^[%s\\type\\r_editlights_edit shadows %s%s^]\n", ((dl->flags&LFLAG_NOSHADOWS)?"no":"yes"), ((dl->flags&LFLAG_NOSHADOWS)?"no":"yes"), Cmd_LinkTag(NULL, NULL));
+		Con_Printf("Cubemap      : ^[\"%s\"\\type\\r_editlights_edit cubemap \"%s\"%s^]\n", dl->cubemapname, dl->cubemapname, Cmd_LinkTag(dl->cubemapname, NULL));
+		Con_Printf("CoronaSize   : ^[%f\\type\\r_editlights_edit coronasize %g%s^]\n", dl->coronascale, dl->coronascale, Cmd_LinkTag(NULL, NULL));
+		Con_Printf("Ambient      : ^[%f\\type\\r_editlights_edit ambient %g%s^]\n", dl->lightcolourscales[0], dl->lightcolourscales[0], Cmd_LinkTag(NULL, NULL));
+		Con_Printf("Diffuse      : ^[%f\\type\\r_editlights_edit diffuse %g%s^]\n", dl->lightcolourscales[1], dl->lightcolourscales[1], Cmd_LinkTag(NULL, NULL));
+		Con_Printf("Specular     : ^[%f\\type\\r_editlights_edit specular %g%s^]\n", dl->lightcolourscales[2], dl->lightcolourscales[2], Cmd_LinkTag(NULL, NULL));
+		Con_Printf("NormalMode   : ^[%s\\type\\r_editlights_edit normalmode %s%s^]\n", ((dl->flags&LFLAG_NORMALMODE)?"yes":"no"), ((dl->flags&LFLAG_NORMALMODE)?"yes":"no"), Cmd_LinkTag(NULL, NULL));
+		Con_Printf("RealTimeMode : ^[%s\\type\\r_editlights_edit realtimemode %s%s^]\n", ((dl->flags&LFLAG_REALTIMEMODE)?"yes":"no"), ((dl->flags&LFLAG_REALTIMEMODE)?"yes":"no"), Cmd_LinkTag(NULL, NULL));
+		Con_Printf("Spin         : ^[%f %f %f\\type\\r_editlights_edit avel %g %g %g%s^]\n", dl->rotation[0],dl->rotation[1],dl->rotation[2], dl->origin[0],dl->origin[1],dl->origin[2], Cmd_LinkTag(NULL, NULL));
+		Con_Printf("Cone         : ^[%f\\type\\r_editlights_edit outercone %g%s^]\n", dl->fov, dl->fov, Cmd_LinkTag(NULL, NULL));
+		Con_Printf("NearClip     : ^[%f\\type\\r_editlights_edit nearclip %g%s^]\n", dl->nearclip, dl->nearclip, Cmd_LinkTag(NULL, NULL));
 //		Con_Printf("NoStencil    : ^[%s\\type\\r_editlights_edit nostencil %s^]\n", ((dl->flags&LFLAG_SHADOWMAP)?"no":"yes"), ((dl->flags&LFLAG_SHADOWMAP)?"no":"yes"));
 //		Con_Printf("Crepuscular  : ^[%s\\type\\r_editlights_edit crepuscular %s^]\n", ((dl->flags&LFLAG_CREPUSCULAR)?"yes":"no"), ((dl->flags&LFLAG_CREPUSCULAR)?"yes":"no"));
 //		Con_Printf("Ortho        : ^[%s\\type\\r_editlights_edit ortho %s^]\n", ((dl->flags&LFLAG_ORTHO)?"yes":"no"), ((dl->flags&LFLAG_ORTHO)?"yes":"no"));
@@ -2409,6 +2714,7 @@ void R_EditLights_RegisterCommands(void)
 {
 	Cmd_AddCommandD ("r_editlights_reload", R_ReloadRTLights_f, "Reload static rtlights. Argument can be rtlights|statics|bsp|none to override the source.");
 	Cmd_AddCommandD ("r_editlights_save", R_SaveRTLights_f, "Saves rtlights to maps/FOO.rtlights");
+	Cvar_Register (&r_source_rtlights,				"Realtime Light editing/importing");
 	Cvar_Register (&r_editlights_import_radius,		"Realtime Light editing/importing");
 	Cvar_Register (&r_editlights_import_ambient,	"Realtime Light editing/importing");
 	Cvar_Register (&r_editlights_import_diffuse,	"Realtime Light editing/importing");

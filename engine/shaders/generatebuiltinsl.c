@@ -11,6 +11,9 @@ char shaders[][64] =
 	"bloom_blur",
 	"bloom_filter",
 	"bloom_final",
+	"source_bloom_filter",
+	"source_bloom_blur",
+	"source_bloom_add",
 	"colourtint",
 	"crepuscular_opaque",
 	"crepuscular_rays",
@@ -40,12 +43,19 @@ char shaders[][64] =
 	"postproc_equirectangular",
 	"postproc_panini",
 	"postproc_ascii",
+	"latewarp",	//FTESurf Patch 1914
 	"fxaa",
+	"ftesurf_taa",	//FTESurf Patch 2183
+	"ftesurf_speedblur",	//FTESurf Patch 2276
+	"ftesurf_raytrace",	//FTESurf Patch 2589
+	"ftesurf_streak",	//FTESurf Patch 2283
+	"ftesurf_fsr",	//FTESurf Patch 2365
 	"underwaterwarp",
 	"menutint",
 	"terrain",
 	"rtlight",
 	"rq_rtlight",
+	"rtlight_group",
 	""
 };
 

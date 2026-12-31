@@ -250,6 +250,8 @@ typedef struct galiasinfo_s
 	vboarray_t vborgba;	//yeah, just you try reading THAT as an actual word.
 	void *vbomem;
 	void *ebomem;
+	vboarray_t vbosharedpad;	//FTESurf Patch 1810: with vbosharedverts, the 4-byte vertex buffer this surface owns
+	qboolean vbosharedverts;	//its vertex vboarrays are an earlier surface's (identical arrays): only the indexes are its own
 
 //these exist only in the root mesh.
 #ifdef MD3MODELS
@@ -264,7 +266,31 @@ typedef struct galiasinfo_s
 
 	void *ctx;				//loader-specific stuff. must be ZG_Malloced if it lasts beyond the loader.
 	unsigned int warned;	//passed around at load time, so we don't spam warnings
-	int firstvert;			//nettest: APPEND-ONLY (prebuilt plugin ABI). this surface's base offset into the model's GLOBAL vertex arrays (IQM), for slicing baked RGBPROPLIGHT per-vertex colours (in global order).
+	int firstvert;			//nettest: APPEND-ONLY (prebuilt plugin ABI). this surface's base offset into the model's GLOBAL vertex arrays (IQM), for slicing baked RGBPROPLIGHT per-vertex colours (in global order). -1 = this surface cannot be addressed that way.
+	/*
+	FTESurf Patch 259: APPEND-ONLY (prebuilt plugin ABI).  Where VRAD's baked
+	per-prop colours go.
+
+	Source writes sp_N.vhv with one colour per LOD0 VTX STRIP-GROUP vertex, in
+	strip order -- which is a cache-optimised order, not the model's vertex
+	order.  vhvmap[k] is the global vertex index our arrays hold for VRAD's
+	colour k, so scattering is out[vhvmap[k]] = colour[k].  Built by the hl2
+	loader; set on the FIRST surface only, and NULL for every model that has no
+	such table.  vhvmodelverts is the length the scattered array must have.
+	*/
+	int *vhvmap;
+	int vhvmapcount;
+	int vhvmodelverts;
+	//FTESurf Patch 780: APPEND-ONLY.  From the model's file: the model-space point Source lights
+	//a model from when the map names no lighting origin.  First surface only; hasillum 0 elsewhere.
+	qboolean hasillum;
+	vec3_t illumposition;
+	//FTESurf Patch 1096: APPEND-ONLY.  The checksum in the model's file, which every sp_N.vhv baked
+	//for this model carries too: a bake carrying another is not this model's.
+	//First surface only, and only on models Mod_LoadHL2Model made (MDLF_SOURCEPITCH): an exe older
+	//than this field allocates its own models without it.
+	qboolean haschecksum;
+	int mdlchecksum;
 } galiasinfo_t;
 
 struct terrainfuncs_s;
@@ -312,8 +338,51 @@ typedef struct modplugfuncs_s
 	void (*EndSubmodelLoad)(struct model_s *submod, int modelloadstate);
 	#define plugmodfuncs_name_idxpostfix "_IDX" STRINGIFY(sizeof_index_t)
 #define plugmodfuncs_name "Models" plugmodfuncs_name_idxpostfix
+//FTESurf Patch 1440: answered (an int) by an exe whose model_t ends in geombase/geomcount (gl_model.h); a plugin
+//writes them only then -- on an older exe they would land past the struct, in the next model's slot.
+#define plugmodeltail1440_name "FTESurfModelTail/1440"
+//FTESurf Patch 1713: likewise for model_t.vphysalt; without it the hl2 plugin builds none.
+#define plugmodeltail1713_name "FTESurfModelTail/1713"
+//FTESurf Patch 1717: likewise for model_t.LightPointFold.
+#define plugmodeltail1717_name "FTESurfModelTail/1717"
+//FTESurf Patch 1748: likewise for model_t.farfixbrushes/farfixknown, and the exe traces BIH_BRUSHPAIR (com_bih.h).
+#define plugmodeltail1748_name "FTESurfModelTail/1748"
+//FTESurf Patch 1812: the exe traces a prop model's vphysalt only from movement number 17 (bih_vphysmdl); without it the hl2
+//plugin builds none for models -- an older exe would sweep them at 15 and 16.
+#define plugmodeltail1812_name "FTESurfModelTail/1812"
+//FTESurf Patch 1919: likewise for model_t.LightPointSource and entity_t.srclight (client/render.h).
+#define plugmodeltail1919_name "FTESurfModelTail/1919"
+//FTESurf Patch 2150: likewise for model_t.scaledprops/scaledknown, and the exe traces BIH_MODELSCALED (com_bih.h).
+#define plugmodeltail2150_name "FTESurfModelTail/2150"
+//FTESurf Patch 2293: likewise for model_t.LightPointLightmap.
+#define plugmodeltail2293_name "FTESurfModelTail/2293"
+//FTESurf Patch 2309: likewise for model_t.SourceRagdoll.
+#define plugmodeltail2309_name "FTESurfModelTail/2309"
+//FTESurf Patch 2307: likewise for model_t.blendmark/blendlog (Surf_BlendNote, gl_model.h).
+#define plugmodeltail2307_name "FTESurfModelTail/2307"
 } plugmodfuncs_t;
-#define MODPLUGFUNCS_VERSION 4
+#define MODPLUGFUNCS_VERSION 6	//FTESurf Patch 764: struct bihtransform_s grew (the plugin fills it, com_bih.c reads it); 888: again, and model_t.phyfixed
+
+//FTESurf Patch 2309: a Source MDL's ragdoll as its .phy states it, filled by model_t.SourceRagdoll (hl2 plugin) into the
+//caller's struct.  Solid i is the file's i'th; its box is its hull in its bone's frame (jointed solids are bone-relative).
+#define SRCRAG_MAX 64
+typedef struct
+{
+	char bone[64];			//the solid's "name": the bone it rides
+	float mass;
+	vec3_t mins, maxs;
+} srcragsolid_t;
+typedef struct
+{
+	int parent, child;		//solid indices
+	float limit[3][2];		//x, y, z: min, max in degrees, about the child bone's axes
+} srcragconstraint_t;
+typedef struct srcragdoll_s
+{
+	int numsolids, numconstraints;
+	srcragsolid_t solid[SRCRAG_MAX];
+	srcragconstraint_t constraint[SRCRAG_MAX];
+} srcragdoll_t;
 
 #ifdef SKELETALMODELS
 void Alias_TransformVerticies(float *bonepose, galisskeletaltransforms_t *weights, int numweights, vecV_t *xyzout, vec3_t *normout);
@@ -325,6 +394,9 @@ void Alias_FlushCache(void);
 void Alias_Shutdown(void);
 void Alias_Register(void);
 shader_t *Mod_ShaderForSkin(model_t *model, int surfaceidx, int num, float time, texnums_t **out_texnums);
+//FTESurf Patch 291: a point ray against a model's RENDER triangles in model space, whatever its
+//funcs.NativeTrace was set to -- an hl2 prop's is a BIH over its .phy collision hull.
+qboolean Mod_TraceRenderMesh(model_t *model, const framestate_t *framestate, const vec3_t start, const vec3_t end, trace_t *trace);
 const char *Mod_SkinNameForNum(model_t *model, int surfaceidx, int num);
 const char *Mod_SurfaceNameForNum(model_t *model, int num);
 const char *Mod_FrameNameForNum(model_t *model, int surfaceidx, int num);

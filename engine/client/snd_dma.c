@@ -20,6 +20,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 // snd_dma.c -- main control for any streaming sound output devices
 
 #include "quakedef.h"
+#include "snd_vis.h"
 
 #ifdef __GNUC__
 	#define fte_weakstruct __attribute__((weak))
@@ -2316,6 +2317,14 @@ void S_Init (void)
 
 	Cmd_AddCommand("snd_restart", S_Restart_f);
 
+	//mp3 support (snd_minimp3.c).  Registered here rather than as a static
+	//AudioInputPlugins entry because that table is #ifdef'd per available
+	//library and this decoder is unconditional - there is nothing to be missing.
+	S_RegisterMP3Plugin();
+	//flac support (snd_flac.c), for the same reason.  Order against the mp3 one
+	//is irrelevant: both require their own container magic.
+	S_RegisterFLACPlugin();
+
 	Cmd_AddCommand("soundcontrol", S_Control_f);
 
 	Cvar_Register(&nosound,				"Sound controls");
@@ -2355,6 +2364,7 @@ void S_Init (void)
 	Cvar_Register(&snd_ignorecueloops, "Sound controls");
 	Cvar_Register(&snd_linearresample, "Sound controls");
 	Cvar_Register(&snd_linearresample_stream, "Sound controls");
+	SNDVIS_Init();
 
 #ifdef VOICECHAT
 	S_Voip_Init();
@@ -2424,6 +2434,7 @@ void S_ShutdownCard(soundcardinfo_t *sc)
 void S_Shutdown(qboolean final)
 {
 	soundcardinfo_t *sc, *next;
+	SNDVIS_Shutdown();
 
 #if defined(_WIN32) && !defined(FTE_SDL)
 	INS_SetupControllerAudioDevices(false);
@@ -2482,7 +2493,10 @@ sfx_t *S_FindName (const char *name, qboolean create, qboolean syspath)
 		Sys_Error ("S_FindName: NULL\n");
 
 	if (Q_strlen(name) >= MAX_OSPATH)
-		Sys_Error ("Sound name too long: %s", name);
+	{
+		Con_DPrintf ("Sound name too long\n");
+		return NULL;
+	}
 
 // see if already loaded
 	for (i=0 ; i < num_sfx ; i++)
@@ -2493,7 +2507,10 @@ sfx_t *S_FindName (const char *name, qboolean create, qboolean syspath)
 		}
 
 	if (num_sfx == MAX_SFX)
-		Sys_Error ("S_FindName: out of sfx_t");
+	{
+		Con_DPrintf ("S_FindName: out of sfx_t\n");
+		return NULL;	//`play` with new names reaches this
+	}
 
 	if (create && known_sfx)
 	{
@@ -2598,7 +2615,7 @@ sfx_t *S_PrecacheSound2 (const char *name, qboolean syspath)
 	sfx = S_FindName (name, true, syspath);
 
 // cache it in
-	if (snd_precache.ival && snd_precache.ival != 2 && sndcardinfo)
+	if (sfx && snd_precache.ival && snd_precache.ival != 2 && sndcardinfo)
 		S_LoadSound (sfx, true);
 
 	return sfx;
@@ -3026,6 +3043,10 @@ float S_UpdateSound(int entnum, int entchannel, sfx_t *sfx, vec3_t origin, vec3_
 	return result / (float)cards;
 }
 
+#ifdef CSQC_DAT
+extern qboolean CSQC_QuakeMutesSound(int entnum, const char *name, const float *origin);
+#endif
+
 void S_StartSound(int entnum, int entchannel, sfx_t *sfx, vec3_t origin, vec3_t velocity, float fvol, float attenuation, float timeofs, float pitchadj, unsigned int flags)
 {
 	soundcardinfo_t *sc;
@@ -3033,6 +3054,10 @@ void S_StartSound(int entnum, int entchannel, sfx_t *sfx, vec3_t origin, vec3_t 
 
 	if (!sfx || !*sfx->name)	//no named sounds would need specific starting.
 		return;
+#ifdef CSQC_DAT
+	if (CSQC_QuakeMutesSound(entnum, sfx->name, origin))
+		return;
+#endif
 
 	if (cls.demoseeking)
 		return;
@@ -3964,10 +3989,12 @@ void S_Update (void)
 	soundcardinfo_t *sc;
 	RSpeedMark();
 	S_LockMixer();
+	SNDVIS_Latch();
 	for (sc = sndcardinfo; sc; sc = sc->next)
 		S_UpdateCard(sc);
 	S_UnlockMixer();
 	RSpeedEnd(RSPEED_AUDIO);
+	SNDVIS_Frame();
 }
 
 void S_ExtraUpdate (void)
@@ -4052,6 +4079,7 @@ static void S_Update_(soundcardinfo_t *sc)
 		sc->Restore(sc);
 
 	S_PaintChannels (sc, endtime);
+	SNDVIS_NoteMixTime(sc, soundtime);	//for memory-mapped cards soundtime is still the play cursor here
 
 	sc->Submit(sc, soundtime, endtime);
 }
@@ -4242,7 +4270,11 @@ sfxcache_t *QDECL S_Raw_Locate(sfx_t *sfx, sfxcache_t *buf, ssamplepos_t start, 
 void QDECL S_Raw_Ended(sfx_t *sfx)
 {	//no longer playing anywhere...
 	streaming_t *s = sfx->decoder.buf;
-	s->inuse = false;	//let it get reused now.
+	// Last channel has released the data; slot reuse must not orphan it.
+	BZ_Free(s->data);
+	s->data = NULL;
+	s->length = 0;
+	s->inuse = false;	//publish reuse only after releasing the old allocation
 }
 void QDECL S_Raw_Purge(sfx_t *sfx)
 {	//flush all caches, will be re-read from disk (or not, because this is streamed)
@@ -4354,6 +4386,8 @@ void S_RawAudio(int sourceid, const qbyte *data, int speed, int samples, int cha
 
 		if (!s->sfx)
 			s->sfx = S_FindName(va("***stream_%i***", i), true, false);
+		if (!s->sfx)
+			return;	//the sound table is full
 		s->sfx->decoder.buf = s;
 		s->sfx->decoder.decodedata = S_Raw_Locate;
 		s->sfx->decoder.ended = S_Raw_Ended;

@@ -527,12 +527,16 @@ static int ASMCALL PR_EnterFunction (progfuncs_t *progfuncs, mfunction_t *f, int
 	st->f = prinst.pr_xfunction;
 	st->progsnum = progsnum;
 	st->pushed = prinst.spushed;
+	st->ret = NULL;	//FTESurf Patch 2936: the interpreter goes on after this call
 	st->stepping = progfuncs->funcs.debug_trace;
 	if (progfuncs->funcs.debug_trace == DEBUG_TRACE_OVER)
 		progfuncs->funcs.debug_trace = DEBUG_TRACE_OFF;
 	if (prinst.profiling)
 	{
 		st->timestamp = Sys_GetClock();
+		if (prinst.profile_excldepth && prinst.pr_depth == prinst.profile_excldepth)
+			prinst.profile_excluded += st->timestamp - prinst.profile_exclstart;	//QC called from inside excluded engine work: pause
+		st->excluded = prinst.profile_excluded;
 	}
 
 	prinst.localstack_used += prinst.spushed;	//make sure the call doesn't hurt pushed pointers
@@ -546,8 +550,8 @@ static int ASMCALL PR_EnterFunction (progfuncs_t *progfuncs, mfunction_t *f, int
 		PR_RunError (&progfuncs->funcs, "PR_ExecuteProgram: locals stack overflow\n");
 	}
 
-	for (i=0 ; i < c ; i++)
-		prinst.localstack[prinst.localstack_used+i] = ((int *)pr_globals)[f->parm_start + i];
+	if (c > 0)
+		memcpy(&prinst.localstack[prinst.localstack_used], &((int *)pr_globals)[f->parm_start], c*sizeof(int));	//FTESurf Patch 2833: not one at a time
 	prinst.localstack_used += c;
 
 // copy parameters (set initial values)
@@ -573,7 +577,7 @@ PR_LeaveFunction
 */
 static int ASMCALL PR_LeaveFunction (progfuncs_t *progfuncs)
 {
-	int		i, c;
+	int		c;
 	prstack_t *st;
 
 	if (prinst.pr_depth <= 0)
@@ -588,8 +592,8 @@ static int ASMCALL PR_LeaveFunction (progfuncs_t *progfuncs)
 	if (prinst.localstack_used < 0)
 		PR_RunError (&progfuncs->funcs, "PR_ExecuteProgram: locals stack underflow\n");
 
-	for (i=0 ; i < c ; i++)
-		((int *)pr_globals)[prinst.pr_xfunction->parm_start + i] = prinst.localstack[prinst.localstack_used+i];
+	if (c > 0)
+		memcpy(&((int *)pr_globals)[prinst.pr_xfunction->parm_start], &prinst.localstack[prinst.localstack_used], c*sizeof(int));
 
 	PR_SwitchProgsParms(progfuncs, st->progsnum);
 	prinst.spushed = st->pushed;
@@ -599,8 +603,10 @@ static int ASMCALL PR_LeaveFunction (progfuncs_t *progfuncs)
 
 	if (prinst.profiling)
 	{
-		prclocks_t cycles;
-		cycles = Sys_GetClock() - st->timestamp;
+		prclocks_t cycles, now = Sys_GetClock();
+		cycles = now - st->timestamp - (prinst.profile_excluded - st->excluded);
+		if (prinst.profile_excldepth && prinst.pr_depth+1 == prinst.profile_excldepth)
+			prinst.profile_exclstart = now;	//back inside the excluded engine work: resume
 		if (cycles > prinst.profilingalert)
 			externs->Printf("QC call to %s took over a second\n", PR_StringToNative(&progfuncs->funcs,prinst.pr_xfunction->s_name));
 		prinst.pr_xfunction->profiletime += cycles;
@@ -685,7 +691,7 @@ ddef32_t *ED_FindLocalOrGlobal(progfuncs_t *progfuncs, const char *name, eval_t 
 	}
 
 	*val = (eval_t *)&cp->globals[def32->ofs];
-	return &def;
+	return def32; //P1838: FTE32/QTEST globals must return their actual typed definition.
 }
 
 static char *TrimString(const char *str, char *buffer, int buffersize)
@@ -901,6 +907,7 @@ static const char *PR_ParseCast(const char *key, etype_t *t, pbool *isptr)
 	}
 	return key;
 }
+int (*qclib_debugwriteblocked)(void *ppf);	//FTESurf Patch 1576: set by the client; nonzero refuses an assignment
 char *PDECL PR_EvaluateDebugString(pubprogfuncs_t *ppf, const char *key)
 {
 	progfuncs_t *progfuncs = (progfuncs_t*)ppf;
@@ -1003,6 +1010,8 @@ char *PDECL PR_EvaluateDebugString(pubprogfuncs_t *ppf, const char *key)
 		type = fdef->type;
 	}
 */
+	if (assignment && qclib_debugwriteblocked && qclib_debugwriteblocked(ppf))
+		return "(refused: no writes to game code while connected without cheats)";
 	if (assignment)
 	{
 		char *str = assignment+1;
@@ -1224,7 +1233,7 @@ int PDECL PR_ToggleBreakpoint(pubprogfuncs_t *ppf, const char *filename, int lin
 						stline = cp->linenums[i];
 						for (; ; i++)
 						{
-							if ((unsigned int)cp->linenums[i] != stline)
+							if (i >= cp->progs->numstatements || (unsigned int)cp->linenums[i] != stline)
 								break;
 
 							switch(cp->structtype)
@@ -1302,6 +1311,8 @@ int PDECL PR_ToggleBreakpoint(pubprogfuncs_t *ppf, const char *filename, int lin
 			{
 				if (!strcmp(f->s_name+progfuncs->funcs.stringtable, filename))
 				{
+					if (f->first_statement < 0 || f->first_statement >= (int)cp->progs->numstatements)
+						break;	//a builtin has no statement to stop at
 					i = f->first_statement;
 					switch(cp->structtype)
 					{
@@ -1768,6 +1779,11 @@ static int PR_ExecuteCode32 (progfuncs_t *fte_restrict progfuncs, int s, int *ft
 #endif
 }
 
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(SIMPLE_QCVM)
+#define QCJIT64
+#include "pr_jit64.c"
+#endif
+
 /*
 ====================
 PR_ExecuteProgram
@@ -1814,7 +1830,11 @@ static void PR_ExecuteCode (progfuncs_t *progfuncs, int s)
 	}
 #endif
 
+#ifdef J64_FUZZ
+	runaway = J64_FUZZ;
+#else
 	runaway = 100000000;
+#endif
 
 	for(;;)
 	{
@@ -1829,6 +1849,24 @@ static void PR_ExecuteCode (progfuncs_t *progfuncs, int s)
 		case PST_KKQWSV:
 		case PST_FTE32:
 		case PST_UHEXEN2:
+#ifdef QCJIT64
+			if (externs->jit && *externs->jit && !progfuncs->funcs.debug_trace && !prinst.watch_ptr && !prinst.profiling)
+			{	//FTESurf Patch 2936
+				if (!prinst.jit64tried)
+				{
+					prinst.jit64tried = true;
+					prinst.jit64 = J64_New(progfuncs);
+					externs->DPrintf(prinst.jit64?"%s runs as machine code\n":"%s stays interpreted\n", current_progstate->filename);
+				}
+				if (prinst.jit64)
+				{
+					s = J64_Run(prinst.jit64, progfuncs, s, &runaway);
+					if (s == -1)
+						return;
+					continue;
+				}
+			}
+#endif
 			s = PR_ExecuteCode32(progfuncs, s, &runaway);
 			if (s == -1)
 				return;
@@ -1840,7 +1878,9 @@ static void PR_ExecuteCode (progfuncs_t *progfuncs, int s)
 }
 
 #if defined(__GNUC__) && defined(__GLIBC__)
+#ifndef __USE_GNU
 #define __USE_GNU
+#endif
 #include <dlfcn.h>
 #endif
 
@@ -2102,6 +2142,7 @@ void PDECL PR_ResumeThread (pubprogfuncs_t *ppf, struct qcthread_s *thread)
 		prinst.pr_stack[prinst.pr_depth].s = prinst.pr_xstatement;
 		prinst.pr_stack[prinst.pr_depth].progsnum = prinst.pr_typecurrent;
 		prinst.pr_stack[prinst.pr_depth].pushed = prinst.spushed;
+		prinst.pr_stack[prinst.pr_depth].ret = NULL;
 		prinst.pr_depth++;
 
 		//restore the OP_PUSH data
@@ -2150,6 +2191,51 @@ void	PDECL PR_AbortStack			(pubprogfuncs_t *ppf)
 	prinst.pr_xstatement = -1;	//should make the loop abort.
 }
 
+//FTESurf Patch 1550: every frame, to depth 0. A longjmp out of a builtin (Host_EndGame inside a menu call) left
+//pr_depth and exitdepth where the abandoned call had them, and PR_ExecuteProgram collects only at depth 0, so
+//that VM never collected again. Returns the depth it unwound.
+int		PDECL PR_ResetExecution		(pubprogfuncs_t *ppf)
+{
+	progfuncs_t *progfuncs = (progfuncs_t*)ppf;
+	int depth = prinst.pr_depth;
+	prinst.exitdepth = 0;
+	while (prinst.pr_depth > 0)
+	{	//review: never PR_LeaveFunction's underflow PR_RunError from here (its Abort would longjmp into a dead
+		//wrapper's mp_abort): a stack that does not add up is zeroed instead
+		if (!prinst.pr_xfunction || prinst.localstack_used < prinst.pr_xfunction->locals)
+		{
+			prinst.pr_depth = 0;
+			prinst.localstack_used = 0;
+			prinst.spushed = 0;
+			break;
+		}
+		PR_LeaveFunction(progfuncs);
+	}
+	prinst.pr_xstatement = -1;
+	return depth;
+}
+
+//FTESurf Patch 800: here, not in initlib.c, for Sys_GetClock
+void PDECL PR_ProfileExclude (pubprogfuncs_t *ppf, pbool begin)
+{
+	progfuncs_t *progfuncs = (progfuncs_t*)ppf;
+	if (!prinst.profiling)
+		return;
+	if (begin)
+	{
+		if (prinst.profile_exclnest++ == 0)
+		{
+			prinst.profile_excldepth = prinst.pr_depth+1;
+			prinst.profile_exclstart = Sys_GetClock();
+		}
+	}
+	else if (prinst.profile_exclnest > 0 && --prinst.profile_exclnest == 0)
+	{
+		prinst.profile_excluded += Sys_GetClock() - prinst.profile_exclstart;
+		prinst.profile_excldepth = 0;
+	}
+}
+
 pbool	PDECL PR_GetBuiltinCallInfo	(pubprogfuncs_t *ppf, int *builtinnum, char *function, size_t sizeoffunction)
 {
 	progfuncs_t *progfuncs = (progfuncs_t*)ppf;
@@ -2190,3 +2276,21 @@ pbool	PDECL PR_GetBuiltinCallInfo	(pubprogfuncs_t *ppf, int *builtinnum, char *f
 	}
 	return false;
 }
+
+//FTESurf Patch 2936
+void PR_FreeJit64(progfuncs_t *progfuncs)
+{
+#ifdef QCJIT64
+	struct jit64_s *j = prinst.jit64;
+	if (j)
+		externs->DPrintf("machine code: %u functions, %u KB, built in %.0f + %.0f ms, %.2f the longest; left %u times for the interpreter\n", j->ncomp,
+			(j->hot+j->cold-j->hotend)>>10, j->tnew*1e3, j->tcomp*1e3, j->tmax*1e3, (unsigned)j->nbail);
+	J64_Free(j);
+#endif
+	prinst.jit64 = NULL;
+	prinst.jit64tried = false;
+}
+
+#ifdef J64_FUZZ
+void J64_DumpFn(progfuncs_t *progfuncs, int k, FILE *f) {struct jit64_s *j = prinst.jit64; int i; unsigned e = j->hot; {int n = 0; for (i = j->tmp; i < j->ng; i++) n += !!(j->flag[i]&SF_SHARED); fprintf(stderr, "temporaries %i from %i, %i of them kept in memory\n", j->ng-j->tmp, j->tmp, n);} for (i = 0; i < j->nf; i++) if (j->fn[i].entry > j->fn[k].entry && j->fn[i].entry < e) e = j->fn[i].entry; fwrite(j->code+j->fn[k].entry, 1, e-j->fn[k].entry, f);}
+#endif

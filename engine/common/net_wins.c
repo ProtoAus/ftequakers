@@ -82,7 +82,20 @@ FTE_ALIGN(4) qbyte		net_message_buffer[MAX_OVERALLMSGLEN];
 #ifdef HAVE_SERVER
 static cvar_t	net_enable_kexlobby			= CVARD("net_enable_"KEXLOBBY,			"0", "If enabled, accept connection requests from the quake2-remaster engine on our listening udp ports.\nNote that this defaults to disabled due to it being highly vulnerable to applification attacks.");
 #endif
+#ifdef HAVE_CLIENT
+//FTESurf Patch 2089: the client side of the same transport, off until the player turns it on. Servers, maps and gamecode cannot set it.
+static cvar_t	cl_q2e_enable				= CVARFD("cl_q2e_enable",				"0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Allows connections to Quake II rerelease LAN servers: the connectq2e command, "KEXLOBBY":// addresses, a redirect to one, and the "KEXLOBBY" probe on Quake II connects.\n0: off (default); such connections are refused, never tried as plain udp. 1: on.\nJoining also needs cl_q2q3_enable 1 (Quake II and III servers).\nOnly you can set this.");
 #endif
+#endif
+
+qboolean CL_Q2EAllowed(void)
+{	//FTESurf Patch 2089
+#if defined(HAVE_CLIENT) && defined(KEXLOBBY)
+	return !!cl_q2e_enable.ival;
+#else
+	return false;
+#endif
+}
 
 //#if !defined(HAVE_SERVER) && !defined(MASTERONLY)
 //	#undef HAVE_HTTPSV
@@ -164,10 +177,11 @@ static void QDECL NET_Enable_DTLS_Changed(struct cvar_s *var, char *oldvalue)
 	}
 #endif
 }
-cvar_t net_enable_dtls		= CVARAFCD("net_enable_dtls", "", "sv_listen_dtls", 0, NET_Enable_DTLS_Changed, "Controls serverside dtls support.\n0: dtls blocked, not advertised.\n1: clientside choice.\n2: used where possible (recommended setting).\n3: disallow non-dtls clients (sv_port_tcp should be eg tls://[::]:27500 to also disallow unencrypted tcp connections).");
-cvar_t dtls_psk_hint		= CVARFD("dtls_psk_hint", "", CVAR_NOUNSAFEEXPAND, "For DTLS-PSK handshakes. This specifies the public server identity.");
-cvar_t dtls_psk_user		= CVARFD("dtls_psk_user", "", CVAR_NOUNSAFEEXPAND, "For DTLS-PSK handshakes. This specifies the username to use when the client+server's hints match.");
-cvar_t dtls_psk_key			= CVARFD("dtls_psk_key",  "", CVAR_NOUNSAFEEXPAND, "For DTLS-PSK handshakes. This specifies the hexadecimal key which must match between client+server. Will only be used when client+server's hint settings match.");
+//FTESurf Patch 1976-tls: NOTFROMSERVER on these four: whether to encrypt, how far to trust a certificate, and the PSK identity.
+cvar_t net_enable_dtls		= CVARAFCD("net_enable_dtls", "", "sv_listen_dtls", CVAR_NOTFROMSERVER, NET_Enable_DTLS_Changed, "Controls serverside dtls support.\n0: dtls blocked, not advertised.\n1: clientside choice.\n2: used where possible (recommended setting).\n3: disallow non-dtls clients (sv_port_tcp should be eg tls://[::]:27500 to also disallow unencrypted tcp connections).");
+cvar_t dtls_psk_hint		= CVARFD("dtls_psk_hint", "", CVAR_NOTFROMSERVER|CVAR_NOUNSAFEEXPAND, "For DTLS-PSK handshakes. This specifies the public server identity.");
+cvar_t dtls_psk_user		= CVARFD("dtls_psk_user", "", CVAR_NOTFROMSERVER|CVAR_NOUNSAFEEXPAND, "For DTLS-PSK handshakes. This specifies the username to use when the client+server's hints match.");
+cvar_t dtls_psk_key			= CVARFD("dtls_psk_key",  "", CVAR_NOTFROMSERVER|CVAR_NOUNSAFEEXPAND, "For DTLS-PSK handshakes. This specifies the hexadecimal key which must match between client+server. Will only be used when client+server's hint settings match.");
 #endif
 
 #ifdef HAVE_CLIENT
@@ -225,7 +239,7 @@ static void NET_TLS_Provider_Changed(struct cvar_s *var, char *oldvalue)
 			{
 				if (!found++)
 					Con_Printf("%s: \"%s\" not loaded, valid values are:", var->name, var->string);
-				Con_Printf(" ^[%s\\type\\%s %s^]", cryptolib[i]->drivername, var->name, cryptolib[i]->drivername);
+				Con_Printf(" ^[%s\\type\\%s %s%s^]", cryptolib[i]->drivername, var->name, cryptolib[i]->drivername, Cmd_LinkTag(cryptolib[i]->drivername, NULL));
 			}
 		if (!found)
 			Con_Printf("%s: no tls plugins loaded", var->name);
@@ -2918,6 +2932,10 @@ ftenet_connections_t *FTENET_CreateCollection(qboolean listen, void(*ReadPacket)
 	col = Z_Malloc(sizeof(*col));
 	col->islisten = listen;
 	col->ReadGamePacket = ReadPacket;
+#ifdef HAVE_SERVER
+	if (ReadPacket == SV_ReadPacket)
+		col->PauseReads = SV_PauseReads;	//FTESurf P2080 (sv_main.c)
+#endif
 	return col;
 }
 #if defined(HAVE_CLIENT) && defined(HAVE_SERVER)
@@ -3219,6 +3237,7 @@ struct dtlspeer_s
 	struct dtlspeer_s **link;
 };
 
+static void NET_DTLS_DisconnectPeer(ftenet_connections_t *col, struct dtlspeer_s *peer);
 static void NET_DTLS_Timeouts(ftenet_connections_t *col)
 {
 	struct dtlspeer_s *peer, **link;
@@ -3228,8 +3247,7 @@ static void NET_DTLS_Timeouts(ftenet_connections_t *col)
 	{
 		if (peer->timeout < realtime)
 		{
-			peer->funcs->DestroyContext(peer->dtlsstate);
-			*link = peer->next;
+			NET_DTLS_DisconnectPeer(col, peer);	//also updates the next one's link, and frees this one. *link is now the next one.
 			continue;
 		}
 
@@ -3436,6 +3454,7 @@ qboolean NET_DTLS_Decode(ftenet_connections_t *col)
 	struct dtlspeer_s *peer = FTENET_DTLS_FindPeer(col, &net_from);
 	if (peer)
 	{
+		netproto_t prot = peer->prot;	//the peer might be freed below.
 		peer->timeout = realtime+timeout.value;	//refresh the timeout if our peer is still alive.
 		switch(peer->funcs->Received(peer->dtlsstate, &net_message))
 		{
@@ -3453,10 +3472,9 @@ qboolean NET_DTLS_Decode(ftenet_connections_t *col)
 			break;
 		case NETERR_SENT:
 			//we decoded it properly
-			net_from.prot = peer->prot;
 			break;
 		}
-		net_from.prot = peer->prot;
+		net_from.prot = prot;
 		return true;
 	}
 	return false;
@@ -4166,7 +4184,9 @@ static void FTENET_Datagram_Polled(epollctx_t *ctx, unsigned int events)
 {
 	ftenet_generic_connection_t *con = NULL;
 	con = (ftenet_generic_connection_t *)((qbyte*)ctx - ((qbyte*)&con->epoll-(qbyte*)con));
-	while (con->GetPacket(con))
+	//FTESurf P2080: a paused server leaves the rest for its next read pass (NET_ReadPackets in SV_ReadPackets); this
+	//socket is edge-triggered, so that pass, not another event, picks them up
+	while (!(con->owner->PauseReads && con->owner->PauseReads()) && con->GetPacket(con))
 	{
 		net_from.connum = con->connum;
 		net_from_connection = con;
@@ -5179,6 +5199,8 @@ static struct dtlspeer_s *NET_KexLobby_Create(ftenet_connections_t *col, netadr_
 	struct dtlspeer_s *peer;
 	if (to->prot != NP_DGRAM || to->type==NA_LOOPBACK)	//FIXME: allow this to be layered over dtls...
 		return NULL;
+	if (!col->islisten && !CL_Q2EAllowed())	//FTESurf Patch 2089: the client makes no q2e peer unless the player turned q2e on
+		return NULL;
 	for (peer = col->dtls; peer; peer = peer->next)
 	{
 		if (NET_CompareAdr(&peer->addr, to))
@@ -5244,7 +5266,7 @@ qboolean NET_KexLobby_CheckInbound(ftenet_connections_t *col)
 	}
 #endif
 #ifdef HAVE_CLIENT
-	if (!col->islisten)
+	if (!col->islisten && CL_Q2EAllowed())	//FTESurf Patch 2089: with q2e off, the client reads these as any other packet and never switches to q2e
 	{
 		if (((buf[0]<<4)|(buf[1]>>4)) == net_message.cursize && (buf[1]&15)==0 && buf[2] == KEXLAN_NEWCONNECTION && net_message.cursize == 3+strlen(KEXLAN_SHAMELESSSELFPROMOMAGIC)+1)
 		if (!memcmp(buf+3, KEXLAN_SHAMELESSSELFPROMOMAGIC, strlen(KEXLAN_SHAMELESSSELFPROMOMAGIC)))
@@ -9367,26 +9389,32 @@ static ftenet_generic_connection_t *FTENET_WebRTC_EstablishConnection(ftenet_con
 }
 #endif
 
-qboolean NET_GetRates(ftenet_connections_t *collection, float *pi, float *po, float *bi, float *bo)
+//FTESurf Patch 1939: per-second rates from a bucket of at least a second. These multiplied by the
+//elapsed time, so a 2 s bucket (a load, a stalled frame) read 4x its real rate in cl_status/net_graph.
+static void NET_RollRates(ftenet_connections_t *collection)
 {
-	int ctime;
-	if (!collection)
-		return false;
-
-	ctime = Sys_Milliseconds();
+	unsigned int ctime = Sys_Milliseconds();
 	if ((ctime - collection->timemark) > 1000)
 	{
 		float secs = (ctime - collection->timemark) / 1000.0f;
-		collection->packetsinrate = collection->packetsin * secs;
-		collection->packetsoutrate = collection->packetsout * secs;
-		collection->bytesinrate = collection->bytesin * secs;
-		collection->bytesoutrate = collection->bytesout * secs;
+		collection->packetsinrate = collection->packetsin / secs;
+		collection->packetsoutrate = collection->packetsout / secs;
+		collection->bytesinrate = collection->bytesin / secs;
+		collection->bytesoutrate = collection->bytesout / secs;
 		collection->packetsin = 0;
 		collection->packetsout = 0;
 		collection->bytesin = 0;
 		collection->bytesout = 0;
 		collection->timemark = ctime;
 	}
+}
+
+qboolean NET_GetRates(ftenet_connections_t *collection, float *pi, float *po, float *bi, float *bo)
+{
+	if (!collection)
+		return false;
+
+	NET_RollRates(collection);
 
 	*pi = collection->packetsinrate;
 	*po = collection->packetsoutrate;
@@ -9399,7 +9427,6 @@ qboolean NET_GetRates(ftenet_connections_t *collection, float *pi, float *po, fl
 //for demo playback
 qboolean NET_UpdateRates(ftenet_connections_t *collection, qboolean inbound, size_t size)
 {
-	int ctime;
 	if (!collection)
 		return false;
 
@@ -9414,20 +9441,7 @@ qboolean NET_UpdateRates(ftenet_connections_t *collection, qboolean inbound, siz
 		cls.sockets->packetsout += 1;
 	}
 
-	ctime = Sys_Milliseconds();
-	if ((ctime - collection->timemark) > 1000)
-	{
-		float secs = (ctime - collection->timemark) / 1000.0f;
-		collection->packetsinrate = collection->packetsin * secs;
-		collection->packetsoutrate = collection->packetsout * secs;
-		collection->bytesinrate = collection->bytesin * secs;
-		collection->bytesoutrate = collection->bytesout * secs;
-		collection->packetsin = 0;
-		collection->packetsout = 0;
-		collection->bytesin = 0;
-		collection->bytesout = 0;
-		collection->timemark = ctime;
-	}
+	NET_RollRates(collection);
 	return true;
 }
 #endif
@@ -9435,8 +9449,8 @@ qboolean NET_UpdateRates(ftenet_connections_t *collection, qboolean inbound, siz
 void NET_ReadPackets (ftenet_connections_t *collection)
 {
 	struct ftenet_delayed_packet_s *p;
-	unsigned int ctime;
-	size_t c = 0;
+	size_t c = 0, k;
+	static size_t first;
 
 	if (!collection)
 		return;
@@ -9458,11 +9472,12 @@ void NET_ReadPackets (ftenet_connections_t *collection)
 		Z_Free(p);
 	}
 
-	for (c = 0; c < MAX_CONNECTIONS; c++)
+	for (k = 0; k < MAX_CONNECTIONS; k++)
 	{
+		c = (first + k) % MAX_CONNECTIONS;	//FTESurf P2080: rotate, so a pause does not always cut the same socket short
 		if (collection->conn[c])
 		{
-			while (collection->conn[c] && collection->conn[c]->GetPacket(collection->conn[c]))
+			while (collection->conn[c] && !(collection->PauseReads && collection->PauseReads()) && collection->conn[c]->GetPacket(collection->conn[c]))
 			{
 				if (net_fakeloss.value)
 				{
@@ -9482,21 +9497,9 @@ void NET_ReadPackets (ftenet_connections_t *collection)
 			}
 		}
 	}
+	first++;
 
-	ctime = Sys_Milliseconds();
-	if ((ctime - collection->timemark) > 1000)
-	{
-		float secs = (ctime - collection->timemark) / 1000.0f;
-		collection->packetsinrate = collection->packetsin * secs;
-		collection->packetsoutrate = collection->packetsout * secs;
-		collection->bytesinrate = collection->bytesin * secs;
-		collection->bytesoutrate = collection->bytesout * secs;
-		collection->packetsin = 0;
-		collection->packetsout = 0;
-		collection->bytesin = 0;
-		collection->bytesout = 0;
-		collection->timemark = ctime;
-	}
+	NET_RollRates(collection);
 
 #ifdef HAVE_DTLS
 	NET_DTLS_Timeouts(collection);
@@ -9652,6 +9655,11 @@ qboolean NET_EnsureRoute(ftenet_connections_t *collection, char *routename, cons
 		return false;
 #ifdef KEXLOBBY
 	case NP_KEXLAN:
+		if (collection && !collection->islisten && !CL_Q2EAllowed())
+		{	//FTESurf Patch 2089: no q2e route from the client unless the player turned q2e on (callers report it)
+			Con_DPrintf("%s: "CL_Q2E_OFF_TEXT"\n", routename?routename:"route");
+			return false;
+		}
 		adr->prot = NP_DGRAM;
 		if (NET_EnsureRoute(collection, routename, peerinfo, adrstring, adr, outgoing))
 		{
@@ -9753,6 +9761,8 @@ static enum addressscope_e NET_ClassifyAddressipv4(int ip, const char **outdesc)
 		scope = ASCOPE_LAN, desc = localtext("private");
 	else if ((ip&BigLong(0xffc00000)) == BigLong(0x64400000))	//100.64.x.x/10
 		scope = ASCOPE_LAN, desc = localtext("CGNAT");
+	else if ((ip&BigLong(0xe0000000)) == BigLong(0xe0000000))	//224.x.x.x/4 and up: multicast, reserved, broadcast
+		scope = ASCOPE_LINK, desc = localtext("multicast");
 	else if (ip == BigLong(0x00000000))	//0.0.0.0/32
 		scope = ASCOPE_HOST, desc = "any";
 
@@ -9773,7 +9783,7 @@ enum addressscope_e NET_ClassifyAddress(netadr_t *adr, const char **outdesc)
 	{
 		if ((*(int*)adr->address.ip6&BigLong(0xffc00000)) == BigLong(0xfe800000))	//fe80::/10
 			scope = ASCOPE_LINK, desc = localtext("link-local");
-		else if ((*(int*)adr->address.ip6&BigLong(0xfe000000)) == BigLong(0xfc00000))	//fc::/7
+		else if ((*(int*)adr->address.ip6&BigLong(0xfe000000)) == BigLong(0xfc000000))	//fc00::/7
 			scope = ASCOPE_LAN, desc = localtext("ULA/private");
 		else if (*(int*)adr->address.ip6 == BigLong(0x20010000)) //2001::/32
 			scope = ASCOPE_NET, desc = "toredo";
@@ -9783,6 +9793,10 @@ enum addressscope_e NET_ClassifyAddress(netadr_t *adr, const char **outdesc)
 			scope = ASCOPE_HOST, desc = "localhost";
 		else if (memcmp(adr->address.ip6, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16) == 0)	//::
 			scope = ASCOPE_HOST, desc = "any";
+		else if (adr->address.ip6[0] == 0xff)	//ff00::/8
+			scope = ASCOPE_LINK, desc = localtext("multicast");
+		else if (memcmp(adr->address.ip6, "\0\x64\xff\x9b\0\0\0\0\0\0\0\0", 12) == 0)	//64:ff9b::x.y.z.w
+			scope = NET_ClassifyAddressipv4(*(int*)(adr->address.ip6+12), &desc);
 		else if (memcmp(adr->address.ip6, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) == 0)	//::ffff:x.y.z.w
 		{
 			scope = NET_ClassifyAddressipv4(*(int*)(adr->address.ip6+12), &desc);
@@ -10183,6 +10197,10 @@ void IPX_CloseSocket (int socket)
 #endif
 #endif
 
+#if defined(SERVERONLY) && defined(__linux__)
+#include <sys/syscall.h>
+#endif
+double net_waketime;	//FTESurf Patch 2771: when the last wait for packets ended (0: this build does not say)
 #ifdef HAVE_EPOLL
 static qboolean stdin_ready;
 static qboolean stdin_epolling;
@@ -10208,8 +10226,28 @@ qboolean NET_Sleep(float seconds, qboolean stdinissocket)
 			epoll_ctl(epoll_fd, EPOLL_CTL_DEL, STDIN_FILENO, &event);
 	}
 
+	n = -1;
+#if defined(SERVERONLY) && defined(SYS_epoll_pwait2)
+	{	//FTESurf Patch 2771: whole milliseconds, cut short, woke a server up to 1 ms early to sleep again (Linux 5.11)
+		static qboolean nopwait2;
+		struct {long long sec, nsec;} ts;	//the kernel's 64-bit timespec on every ABI
+		seconds = bound(0, seconds, 4);
+		ts.sec = (long long)seconds;
+		ts.nsec = (long long)((seconds - ts.sec)*1000000000.0);
+		if (!nopwait2)
+		{
+			n = syscall(SYS_epoll_pwait2, epoll_fd, waitevents, countof(waitevents), &ts, NULL, 0);
+			if (n < 0 && (errno == ENOSYS || errno == EPERM))
+				nopwait2 = true;
+		}
+		waitms = nopwait2?bound(0, (int)(seconds*1000), 4*1000):-1;
+	}
+#else
 	waitms = bound(0, (int)(seconds*1000), 4*1000);
-	n = epoll_wait(epoll_fd, waitevents, countof(waitevents), waitms);
+#endif
+	if (waitms >= 0)
+		n = epoll_wait(epoll_fd, waitevents, countof(waitevents), waitms);
+	net_waketime = Sys_DoubleTime();
 	if (n < 0)
 	{
 		int err = errno;
@@ -10406,6 +10444,8 @@ void SVNET_AddPort_f(void)
 	char *s = Cmd_Argv(1);
 	char *conname = Cmd_Argv(2);
 
+	if (Cmd_IsInsecure())
+		return;
 	if (!*s && !*conname)
 	{
 		Con_Printf("Active Server ports:\n");
@@ -10540,6 +10580,9 @@ void NET_Init (void)
 #endif
 #if defined(HAVE_SERVER) && defined(KEXLOBBY)
 	Cvar_Register(&net_enable_kexlobby, "networking");
+#endif
+#if defined(HAVE_CLIENT) && defined(KEXLOBBY)
+	Cvar_Register(&cl_q2e_enable, "networking");
 #endif
 
 

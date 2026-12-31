@@ -26,6 +26,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #ifdef MULTITHREAD
 #include <limits.h>
 #include <pthread.h>
+#include <time.h>
 /* Thread creation calls */
 typedef void *(*pfunction_t)(void *);
 
@@ -133,6 +134,13 @@ void *Sys_CreateThread(char *name, int (*func)(void *), void *args, int priority
 }
 #endif
 
+/*FTESurf Patch 1746: never joined. The block is not freed: it holds the start arguments the new thread may not
+  have read yet (Sys_CreatedThread), and it is a few bytes per detached thread.*/
+void Sys_DetachThread(void *thread)
+{
+	pthread_detach(*(pthread_t *)thread);
+}
+
 void Sys_WaitOnThread(void *thread)
 {
 	int err;
@@ -201,15 +209,21 @@ void *Sys_CreateConditional(void)
 
 	if (!pthread_mutex_init(mutex, NULL))
 	{
-		if (!pthread_cond_init(cond, NULL))
+		pthread_condattr_t attr;
+		pthread_condattr_init(&attr);
+#ifndef __APPLE__
+		pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);	//FTESurf Patch 2741: Sys_ConditionWaitMs, whatever is done to the wall clock
+#endif
+		if (!pthread_cond_init(cond, &attr))
 		{
+			pthread_condattr_destroy(&attr);
 			condv->cond = cond;
 			condv->mutex = mutex;
 
 			return (void *)condv;
 		}
-		else
-			pthread_mutex_destroy(mutex);
+		pthread_condattr_destroy(&attr);
+		pthread_mutex_destroy(mutex);
 	}
 
 	free(cond);
@@ -231,6 +245,24 @@ qboolean Sys_UnlockConditional(void *condv)
 qboolean Sys_ConditionWait(void *condv)
 {
 	return !pthread_cond_wait(((condvar_t *)condv)->cond, ((condvar_t *)condv)->mutex);
+}
+
+qboolean Sys_ConditionWaitMs(void *condv, unsigned int ms)
+{
+	struct timespec t;
+#ifdef __APPLE__
+	clock_gettime(CLOCK_REALTIME, &t);
+#else
+	clock_gettime(CLOCK_MONOTONIC, &t);
+#endif
+	t.tv_sec += ms/1000;
+	t.tv_nsec += (ms%1000)*1000000;
+	if (t.tv_nsec >= 1000000000)
+	{
+		t.tv_nsec -= 1000000000;
+		t.tv_sec++;
+	}
+	return !pthread_cond_timedwait(((condvar_t *)condv)->cond, ((condvar_t *)condv)->mutex, &t);
 }
 
 qboolean Sys_ConditionSignal(void *condv)

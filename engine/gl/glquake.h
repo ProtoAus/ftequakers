@@ -235,6 +235,7 @@ typedef struct {
 	qboolean arb_framebuffer_srgb;
 //	qboolean arb_fragment_program;
 	qboolean arb_shader_objects;
+	qboolean arb_parallel_shader_compile;
 	qboolean arb_shadow;
 	qboolean arb_depth_texture;
 	qboolean ext_stencil_wrap;
@@ -391,6 +392,8 @@ void GLR_MarkQ2Lights (dlight_t *light, int bit, mnode_t *node);
 void GLQ3_LightGrid(model_t *mod, const vec3_t point, vec3_t res_diffuse, vec3_t res_ambient, vec3_t res_dir);
 qboolean R_LoadRTLights(void);
 qboolean R_ImportRTLights(const char *entlump, int importmode);
+void R_ImportSourceFillLights(const char *entlump);	//FTESurf Patch 2171
+extern cvar_t r_source_rtlights;
 
 //doom
 #ifdef MAP_DOOM
@@ -404,7 +407,8 @@ qboolean QDECL D3_LoadMap_CollisionMap(model_t *mod, void *buf, size_t bufsize);
 #ifdef GLQUAKE
 void R_BloomRegister(void);
 qboolean R_CanBloom(void);
-void R_BloomBlend (texid_t source, int x, int y, int w, int h);
+qboolean R_SourceBloom(void);
+shader_t *R_PrepareBloom(texid_t source);
 void R_BloomShutdown(void);
 #endif
 
@@ -420,7 +424,12 @@ void R_NetGraph (void);
 //pxrect.y is relative to the top.
 //gl requires viewports specified relative to the bottom.
 //so we need to do a little extra maths, which keeps confusing me, so one macro to ensure consistancy.
-#define GL_ViewportUpdate() qglViewport(r_refdef.pxrect.x, r_refdef.pxrect.maxheight-(r_refdef.pxrect.y+r_refdef.pxrect.height), r_refdef.pxrect.width, r_refdef.pxrect.height)
+//FTESurf Patch 208: this was the qglViewport call above, inline.  It is a real
+//function now because a render-target change must also re-resolve the portal
+//aperture scissor -- see GLBE_ViewportUpdate in gl_backend.c.  The maths is
+//unchanged and every existing call site is untouched.
+void GLBE_ViewportUpdate(void);
+#define GL_ViewportUpdate() GLBE_ViewportUpdate()
 
 #ifdef GL_STATIC
 //these are the functions that are valid in gles2.
@@ -694,6 +703,8 @@ extern void (APIENTRY *qglFramebufferTexture2DEXT)(GLenum target, GLenum attachm
 extern void (APIENTRY *qglFramebufferRenderbufferEXT)(GLenum target, GLenum attachmentPoint, GLenum textureTarget, GLuint textureId);
 extern GLenum (APIENTRY *qglCheckFramebufferStatusEXT)(GLenum target);
 extern void (APIENTRY *qglGetFramebufferAttachmentParameteriv)(GLenum  target,  GLenum  attachment,  GLenum  pname,  GLint * params);
+extern void (APIENTRY *qglBlitFramebufferEXT)(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter);	//FTESurf Patch 1237: may be NULL
+extern void (APIENTRY *qglRenderbufferStorageMultisampleEXT)(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height);	//FTESurf Patch 1260: may be NULL
 
 //glslang - arb_shader_objects
 extern FTEPFNGLCREATEPROGRAMPROC			qglCreateProgramObjectARB;
@@ -763,8 +774,25 @@ extern void (APIENTRY *qglEndQueryARB)(GLenum target);
 //extern void (APIENTRY *qglGetQueryivARB)(GLenum target, GLenum pname, GLint *params);
 //extern void (APIENTRY *qglGetQueryObjectivARB)(GLuint id, GLenum pname, GLint *params);
 extern void (APIENTRY *qglGetQueryObjectuivARB)(GLuint id, GLenum pname, GLuint *params);
+//FTESurf Patch 782: ARB_timer_query (core in GL 3.3), for r_budget's GPU half
+extern void (APIENTRY *qglQueryCounter)(GLuint id, GLenum target);
+extern void (APIENTRY *qglGetQueryObjectui64v)(GLuint id, GLenum pname, unsigned long long *params);
+extern void (APIENTRY *qglGetInteger64v)(GLenum pname, long long *data);	//FTESurf Patch 2197
+void GL_PipelineHud_Reset(void);	//FTESurf Patch 2197 (gl_screen.c)
+#ifndef GL_TIMESTAMP
+#define GL_TIMESTAMP 0x8E28
+#endif
+void GLBudget_FrameBegin(void);
+void GLBudget_FrameEnd(void);
+void GLBudget_Set(int cat);		//GPUB_*: from here on the GPU's work is this
+int GLBudget_Push(int cat);		//a whole pass or nested view; marks inside it are ignored
+void GLBudget_Pop(int prev);
+void GLBudget_Reset(void);		//the context went away with its queries
 
 extern void (APIENTRY *qglDrawBuffers)(GLsizei n, GLsizei *ids);	//gl2
+#ifndef GL_STATIC
+extern void (APIENTRY *qglBlendFuncSeparate)(GLenum srgb, GLenum drgb, GLenum sa, GLenum da);	//gl1.4, FTESurf Patch 871
+#endif
 
 extern GLenum (APIENTRY *qglGetGraphicsResetStatus) (void);
 
@@ -1092,6 +1120,10 @@ extern void (APIENTRY *qglDepthBoundsEXT) (GLclampd zmin, GLclampd zmax);
 
 extern void (APIENTRY *qglDrawRangeElements) (GLenum, GLuint, GLuint, GLsizei, GLenum, const GLvoid *);
 extern void (APIENTRY *qglMultiDrawElements) (GLenum mode, const GLsizei * count, GLenum type, const GLvoid * const * indices, GLsizei drawcount);
+extern void (APIENTRY *qglDrawElementsInstanced) (GLenum mode, GLsizei count, GLenum type, const GLvoid *indices, GLsizei instancecount);	//FTESurf Patch 831
+extern void (APIENTRY *qglTexBuffer) (GLenum target, GLenum internalformat, GLuint buffer);	//FTESurf Patch 831
+#define GL_TEXTURE_BUFFER_FTE			0x8C2A	//FTESurf Patch 831: GL_TEXTURE_BUFFER
+#define GL_MAX_TEXTURE_BUFFER_SIZE_FTE	0x8C2B
 extern void (APIENTRY *qglEnableClientState) (GLenum array);
 extern void (APIENTRY *qglVertexPointer) (GLint size, GLenum type, GLsizei stride, const GLvoid *pointer);
 

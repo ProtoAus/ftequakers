@@ -27,6 +27,7 @@ float IN_DetermineMouseRate(void);
 void IN_Shutdown (void);
 
 void IN_Commands (void);
+void IN_Commands_Editor(void);
 // oportunity for devices to stick commands on the script buffer
 
 void IN_Touch_BlockGestures(unsigned int devid);	//prevents any gestures from being generated from the same touch event.
@@ -53,6 +54,59 @@ void IN_JoystickAxisEvent(unsigned int devid, int axis, float value);
 void IN_Accelerometer(unsigned int devid, float x, float y, float z);
 void IN_Gyroscope(unsigned int devid, float pitch, float yaw, float roll);
 qboolean IN_SetHandPosition(const char *devname, vec3_t org, vec3_t ang, vec3_t vel, vec3_t avel);
+
+//FTESurf Patch 202: the raw input journal.  Drop is called from CL_ClearState, so a
+//map change or a disconnect throws the buffer away WITHOUT writing it -- the server
+//discards its half of the recording at the same moment, so a salvaged journal would
+//be an orphan.  Note is the gamecode's hook for marking save/load points.
+void IN_Journal_Drop(void);
+void IN_Journal_AbortClose(void);	/*main-only nonlocal unwind, before host_abort*/
+void IN_Journal_Note(const char *text);
+/*FTESurf Patch 311: called by every input entry point that is NOT a platform
+  backend -- the plugin input API and the in_journal_synth test command -- so the
+  journal is poisoned by the INJECTION rather than by one known caller.  See the
+  essay above the definition for what it does and does not cover.*/
+void IN_Journal_MarkSynth(const char *source);
+
+//FTESurf Patch 293: the per-frame view record.  ViewDelta is fed by IN_MoveMouse
+//once per pointer; View is called ONCE per seat-0 accumulate frame, from
+//CL_AccumlateInput immediately after CL_ClampPitch, because that is the first
+//moment the angle those counts produced actually exists.
+void IN_Journal_ViewDelta(float dx, float dy, int flags);
+void IN_Journal_ViewRaw(float dx, float dy);	/*Patch 312: the counts as the RING delivered them, before in_xflip and every other transform -- the other end of the window a delta-mutating hook occupies*/
+void IN_Journal_ViewKeyboard(float dpitch, float dyaw, double ft, unsigned keys, float rot, double end, qboolean endsys);	/*Patch 305: the non-mouse angle change, so the P293 identity closes on a keyboard turn*/
+/*Patch 2390: the 'kt' keys field -- per slot the button's state bits as CL_KeyState read them (1 held, 2 pressed,
+  4 released this frame; 0 where CL_AdjustAngles did not read it), slot*3 up, then flags -- and the 'kb' held mask
+  (bit = slot, then KTURN_HELD_KLOOK/SPEED/STRAFE).*/
+#define KTURN_SLOT_LEFT		0
+#define KTURN_SLOT_RIGHT	1
+#define KTURN_SLOT_LEFT2	2
+#define KTURN_SLOT_RIGHT2	3
+#define KTURN_SLOT_LOOKUP	4
+#define KTURN_SLOT_LOOKDOWN	5
+#define KTURN_SLOT_FORWARD	6	/*read only under +klook*/
+#define KTURN_SLOT_BACK		7
+#define KTURN_SPEED			(1u<<24)	/*+speed held: cl_anglespeedkey applied*/
+#define KTURN_STRAFE		(1u<<25)	/*+strafe held: no keyboard yaw*/
+#define KTURN_KLOOK			(1u<<26)	/*+klook held: +forward/+back turn the pitch*/
+#define KTURN_GROUND		(1u<<27)	/*Patch 2803: +left/+right turned at cl_yawspeed_ground*/
+#define KTURN_HELD_KLOOK	(1u<<8)
+#define KTURN_HELD_SPEED	(1u<<9)
+#define KTURN_HELD_STRAFE	(1u<<10)
+void IN_Journal_TurnButtons(unsigned held, int key);
+unsigned CL_TurnButtonsHeld(void);
+void IN_Journal_View(const float *viewangles);
+void IN_Journal_AngleBegin(const float *angles);
+void IN_Journal_AngleEnd(const float *angles);
+void IN_Journal_AngleOperation(const char *nonce, const char *op, const char *basis,
+	const char *fmt, const char *hex, const char *disposition, const float *before, const float *after,
+	const char *packet);	// P1865: a delta's incoming packet sequence (NULL for ABS: the v1 line is unchanged)
+void IN_Journal_TickSlots(unsigned int frame, int seq, int n, float slotms, double framems, double fmsum, float lag,
+	int aimed, const float *from, const float *to);	// Patch 2280: the 'tk' record (cl_input.c CL_TickJournal)
+void IN_Journal_TickState(qboolean active, int seq, unsigned int frame);	// Patch 2280: the 'tkon' record
+qboolean IN_Journal_TickShut(void);	// Patch 2280: no per-tick commands while true
+qboolean IN_Journal_TickStatePending(qboolean active);
+
 
 //system-specific functions
 void INS_Move (void);

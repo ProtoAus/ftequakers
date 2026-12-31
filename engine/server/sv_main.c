@@ -26,6 +26,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #endif
 #include <sys/types.h>
 #ifndef CLIENTONLY
+#include "sv_held_session.h"
 #define Q2EDICT_NUM(i) (q2edict_t*)((char *)ge->edicts+(i)*ge->edict_size)
 
 #define INVIS_CHAR1 12
@@ -58,10 +59,22 @@ cvar_t	sv_mintic					= CVARD("sv_mintic","0.013", "The minimum interval between 
 cvar_t	sv_mintic					= CVARD("sv_mintic","0", "The minimum interval between running physics frames.");	//client builds can think as often as they want.
 #endif
 cvar_t	sv_maxtic					= CVARD("sv_maxtic","0.1", "The maximum interval between running physics frames. If the value is too low, multiple physics interations might be run at a time (based upon sv_limittics). Set to 0 for fixed-interval ticks, which may be required if ODE is used.");//never run a tick slower than this
+#ifdef SERVERONLY
+static cvar_t	sv_idletic			= CVARD("sv_idletic","0.1", "Server setting: seconds between ticks once nobody has been connected for a minute. 0 keeps the full rate.");	//FTESurf Patch 2773
+#endif
 cvar_t	sv_limittics				= CVARD("sv_limittics","3", "The maximum number of ticks that may be run within a frame, to allow the server to catch up if it stalled or if sv_maxtic is too low.");//
 
 cvar_t	sv_nailhack					= CVARD("sv_nailhack","1", "If set to 1, disables the nail entity networking optimisation. This hack was popularised by qizmo which recommends it for better compression. Also allows clients to interplate nail positions and add trails.");
+//nettest Patch 155: its OWN cvar rather than riding on `developer`, and that is
+//not a style preference.  cfg/default.cfg sets developer 0 and execs during
+//init - after every +set on the command line - so a developer-gated diagnostic
+//is invisible to the headless harnesses, which is exactly where this one has to
+//be readable.  Two runs were spent concluding the feature was broken when it was
+//only the print that was off.
+cvar_t	sv_debug_animrate			= CVARD("sv_debug_animrate","0", "Report entities whose networked animation playback rate (.animrate) is not 1. Throttled to one line per second.");
+extern cvar_t sv_snapcheck;	//sv_ents.c, FTESurf Patch 2831
 cvar_t	sv_nopvs					= CVARD("sv_nopvs", "0", "Set to 1 to ignore pvs on the server. This can make wallhacks more dangerous, so should only be used for debugging.");
+cvar_t	sv_portalpvs				= CVARD("sv_portalpvs", "1", "Server setting: also send what is seen through open portals. 0 off (things seen through doors may be missing), 1 on.");
 cvar_t	fraglog_public				= CVARD("fraglog_public", "1", "Enables support for connectionless fraglog requests");
 cvar_t	fraglog_details				= CVARD("fraglog_details", "1", "Bitmask\n1: killer+killee names.\n2: killer+killee teams\n4:timestamp.\n8:killer weapon\n16:killer+killee guid.\nFor compatibility, use 1(vanilla) or 7(mvdsv).");
 
@@ -71,7 +84,7 @@ cvar_t	sv_rconlim					= CVARFD("sv_rconlim", "4", CVAR_ARCHIVE, "Blocks repeated
 cvar_t	sv_crypt_rcon				= CVARFD("sv_crypt_rcon", "", CVAR_ARCHIVE, "Controls whether the rcon password must be hashed or not. Hashed passwords also partially prevent replay attacks, but does NOT prevent malicious actors from reading the commands/results.\n0: completely insecure. ONLY allows plain-text passwords. Do not use.\n1: Mandatory hashing (recommended).\nEmpty: Allow either, whether the password is secure or not is purely the client's responsibility/fault. Only use this for comptibility with old clients.");
 cvar_t	sv_crypt_rcon_clockskew		= CVARFD("sv_timestamplen", "60", CVAR_ARCHIVE, "Limits clock skew to reduce (delayed) replay attacks");
 #ifdef SERVERONLY
-cvar_t	rcon_password				= CVARF("rcon_password", "", CVAR_NOUNSAFEEXPAND);	// password for remote server commands
+cvar_t	rcon_password				= CVARF("rcon_password", "", CVAR_NOUNSAFEEXPAND|CVAR_NOTFROMSERVER);	//FTESurf P1598	// password for remote server commands
 cvar_t	password					= CVARF("password", "", CVAR_NOUNSAFEEXPAND);	// password for entering the game
 #else
 extern cvar_t	rcon_password;
@@ -141,7 +154,23 @@ cvar_t sv_reportheartbeats	= CVARD("sv_reportheartbeats", "2", "Print a notice e
 cvar_t sv_heartbeat_interval = CVARD("sv_heartbeat_interval", "110", "Interval between heartbeats. Low values are abusive, high values may cause NAT/ghost issues.");
 cvar_t sv_heartbeat_checks	= CVARD("sv_heartbeat_checks", "1", "Report when sv_public 1 fails due to PROBABLE router/NAT issues.");
 cvar_t sv_highchars			= CVAR("sv_highchars", "1");
-cvar_t sv_maxrate			= CVARCD("sv_maxrate", "50000", CvarPostfixKMG, "This controls the maximum number of bytes any indivual player may receive (when not downloading). The individual user's rate will also be controlled by the user's rate cvar.");
+/*FTESurf Patch 418: the ceiling on one client-driven upload.  The run evidence
+  this exists for is a few hundred KB; the cap is generous so a long run's
+  sidecar is never silently truncated, and finite because twelve lobbies sharing
+  one data directory must not be fillable by a client that keeps sending.  0
+  removes the limit, which is an operator's decision and not a default.*/
+/*THE DEFAULT IS A PLAIN NUMBER AND NOT "8m", which is what it said first and is
+  a trap: CvarPostfixKMG converts a postfix when the cvar is SET, and a default
+  registered with one is never set -- so the cap read 8 BYTES and every upload
+  was dropped on its second chunk.  Measured, not reasoned about: "upload from 1
+  exceeded 8 bytes -- dropped".  The callback stays, so an operator can still
+  write 16m.*/
+cvar_t sv_uploadmax			= CVARCD("sv_uploadmax", "8000000", CvarPostfixKMG, "Maximum size of a single client upload -- run evidence, or a snap. 0 for no limit.");
+cvar_t sv_recupload_https	= CVARD("sv_recupload_https", "0", "1: clients that can send run views to the World of Surf HTTPS collector (play.proto.bar) are asked to send them there instead of to this server. For the official lobbies only: the collector keeps only runs whose receipts it can read.");	//FTESurf Patch 1704
+/* P1935: allow a near-MTU gameplay snapshot each tick even on 100 Hz maps.
+ * Keep the cap finite per client; a higher cap does not generate extra traffic. */
+cvar_t sv_maxrate			= CVARCD("sv_maxrate", "200000", CvarPostfixKMG, "Server-to-client gameplay budget in bytes/sec per player. A lower client rate wins. 0 disables this cap. File downloads have a separate limit.");
+cvar_t sv_phasebin			= CVARD("sv_phasebin", "1", "1: send the Source prediction phase (stat 179) as a binary svcfte_sourcephase to clients that advertise *phasebin, about half the bytes of the text form, same values. 0: always the text stat.");	//FTESurf Patch 1942
 cvar_t sv_maxdrate			= CVARAFCD("sv_maxdrate", "500000",
 									"sv_maxdownloadrate", 0, CvarPostfixKMG, "This cvar controls the maximum number of bytes sent to each player per second while that player is downloading.\nIf this cvar is set to 0, there will be NO CAP for download rates (if the user's drate is empty/0 too, then expect really fast+abusive downloads that could potentially be considered denial of service attacks)");
 cvar_t sv_minping			= CVARFD("sv_minping", "", CVAR_SERVERINFO, "Simulate fake lag for any players with a ping under the value specified here. Value is in milliseconds.");
@@ -163,7 +192,7 @@ cvar_t sv_master				= CVAR("sv_master", "0");
 cvar_t	sv_reliable_sound		= CVARFD("sv_reliable_sound", "0",  0, "Causes all sounds to be sent reliably, so they will not be missed due to packetloss. However, this will cause them to be delayed somewhat, and slightly bursty. This can be overriden using the 'rsnd' userinfo setting (either forced on or forced off). Note: this does not affect sounds attached to particle effects.");
 cvar_t	sv_gamespeed		= CVARAF("sv_gamespeed", "1", "slowmo", 0);
 cvar_t	sv_csqcdebug		= CVARD("sv_csqcdebug", "0", "Inject packet size information for data directed to csqc.");
-cvar_t	sv_csqc_progname	= CVARAF("sv_csqc_progname", "csprogs.dat", /*dp*/"csqc_progname", 0);
+cvar_t	sv_csqc_progname	= CVARAF("sv_csqc_progname", "csprogs.dat", /*dp*/"csqc_progname", CVAR_NOTFROMSERVER);	//P1090: names the CSQC a hosted game serves (tasrev_sign trusts it)
 cvar_t pausable				= CVAR("pausable", "");
 cvar_t sv_banproxies		= CVARD("sv_banproxies", "0", "If enabled, anyone connecting via known proxy software will be refused entry. This should aid with blocking aimbots, but is only reliable for certain public proxies.");
 cvar_t	sv_specprint		= CVARD("sv_specprint", "3",	"Bitfield that controls which player events spectators see when tracking that player.\n&1: spectators will see centerprints.\n&2: spectators will see sprints (pickup messages etc).\n&4: spectators will receive console commands, this is potentially risky.\nIndividual spectators can use 'setinfo sp foo' to limit this setting.");
@@ -388,6 +417,7 @@ void VARGS SV_Error (const char *error, ...)
 		SV_UnspawnServer();
 		CL_Disconnect(string);
 		inerror=false;
+		IN_Journal_AbortClose();
 		longjmp (host_abort, 1);
 	}
 #endif
@@ -494,6 +524,7 @@ void SV_DropClient (client_t *drop)
 	sizebuf_t termmsg;
 	char termbuf[64];
 
+	SV_HeldSessionDropClient(drop);
 	/*drop the first in the chain first*/
 	if (drop->controller && drop->controller != drop)
 	{
@@ -633,12 +664,18 @@ void SV_DropClient (client_t *drop)
 		VFS_CLOSE (drop->download);
 		drop->download = NULL;
 	}
-	if (drop->upload)
+	if (drop->upload || *drop->uploadfn)
 	{
-		VFS_CLOSE (drop->upload);
-		drop->upload = NULL;
+		/*
+		  FTESurf Patch 418: AND THE PART FILE GOES WITH IT.  An interrupted
+		  upload leaves bytes that are not the file the client signed a digest
+		  for, and a truncated `.view` sitting beside a recording is worse than
+		  no `.view` at all: the checker reports "does not match the committed
+		  digest", which is the shape of an accusation, about a player whose
+		  connection dropped.  Incomplete evidence is not evidence.
+		*/
+		SV_UploadCancel(drop);
 	}
-	*drop->uploadfn = 0;
 
 #ifdef HAVE_CLIENT
 	if (drop->netchan.remote_address.type == NA_LOOPBACK)
@@ -693,6 +730,8 @@ void SV_DropClient (client_t *drop)
 	if (drop->sentents.entities)
 	{
 		Z_Free(drop->sentents.entities);
+		Z_Free(drop->sentserial);
+		drop->sentserial = NULL;
 		memset(&drop->sentents.entities, 0, sizeof(drop->sentents.entities));
 	}
 
@@ -1194,6 +1233,112 @@ char *SV_PlayerPublicAddress(client_t *cl)
 	return va("prot %s %s", prot, ver);	//something so they can't confuse ip parsing so easily nor pass them off as some other protocol.
 }
 
+/*FTESurf P1998: lines the server prints or logs about packets from outside senders (failed rcon, refused connects,
+  connectionless oddities) are limited per source address and in total, and the sender's text in them is cut short. Any
+  address can be forged for these, so only the total bounds what reaches the console, the service log or rcon.log.
+  Lines held back are counted and the count is printed with the next line let through.*/
+static cvar_t sv_logoutside_rate = CVARD("sv_logoutside_rate", "1", "FTESurf P1998: lines a second about outside senders (failed rcon, refused connects...), all together; the rest are counted, not printed. 0: no limit.");
+static cvar_t sv_logoutside_burst = CVARD("sv_logoutside_burst", "30", "FTESurf P1998: ...this many at once.");
+static cvar_t sv_logoutside_srcrate = CVARD("sv_logoutside_srcrate", "0.1", "FTESurf P1998: ...lines a second for one source address. 0: no limit per address.");
+static cvar_t sv_logoutside_srcburst = CVARD("sv_logoutside_srcburst", "5", "FTESurf P1998: ...this many at once for one source address.");
+static struct
+{
+	double tokens, time;
+	unsigned int held;
+	qboolean open;
+	struct
+	{
+		netadr_t adr;
+		double tokens, time;
+		qboolean used;
+	} src[64];
+} sv_logoutside;
+static double SV_LogBucketRefill(double tokens, double *time, double now, double rate, double burst)
+{
+	double dt = now - *time;
+	if (!(dt >= 0))
+		dt = 0;
+	*time = now;
+	tokens += dt * rate;
+	return (tokens > burst) ? burst : tokens;
+}
+qboolean SV_LogOutsideAllowed(netadr_t *from)
+{
+	double now = Sys_DoubleTime();
+	double rate = sv_logoutside_rate.value, burst = max(1, sv_logoutside_burst.value);
+	double srate = sv_logoutside_srcrate.value, sburst = max(1, sv_logoutside_srcburst.value);
+	size_t i, slot = 0;
+
+	if (!sv_logoutside.open)
+	{
+		sv_logoutside.open = true;
+		sv_logoutside.time = now;
+		sv_logoutside.tokens = burst;
+	}
+	if (rate > 0)
+	{
+		sv_logoutside.tokens = SV_LogBucketRefill(sv_logoutside.tokens, &sv_logoutside.time, now, rate, burst);
+		if (sv_logoutside.tokens < 1)
+		{
+			sv_logoutside.held++;
+			return false;
+		}
+	}
+	if (from && srate > 0)
+	{	//find the sender's entry, else take the least recently used one
+		for (i = 0; i < countof(sv_logoutside.src); i++)
+		{
+			if (sv_logoutside.src[i].used && NET_CompareBaseAdr(&sv_logoutside.src[i].adr, from))
+				break;
+			if (!sv_logoutside.src[i].used || sv_logoutside.src[i].time < sv_logoutside.src[slot].time)
+				slot = i;
+		}
+		if (i == countof(sv_logoutside.src))
+		{
+			i = slot;
+			sv_logoutside.src[i].used = true;
+			sv_logoutside.src[i].adr = *from;
+			sv_logoutside.src[i].time = now;
+			sv_logoutside.src[i].tokens = sburst;
+		}
+		sv_logoutside.src[i].tokens = SV_LogBucketRefill(sv_logoutside.src[i].tokens, &sv_logoutside.src[i].time, now, srate, sburst);
+		if (sv_logoutside.src[i].tokens < 1)
+		{
+			sv_logoutside.held++;
+			return false;
+		}
+		sv_logoutside.src[i].tokens -= 1;
+	}
+	if (rate > 0)
+		sv_logoutside.tokens -= 1;
+	if (sv_logoutside.held)
+	{
+		Con_Printf("(%u lines about outside senders not shown)\n", sv_logoutside.held);
+		sv_logoutside.held = 0;
+	}
+	return true;
+}
+//the sender's text for a log line: at most outsize-4 characters, control characters as '?', "..." when cut
+const char *SV_OutsideText(const char *in, char *out, size_t outsize)
+{
+	size_t i;
+	for (i = 0; in[i] && i+4 < outsize; i++)
+		out[i] = ((unsigned char)in[i] < ' ' || in[i] == 127) ? '?' : in[i];
+	if (in[i] && outsize >= 4)
+	{
+		memcpy(out+i, "...", 3);
+		i += 3;
+	}
+	out[i] = 0;
+	return out;
+}
+//whether Con_DPrintf/Con_DLPrintf(1) would print or log anything (the lobbies run developer 1)
+qboolean SV_DevPrints(void)
+{
+	extern cvar_t log_developer;
+	return developer.ival || log_developer.ival;
+}
+
 /*
 ================
 SVC_Status
@@ -1338,6 +1483,7 @@ const char *SV_GetProtocolVersionString(void)
 void SV_GeneratePublicServerinfo(char *info, const char *endinfo)
 {
 	char *resp = info;
+	size_t needed;
 	const char *ignorekeys[] = {
 		"maxclients", "map", "*gamedir", "*z_ext",	//this is a DP protocol query, so some QW fields are not needed
 		"gamename", "modname", "protocol", "clients", "sv_maxclients", "mapname", "qcstatus", "challenge", NULL};	//and we need to add some
@@ -1349,6 +1495,8 @@ void SV_GeneratePublicServerinfo(char *info, const char *endinfo)
 	int i;
 	client_t *cl;
 	int numclients = 0;
+	if (info >= endinfo)
+		return;	//no room for even a null
 	for (i=0 ; i<svs.allocated_client_slots ; i++)
 	{
 		cl = &svs.clients[i];
@@ -1372,16 +1520,22 @@ void SV_GeneratePublicServerinfo(char *info, const char *endinfo)
 	*resp = 0;
 	Info_SetValueForKey(resp, "gamename", protocolname, endinfo - resp);//distinguishes it from other types of games
 	Info_SetValueForKey(resp, "protocol", SV_GetProtocolVersionString(), endinfo - resp);
-	Info_SetValueForKey(resp, "modname", FS_GetGamedir(true), endinfo - resp);
+	Info_SetValueForKey(resp, "modname", FS_GamedirWireName(FS_GetGamedir(true)), endinfo - resp);	//FTESurf P1593
 	Info_SetValueForKey(resp, "clients", va("%d", numclients), endinfo - resp);
 	Info_SetValueForKey(resp, "sv_maxclients", maxclients.string, endinfo - resp);
 	Info_SetValueForKey(resp, "mapname", InfoBuf_ValueForKey(&svs.info, "map"), endinfo - resp);
 	resp += strlen(resp);
 	//now include the full/regular serverinfo
-	resp += InfoBuf_ToString(&svs.info, resp, endinfo - resp, prioritykeys, ignorekeys, NULL, NULL, NULL);
+	needed = InfoBuf_ToString(&svs.info, resp, endinfo - resp, prioritykeys, ignorekeys, NULL, NULL, NULL);
+	if (needed > (size_t)(endinfo - resp) - 1)
+		needed = endinfo - resp - 1;	//it returns what it needed, even if there wasn't room: keep the last byte for our null
+	resp += needed;
 	*resp = 0;
 	//and any possibly-long qc status string
-	if (*gamestatus)
+	needed = strlen("\\qcstatus\\")+strlen(gamestatus);
+	if (needed > 1023)
+		needed = 1023;	//Info_SetValueForKey's own limit
+	if (*gamestatus && needed < (size_t)(endinfo - resp))	//it would print a warning for every request otherwise
 		Info_SetValueForKey(resp, "qcstatus", gamestatus, endinfo - resp);
 	resp += strlen(resp);
 	*resp++ = 0;
@@ -2190,6 +2344,20 @@ void SV_ClientProtocolExtensionsChanged(client_t *client)
 	client->ezprotocolextensions1  &= Net_PextMask(PROTOCOL_VERSION_EZQUAKE1, ISNQCLIENT(client)) & EZPEXT1_SERVERADVERTISE;
 	client->zquake_extensions &= SERVER_SUPPORTED_Z_EXTENSIONS;
 
+	//nettest Patch 125b: say out loud whether the optional protocol features this
+	//mod depends on actually survived negotiation.  Patch 125 shipped a complete,
+	//correct bone-controller path that transmitted nothing for weeks, because the
+	//bit was never added to Net_PextMask - and the failure was completely silent
+	//on both sides.  A negotiated capability that nobody prints is a capability
+	//nobody can debug: "the head does not turn" looks identical whether the QC
+	//never set the value, the delta never flagged it, or the extension was simply
+	//never agreed.  One line under `developer 1` collapses all three.
+	Con_DPrintf("client %s: pext2=%#x bonecontrols=%s deltas=%s\n",
+				(client->name && client->name[0])?client->name:"(connecting)",	//the MVD recorder has no name
+				client->fteprotocolextensions2,
+				(client->fteprotocolextensions2 & PEXT2_BONECONTROLS)?"YES":"no",
+				(client->fteprotocolextensions2 & PEXT2_REPLACEMENTDELTAS)?"YES":"no");
+
 	//older versions of fte didn't understand any interactions between ez's limited float support and replacement deltas. so only activate both when vrinputs is also supported.
 	if ((client->ezprotocolextensions1 & EZPEXT1_FLOATENTCOORDS) && (client->fteprotocolextensions2 & PEXT2_REPLACEMENTDELTAS) && !(client->fteprotocolextensions2 & PEXT2_VRINPUTS))
 		client->ezprotocolextensions1 &= ~EZPEXT1_FLOATENTCOORDS;
@@ -2454,6 +2622,13 @@ client_t *SV_AddSplit(client_t *controller, char *info, int id)
 //		return NULL;	//protocol limit on stats.
 	if (curclients >= MAX_SPLITS)
 		return NULL;
+	// A split group shares one prediction list, so cannot have two different
+	// solid lifts in the same place. This applies to local dynamic seats too.
+	if (atoi(InfoBuf_ValueForKey(&svs.info, "fs_puzzles")))
+	{
+		SV_ClientPrintf(controller, PRINT_HIGH, "Private puzzle rooms require separate game connections.\n");
+		return NULL;
+	}
 	//only allow splitscreen if its explicitly allowed. unless its the local client in which case its always allowed.
 	//wouldn't it be awesome if we could always allow it for spectators? the join command makes that awkward, though I suppose we could just drop the extras in that case.
 	if (!sv_allow_splitscreen.ival && controller->netchan.remote_address.type != NA_LOOPBACK)
@@ -2616,9 +2791,12 @@ client_t *SV_AddSplit(client_t *controller, char *info, int id)
 
 	InfoBuf_FromString(&cl->userinfo, info, false);
 	InfoBuf_RemoveKey (&cl->userinfo, "spectator");
+	InfoBuf_RemoveKey (&cl->userinfo, "password");	//FTESurf P2002
 	//this is a hint rather than a game breaker should it fail.
 	if (cl->spectator)
 		InfoBuf_SetValueForStarKey (&cl->userinfo, "*spectator", va("%i", cl->spectator));
+	else
+		InfoBuf_RemoveKey (&cl->userinfo, "*spectator");	//FTESurf P2002: never the seat's own text
 	cl->state = controller->state;
 	cl->connection_started = realtime;
 
@@ -2638,6 +2816,59 @@ client_t *SV_AddSplit(client_t *controller, char *info, int id)
 	if (cl->state >= cs_spawned)
 		SV_Begin_Core(cl);
 	return cl;
+}
+
+/*FTESurf P2080: at most sv_connect_peraddress new connections from one address within sv_connect_peraddress_secs. Each
+  one starts a fresh QC cost account and a slot setup. Counted here, after the
+  challenge round trip, so a forged source address cannot use up someone else's.*/
+static cvar_t sv_connect_peraddress = CVARD("sv_connect_peraddress", "6", "Server setting: most new connections one address may make in the time below (max 8). 0 no limit.");
+static cvar_t sv_connect_peraddress_secs = CVARD("sv_connect_peraddress_secs", "10", "Server setting: the time window in seconds for the per-address connection limit.");
+//the same address, or the same IPv6 /64 (one subscriber's block). A hybrid socket gives IPv4 players ::ffff:a.b.c.d,
+//whose first 64 bits are all zero: those are compared whole.
+static qboolean SV_SameConnectSource(netadr_t *a, netadr_t *b)
+{
+#ifdef HAVE_IPV6
+	static const qbyte v4mapped[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+	if (a->type == NA_IPV6 && b->type == NA_IPV6 && memcmp(a->address.ip6, v4mapped, 12) && memcmp(b->address.ip6, v4mapped, 12))
+		return !memcmp(a->address.ip6, b->address.ip6, 8);
+#endif
+	return NET_CompareBaseAdr(a, b);
+}
+static qboolean SV_ConnectRateOK(netadr_t *adr)
+{
+	static struct
+	{
+		netadr_t adr;
+		double t[8];
+		unsigned int n;
+	} tab[64];
+	static unsigned int next;
+	int lim = bound(0, sv_connect_peraddress.ival, 8), i, k, e = -1;
+	double win = sv_connect_peraddress_secs.value;
+
+	if (lim <= 0 || !(win > 0))
+		return true;
+	for (i = 0; i < countof(tab); i++)
+		if (tab[i].n && SV_SameConnectSource(&tab[i].adr, adr))
+		{
+			e = i;
+			break;
+		}
+	if (e < 0)
+	{	//round robin: an address needs a full challenge round trip to get here
+		e = next++ % countof(tab);
+		tab[e].adr = *adr;
+		tab[e].n = 0;
+	}
+	for (i = 0, k = 0; i < countof(tab[e].t) && i < (int)tab[e].n; i++)
+		if (realtime - tab[e].t[i] < win)
+			k++;
+	if (k >= lim)
+		return false;
+	tab[e].t[tab[e].n++ % countof(tab[e].t)] = realtime;
+	if (tab[e].n >= 2*countof(tab[e].t))
+		tab[e].n -= countof(tab[e].t);	//keep it nonzero and the ring index the same
+	return true;
 }
 
 void SV_DoDirectConnect(svconnectinfo_t *fte_restrict info)
@@ -2667,6 +2898,13 @@ void SV_DoDirectConnect(svconnectinfo_t *fte_restrict info)
 	char adrbuf[MAX_ADR_SIZE];
 
 	net_from = info->adr; //SV_AcceptMessage+SV_RejectMessage are lame.
+
+	if (!NET_IsLoopBackAddress(&info->adr) && !SV_ConnectRateOK(&info->adr))	//FTESurf P2080
+	{
+		Con_DPrintf ("%s:connect refused: too many from this address\n", NET_AdrToString (adrbuf, sizeof(adrbuf), &info->adr));
+		SV_RejectMessage (info->protocol, "Too many connections from your address. Wait a few seconds and try again.\n");
+		return;
+	}
 
 
 	// check for password or spectator_password
@@ -2864,7 +3102,7 @@ void SV_DoDirectConnect(svconnectinfo_t *fte_restrict info)
 	SV_FixupName(name, temp.namebuf, sizeof(temp.namebuf));
 	name = temp.namebuf;
 
-	deleetstring(basic, name);
+	deleetstring(basic, sizeof(basic), name);
 	if (!*basic || strstr(basic, "console"))
 		name = "unnamed";	//have fun dudes.
 
@@ -2939,7 +3177,8 @@ void SV_DoDirectConnect(svconnectinfo_t *fte_restrict info)
 			else
 			{
 				SV_RejectMessage (info->protocol, "Direct connections are not permitted.\n");
-				Con_TPrintf ("* rejected direct connection\n");
+				if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+					Con_TPrintf ("* rejected direct connection\n");
 				return;
 			}
 		}
@@ -3049,7 +3288,7 @@ void SV_DoDirectConnect(svconnectinfo_t *fte_restrict info)
 	case GT_LUA:
 #endif
 	case GT_PROGS:
-		if (info->protocol == SCP_QUAKE2)
+		if (info->protocol == SCP_QUAKE2 || info->protocol == SCP_QUAKE2EX)
 		{
 			SV_RejectMessage(info->protocol, "This is a %s server.", fs_manifest->formalname);
 			Con_DPrintf ("* Rejected q2 client.\n");
@@ -3124,6 +3363,18 @@ void SV_DoDirectConnect(svconnectinfo_t *fte_restrict info)
 	newcl->userinfo.ChangeCB = svs.info.ChangeCB;
 	newcl->userinfo.ChangeCTX = &newcl->userinfo;
 	InfoBuf_FromString(&newcl->userinfo, info->seat[0].info, false);
+	if (svprogfuncs)
+	{	//FTESurf P2002: the removals above work on the connect text, where a key can be repeated or encoded. On the
+		//decoded info: no password is kept, and *spectator is only ever the server's own decision.
+		InfoBuf_RemoveKey(&newcl->userinfo, "password");
+		if (spectator)
+		{
+			InfoBuf_RemoveKey(&newcl->userinfo, "spectator");
+			InfoBuf_SetStarKey(&newcl->userinfo, "*spectator", "1");
+		}
+		else
+			InfoBuf_RemoveKey(&newcl->userinfo, "*spectator");
+	}
 
 	newcl->challenge = info->challenge;
 	newcl->zquake_extensions = atoi(InfoBuf_ValueForKey(&newcl->userinfo, "*z_ext"));
@@ -3141,6 +3392,11 @@ void SV_DoDirectConnect(svconnectinfo_t *fte_restrict info)
 		ncflags |= NCF_STUNAWARE;
 	Netchan_Setup (ncflags, &newcl->netchan, &info->adr, info->qport,
 					info->mtu?info->mtu:atoi(Info_ValueForKey (info->seat[0].info, "mtu")));
+	/*FTESurf Patch 2786: packets start at the size every path carries and the netchan's own probes grow them from there, a
+	  round trip each. Started at the size the client asked for, a path that silently drops those (some tunnels) lost the
+	  same reliable message six times before the netchan gave that size up.*/
+	if (newcl->netchan.flags & NCF_FRAGABLE)
+		newcl->netchan.mtu_cur = min(newcl->netchan.mtu_cur, newcl->netchan.mtu_min);
 
 #ifdef HUFFNETWORK
 	if (info->huffcrc)
@@ -3337,11 +3593,12 @@ void SV_DoDirectConnect(svconnectinfo_t *fte_restrict info)
 		if (spectators >= maxspectators.ival)
 			newcl->drop = true;	//oops.
 		newcl->spectator = spectator = true;
-		InfoBuf_SetValueForStarKey (&cl->userinfo, "*spectator", "1");
+		InfoBuf_SetValueForStarKey (&newcl->userinfo, "*spectator", "1");
 	}
 
 	//only advertise PEXT_SPLITSCREEN when splitscreen is allowed, to avoid spam. this might mean people need to reconnect after its enabled. oh well.
-	if (!sv_allow_splitscreen.ival && newcl->netchan.remote_address.type != NA_LOOPBACK)
+	if ((!sv_allow_splitscreen.ival && newcl->netchan.remote_address.type != NA_LOOPBACK) ||
+	    atoi(InfoBuf_ValueForKey(&svs.info, "fs_puzzles")))
 		newcl->fteprotocolextensions &= ~PEXT_SPLITSCREEN;
 	newcl->controller = NULL;
 
@@ -3399,7 +3656,7 @@ void Q2EFixupInfo(void *vctx, const char *key, const char *value)
 		for(seat = 0; seat < ctx->seats; seat++)
 			Info_SetValueForStarKey(ctx->seat[seat].info, key, value, sizeof(ctx->seat[seat].info));
 	}
-	else
+	else if (seat < ctx->seats)	//other seats weren't asked for, and nothing uses them
 		Info_SetValueForStarKey(ctx->seat[seat].info, key, value, sizeof(ctx->seat[seat].info));
 }
 #endif
@@ -3428,6 +3685,9 @@ void SVC_DirectConnect(int expectedreliablesequence)
 	svconnectinfo_t info;
 #ifdef NQPROT
 	extern cvar_t sv_protocol_nq;
+#endif
+	memset(&info, 0, sizeof(info));
+#ifdef NQPROT
 	info.proquakeanglehack = false;
 	info.isqex = false;
 	info.supportedprotocols = 0;
@@ -3447,7 +3707,8 @@ void SVC_DirectConnect(int expectedreliablesequence)
 	{	//q3: connect "\key\val"
 #ifndef QWOVERQ3
 		SV_RejectMessage (SCP_QUAKE3, "This is not a q3 server: %s\n", version_string());
-		Con_TPrintf ("* rejected connect from q3 client\n");
+		if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+			Con_TPrintf ("* rejected connect from q3 client\n");
 		return;
 #else
 		const char		*s;
@@ -3455,7 +3716,8 @@ void SVC_DirectConnect(int expectedreliablesequence)
 		if (!sv_listen_q3.ival)
 		{
 			SV_RejectMessage (SCP_QUAKE3, "Server is not accepting quake3 clients at this time: %s\n", version_string());
-			Con_TPrintf ("* rejected connect from q3 client\n");
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from q3 client\n");
 			return NULL;
 		}
 		numssclients = 1;
@@ -3471,7 +3733,8 @@ void SVC_DirectConnect(int expectedreliablesequence)
 //			break;
 		default:
 			SV_RejectMessage (SCP_BAD, "Server is %s.\n", version_string());
-			Con_TPrintf ("* rejected connect from incompatable client\n");
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from incompatable client\n");
 			return NULL;
 		}
 
@@ -3498,14 +3761,16 @@ void SVC_DirectConnect(int expectedreliablesequence)
 		{
 			if (!sv_listen_nq.value)
 				SV_RejectMessage (SCP_DARKPLACES6, "Server is not accepting darkplaces clients at this time.\n", version_string());
-			Con_TPrintf ("* rejected connect from dp client\n");
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from dp client\n");
 			return;
 		}
 		if (progstype == PROG_H2)
 		{
 			if (!sv_listen_nq.value)
 				SV_RejectMessage (SCP_DARKPLACES6, "NQ protocols are not supported with hexen2 gamecode.\n", version_string());
-			Con_TPrintf ("* rejected connect from dp client (because of hexen2)\n");
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from dp client (because of hexen2)\n");
 			return;
 		}
 		Q_strncpyz (info.seat[0].info, net_message.data + 11, sizeof(info.seat[0].info)-1);
@@ -3513,7 +3778,8 @@ void SVC_DirectConnect(int expectedreliablesequence)
 		if (strcmp(Info_ValueForKey(info.seat[0].info, "protocol"), "darkplaces "STRINGIFY(NQ_NETCHAN_VERSION)))
 		{
 			SV_RejectMessage (SCP_BAD, "Server is %s.\n", version_string());
-			Con_TPrintf ("* rejected connect from incompatible client\n");
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from incompatible client\n");
 			return;
 		}
 		//it's a darkplaces client.
@@ -3588,17 +3854,27 @@ void SVC_DirectConnect(int expectedreliablesequence)
 	}
 #endif
 #ifdef Q2SERVER
+	else if (atoi(Cmd_Argv(1)) == PROTOCOL_VERSION_Q2EX && svs.gametype != GT_QUAKE2)
+		return;	//only quake2 servers offer this protocol. don't read or print anything, as the sender hasn't been checked yet.
 	else if (atoi(Cmd_Argv(1)) == PROTOCOL_VERSION_Q2EX)
 	{
 		int i, numseats;
-		info.seats = numseats = atoi(Cmd_Argv(2));
+		char *end;
+		long seats = strtol(Cmd_Argv(2), &end, 10);
 		version = atoi(Cmd_Argv(1));
 		info.protocol = SCP_QUAKE2EX;
-		info.seats = bound(1, numseats, countof(info.seat));
-		if (info.seats < 1 || info.seats > MAX_SPLITS)
+		//the count also says which argument the userinfo is in, so it must be a real number with that many arguments.
+		//asking for more seats than we have is okay, we only use the ones we have.
+		if (end == Cmd_Argv(2) || *end || seats < 0 || seats >= Cmd_Argc()-3)
+			numseats = -1;
+		else
+			numseats = seats;
+		info.seats = bound(1, numseats, (int)countof(info.seat));
+		if (numseats < 0)
 		{	//no splitscreen(yet)
 			SV_RejectMessage (info.protocol, "bad number of seats\n", PROTOCOL_VERSION_Q2, version);
-			Con_TPrintf ("* rejected connect from version %i\n", version);
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from version %i\n", version);
 			return;
 		}
 		Q_strncpyz(info.guid, Cmd_Argv(3), sizeof(info.guid));
@@ -3635,6 +3911,8 @@ void SVC_DirectConnect(int expectedreliablesequence)
 		if (version >= PROTOCOL_VERSION_Q2_MIN && version <= PROTOCOL_VERSION_Q2)
 			info.protocol = SCP_QUAKE2;
 #ifdef NQPROT
+		else if ((version == NQ_NETCHAN_VERSION || version == NQ_NETCHAN_VERSION_QEX) && !sv_listen_nq.value && net_from.type != NA_LOOPBACK)
+			return;	//we don't let these connect any other way, either. the sender hasn't been checked yet, so don't reply.
 		else if (version == NQ_NETCHAN_VERSION)
 		{
 			info.protocol = SCP_NETQUAKE; //because we can
@@ -3664,7 +3942,8 @@ void SVC_DirectConnect(int expectedreliablesequence)
 		else
 		{
 			SV_RejectMessage (SCP_BAD, "Server is protocol version %i, received %i\n", PROTOCOL_VERSION_QW, version);
-			Con_TPrintf ("* rejected connect from version %i\n", version);
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from version %i\n", version);
 			return;
 		}
 
@@ -3707,7 +3986,8 @@ void SVC_DirectConnect(int expectedreliablesequence)
 		if (!sv_listen_qw.value && net_from.type != NA_LOOPBACK)
 		{
 			SV_RejectMessage (info.protocol, "QuakeWorld protocols are not permitted on this server.\n");
-			Con_TPrintf ("* rejected connect from quakeworld\n");
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from quakeworld\n");
 			return;
 		}
 	}
@@ -3738,19 +4018,22 @@ void SVC_DirectConnect(int expectedreliablesequence)
 		if (*Info_ValueForKey(info.seat[0].info, "*qwfwd"))
 		{
 			SV_RejectMessage (info.protocol, "Proxies are not permitted on this server.\n");
-			Con_TPrintf ("* rejected connect from qwfwd proxy\n");
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from qwfwd proxy\n");
 			return;
 		}
 		if (*Info_ValueForKey(info.seat[0].info, "Qizmo"))
 		{
 			SV_RejectMessage (info.protocol, "Proxies are not permitted on this server.\n");
-			Con_TPrintf ("* rejected connect from qizmo proxy\n");
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from qizmo proxy\n");
 			return;
 		}
 		if (*Info_ValueForKey(info.seat[0].info, "*qtv"))
 		{
 			SV_RejectMessage (info.protocol, "Proxies are not permitted on this server.\n");
-			Con_TPrintf ("* rejected connect from qtv proxy (udp)\n");
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from qtv proxy (udp)\n");
 			return;
 		}
 	}
@@ -3788,7 +4071,8 @@ void SVC_DirectConnect(int expectedreliablesequence)
 			if (!net_compress.ival || !Huff_CompressionCRC(info.huffcrc))
 			{
 				SV_RejectMessage (info.protocol, "Compression should not have been enabled.\n");	//buggy/exploiting client. can also happen from timing when changing the setting, but whatever
-				Con_TPrintf ("* rejected - bad compression state\n");
+				if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+					Con_TPrintf ("* rejected - bad compression state\n");
 				return;
 			}
 #endif
@@ -3823,6 +4107,27 @@ static int dehex(int i)
 	else
 		return (i-'a'+10);
 }
+//FTESurf P2083: the hashed rcon time limit in seconds. Only an exact whole number 1..60 is a limit; anything else (blank, 0,
+//a sign, junk, a bigger number) means 60, never "no limit". Warned once per change, without echoing the value.
+static quint64_t SV_RconClockSkew(void)
+{
+	static int warnedcount = -1;
+	const char *s = sv_crypt_rcon_clockskew.string;
+	unsigned int v = 0;
+	if (s && *s)
+	{
+		for (; *s >= '0' && *s <= '9' && v <= 60; s++)
+			v = v*10 + (unsigned int)(*s-'0');
+		if (!*s && v >= 1 && v <= 60)
+			return v;
+	}
+	if (warnedcount != sv_crypt_rcon_clockskew.modifiedcount)
+	{
+		warnedcount = sv_crypt_rcon_clockskew.modifiedcount;
+		Con_Printf("%s is not a whole number from 1 to 60: using 60\n", sv_crypt_rcon_clockskew.name);
+	}
+	return 60;
+}
 static qboolean Rcon_Validate (void)
 {
 	/*
@@ -3846,7 +4151,7 @@ static qboolean Rcon_Validate (void)
 		//the password arg is "[SHA1Digest][unixtime-in-hex]" where the digest is "[arg0] password[unixtime] arg0 arg1 argn "
 		time_t clienttime = 0;
 		time_t servertime = 0;
-		intptr_t timediff;
+		quint64_t st, ct;
 		qbyte b;
 
 		const hashfunc_t *hashfunc = &hash_sha1;
@@ -3861,14 +4166,16 @@ static qboolean Rcon_Validate (void)
 			for (i = 0; pass[digestsize*2+i] && i < sizeof(time_t)*2; i++)
 			{	//mixed endian for compat with ezquake
 				if (!(i & 1))
-					clienttime |= dehex(pass[digestsize*2+i]) << (((i/2)*8)+4);
+					clienttime |= (quint64_t)dehex(pass[digestsize*2+i]) << (((i/2)*8)+4);
 				else
-					clienttime |= dehex(pass[digestsize*2+i]) << (((i/2)*8)+0);
+					clienttime |= (quint64_t)dehex(pass[digestsize*2+i]) << (((i/2)*8)+0);
 			}
 			time(&servertime);
-			timediff = servertime-clienttime;
 			//make sure the client's time is within our allowed bounds, to prevent (extreme) replay attacks.
-			if (!sv_crypt_rcon_clockskew.value || (timediff >= -sv_crypt_rcon_clockskew.ival && timediff <= sv_crypt_rcon_clockskew.ival))
+			//FTESurf P2083: an unsigned 64-bit distance (no overflow for any 16-digit time), and always a limit.
+			st = (quint64_t)servertime;
+			ct = (quint64_t)clienttime;
+			if ((st >= ct ? st - ct : ct - st) <= SV_RconClockSkew())
 			{
 				tokens[0] = Cmd_Argv(0);
 				tokens[1] = " ";
@@ -3922,7 +4229,8 @@ void SVC_RemoteCommand (void)
 		char *br = SV_BannedReason(&net_from);
 		if (br)
 		{
-			Con_TPrintf ("Rcon from banned ip %s: %s\n", NET_AdrToString (adr, sizeof(adr), &net_from), br);
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("Rcon from banned ip %s: %s\n", NET_AdrToString (adr, sizeof(adr), &net_from), br);
 			return;
 		}
 	}
@@ -3998,11 +4306,16 @@ void SVC_RemoteCommand (void)
 #endif
 */
 
-		Log_String(LOG_RCON, va("Bad rcon from %s:\t%s\n"
-			, NET_AdrToString (adr, sizeof(adr), &net_from), net_message.data+4));
+		if (SV_LogOutsideAllowed(&net_from))
+		{	//FTESurf P1998: the sender's text, cut short (any address can send this)
+			char text[100];
+			SV_OutsideText((const char*)net_message.data+4, text, sizeof(text));
+			Log_String(LOG_RCON, va("Bad rcon from %s:\t%s\n"
+				, NET_AdrToString (adr, sizeof(adr), &net_from), text));
 
-		Con_TPrintf ("Bad rcon from %s:\t%s\n"
-			, NET_AdrToString (adr, sizeof(adr), &net_from), net_message.data+4);
+			Con_TPrintf ("Bad rcon from %s:\t%s\n"
+				, NET_AdrToString (adr, sizeof(adr), &net_from), text);
+		}
 
 		if (1)
 			return;
@@ -4127,7 +4440,8 @@ void SVC_ACK (void)
 			}
 		}
 	}
-	Con_TPrintf (S_COLOR_GRAY"A2A_ACK from %s\n", NET_AdrToString (adr, sizeof(adr), &net_from));
+	if (SV_DevPrints() && SV_LogOutsideAllowed(&net_from))	//FTESurf P1998: the lobbies run developer 1
+		Con_DPrintf (S_COLOR_GRAY"A2A_ACK from %s\n", NET_AdrToString (adr, sizeof(adr), &net_from));	//FTESurf: developer only, any (forged) sender
 }
 
 #ifdef SUPPORT_ICE
@@ -4206,7 +4520,8 @@ static qboolean SV_DetectAmplificationDDOS (void)
 					if (dosattacker[at].count == dosattacker_limit)
 					{
 						char buf[128];
-						Con_Printf(CON_ERROR "%s: Presumed amplification ddos attack, blocking further status queries.\n", NET_BaseAdrToString(buf, sizeof(buf), &net_from));
+						if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998: one line per new (forgeable) address
+							Con_Printf(CON_ERROR "%s: Presumed amplification ddos attack, blocking further status queries.\n", NET_BaseAdrToString(buf, sizeof(buf), &net_from));
 						Q_snprintfz(buf, sizeof(buf), "\xff\xff\xff\xff%cProbable ddos amplification attack\n", A2C_PRINT);
 						NET_SendPacket(svs.sockets, strlen(buf), buf, &net_from);
 
@@ -4272,7 +4587,8 @@ qboolean SV_ConnectionlessPacket (void)
 
 	if (net_message.cursize >= MAX_QWMSGLEN)	//add a null term in message space
 	{
-		Con_TPrintf("Oversized packet from %s\n", NET_AdrToString (adr, sizeof(adr), &net_from));
+		if (SV_DevPrints() && SV_LogOutsideAllowed(&net_from))	//FTESurf P1998: the lobbies run developer 1
+			Con_DPrintf("Oversized packet from %s\n", NET_AdrToString (adr, sizeof(adr), &net_from));	//FTESurf: developer only, any (forged) sender
 		net_message.cursize=MAX_QWMSGLEN-1;
 	}
 	net_message.data[net_message.cursize] = '\0';	//terminate it properly. Just in case.
@@ -4461,7 +4777,8 @@ qboolean SV_ConnectionlessPacket (void)
 		unsigned int ct = Sys_Milliseconds();
 		if (ct - lt > 5*1000)
 		{
-			Con_TPrintf ("bad connectionless packet from %s: \"%s\"\n", NET_AdrToString (adr, sizeof(adr), &net_from), c);
+			char text[100];	//FTESurf P1998: cut short
+			Con_TPrintf ("bad connectionless packet from %s: \"%s\"\n", NET_AdrToString (adr, sizeof(adr), &net_from), SV_OutsideText(c, text, sizeof(text)));
 			lt = ct;
 		}
 	}
@@ -4884,6 +5201,8 @@ cvar_t	filterban = CVARD("filterban", "1", "If 0, players will be kicked by defa
 //this is to combat tunneling
 void SV_OpenRoute_f(void)
 {
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//the local user's files; a dedicated server's own progs may
 	netadr_t to;
 	char data[64];
 
@@ -4898,12 +5217,132 @@ void SV_OpenRoute_f(void)
 
 //============================================================================
 static int inboundsequence;	//so we can detect frames when we didn't get any packets, even when packets come from epoll
+/*FTESurf P2080 D1: the server stops reading its sockets for the rest of a read cycle (one
+  SV_Frame and the sleep after it) once uncollected QC temp text since the last collection start passes
+  sv_readpause_bytes / sv_readpause_temps (only while the collector can start one: the window resets at each start),
+  or the cycle has handled sv_readpause_packets packets or sv_readpause_ms of them. What is left waits in the kernel
+  for the next cycle, which first finishes a collection that is done (SV_NewReadCycle). Honest play stays far below
+  every threshold: 0.7-1.65 MB / ~65,000 temps between collections, ~20 packets and a few ms a frame.*/
+static cvar_t sv_readpause_bytes = CVARD("sv_readpause_bytes", "33554432", "Server setting: pause reading player packets until the next frame after this much temporary script text. 0 off.");
+static cvar_t sv_readpause_temps = CVARD("sv_readpause_temps", "524288", "Server setting: pause reading player packets until the next frame after this many temporary script strings. 0 off.");
+static cvar_t sv_readpause_packets = CVARD("sv_readpause_packets", "1024", "Server setting: pause reading player packets until the next frame after this many packets in one frame. 0 off.");
+static cvar_t sv_readpause_ms = CVARD("sv_readpause_ms", "25", "Server setting: pause reading player packets until the next frame after this many milliseconds spent on them. 0 off.");
+static cvar_t sv_clientpackets_perframe = CVARD("sv_clientpackets_perframe", "64", "Server setting: most packets from one player handled per frame; extras are dropped. 0 no limit.");
+static cvar_t sv_connectionless_perframe = CVARD("sv_connectionless_perframe", "256", "Server setting: most packets from unconnected sources handled per frame; extras are dropped. 0 no limit.");
+static struct
+{
+	unsigned int id;					//client_t.readcycle compares with it
+	unsigned int packets, connectionless;
+	double secs;						//spent in SV_ReadPacket this cycle
+	/*FTESurf Patch 2771: reads stop once the next tick is due. They went on until the socket was empty, which on a
+	  full server it hardly ever is: one wake read for up to 50 ms, with no tick and no reply to anyone. What is left
+	  is read right after that tick. least: read for at least this long after a frame, more while packets pile up, so
+	  a server whose ticks alone fill the time still gets through them (and answers several with one reply).*/
+	double until, least;
+	qboolean cut;
+} sv_readcycle;
+static void SV_ReadPacketBody(void);
+#ifdef SERVERONLY
+cvar_t	sv_showwakes		= CVARD("sv_showwakes","0", "Debug: print every wake that kept the server busy for longer than this many ms, and on what.");	//FTESurf Patch 2771
+static double SV_CPUTime(void)
+{
+#ifdef __linux__
+	struct timespec ts;
+	if (sv_showwakes.value && !clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts))
+		return ts.tv_sec + ts.tv_nsec/1000000000.0;
+#endif
+	return 0;
+}
+#endif
+
+static qboolean SV_GCCanStart(void)
+{
+	return svprogfuncs && svprogparms.usethreadedgc != 2 && (svprogparms.gcbytetrigger || svprogparms.gcalloctrigger);
+}
+qboolean SV_PauseReads(void)
+{
+	if (sv_readpause_packets.ival > 0 && sv_readcycle.packets >= (unsigned int)sv_readpause_packets.ival)
+		return true;
+	if (sv_readpause_ms.value > 0 && sv_readcycle.secs*1000 >= sv_readpause_ms.value)
+		return true;
+	if (sv_readcycle.until && Sys_DoubleTime() >= sv_readcycle.until)
+	{
+		sv_readcycle.cut = true;
+		return true;
+	}
+	if (SV_GCCanStart())
+	{	//each only while its threshold is at or above a trigger that can start (reset) the window, or it never clears
+		if (sv_readpause_bytes.ival > 0 && svprogparms.gcbytetrigger && (size_t)sv_readpause_bytes.ival >= svprogparms.gcbytetrigger
+			&& sv_qcgcstats.windowbytes >= (size_t)sv_readpause_bytes.ival)
+			return true;
+		if (sv_readpause_temps.ival > 0 && svprogparms.gcalloctrigger && (size_t)sv_readpause_temps.ival >= svprogparms.gcalloctrigger
+			&& sv_qcgcstats.windowallocs >= (size_t)sv_readpause_temps.ival)
+			return true;
+	}
+	return false;
+}
+static void SV_NewReadCycle(void)
+{
+	if (svprogfuncs && svprogfuncs->GCPoll)
+		svprogfuncs->GCPoll(svprogfuncs);	//finish a done collection, and start the next if one is due
+	sv_readcycle.id++;
+	sv_readcycle.packets = sv_readcycle.connectionless = 0;
+	sv_readcycle.secs = 0;
+}
 void SV_ReadPacket(void)
+{
+	double t0 = Sys_DoubleTime();
+#ifdef SERVERONLY
+	double c0 = SV_CPUTime();
+	sv_slowcmd.secs = 0;
+	*sv_slowcmd.name = 0;
+#endif
+
+#ifdef NEWSPEEDCHEATPROT
+	SV_CreditMoveTime ();	// P2312: before any command this packet carries is charged
+#endif
+	sv_readcycle.packets++;
+	if (net_message.cursize >= 4 && *(unsigned int *)net_message.data == ~0 && sv_connectionless_perframe.ival > 0
+		&& ++sv_readcycle.connectionless > (unsigned int)sv_connectionless_perframe.ival)
+		;	//discarded: a spoofed flood must not use up the cycle's budget for connected players
+	else
+		SV_ReadPacketBody();
+	t0 = Sys_DoubleTime() - t0;
+	sv_readcycle.secs += t0;
+#ifdef SERVERONLY
+	if (sv_showwakes.value && t0*1000 > sv_showwakes.value/2)
+		Con_Printf("packet %.1f ms (cpu %.1f) cmd %.1f %s from %s, time %.3f\n", t0*1000, (SV_CPUTime()-c0)*1000, sv_slowcmd.secs*1000, sv_slowcmd.name, NET_AdrToString((char[MAX_ADR_SIZE]){0}, MAX_ADR_SIZE, &net_from), sv.world.physicstime);
+#endif
+}
+
+//FTESurf P2071: Netchan_Process compares the whole address, so a client whose NAT moved its port gets the packet's
+//port for that check and keeps it only if the netchan accepts the packet. Anything it refuses (stale, an ack of a
+//packet we never sent, a lost fragment) leaves the client's port where it was.
+static qboolean SV_NetchanProcessFrom(client_t *cl, unsigned short port)
+{
+	unsigned short oldport = cl->netchan.remote_address.port;
+
+	cl->netchan.remote_address.port = port;
+	if (!Netchan_Process(&cl->netchan))
+	{
+		cl->netchan.remote_address.port = oldport;
+		return false;
+	}
+	if (oldport != port)
+		Con_DPrintf ("SV_ReadPackets: fixing up a translated port\n");
+	return true;
+}
+
+static void SV_ReadPacketBody(void)
 {
 	int			i;
 	client_t	*cl;
 	int			qport;
 	char		*banreason;
+	int			relseq;
+
+	if (net_message.cursize < 4)
+		return;	//too short for a header, so what's there is from an older packet.
 
 	// check for connectionless packet (0xffffffff) first
 	if (*(unsigned int *)net_message.data == ~0)
@@ -4933,7 +5372,7 @@ void SV_ReadPacket(void)
 	{
 		if (NET_DTLS_Decode(svs.sockets))
 		{
-			if (!net_message.cursize)
+			if (net_message.cursize < 4)
 				return;
 			if (*(unsigned int *)net_message.data == ~0)
 			{
@@ -5004,6 +5443,11 @@ void SV_ReadPacket(void)
 			continue;
 #endif
 
+		//FTESurf P2071: too short for this client's header (two sequences + qport). Its qport above is junk, and it
+		//must neither move the client's port nor reach Netchan_Process (whose bad read then dropped the client).
+		if (net_message.cursize < 8 + cl->netchan.qportsize)
+			continue;
+
 		if (cl->netchan.qportsize == 0)
 		{	//no qports... use the actual port.
 			if (cl->netchan.remote_address.port != net_from.port)
@@ -5013,11 +5457,6 @@ void SV_ReadPacket(void)
 		{
 			if (cl->netchan.qport != qport)
 				continue;
-		}
-		if (cl->netchan.remote_address.port != net_from.port)
-		{
-			Con_DPrintf ("SV_ReadPackets: fixing up a translated port\n");
-			cl->netchan.remote_address.port = net_from.port;
 		}
 
 		if (cl->delay > 0)
@@ -5050,18 +5489,35 @@ dominping:
 			cl->laggedpacket_last->time = realtime + cl->delay;
 			memcpy(cl->laggedpacket_last->data, net_message.data, net_message.cursize);
 			cl->laggedpacket_last->length = net_message.cursize;
+			cl->laggedpacket_last->port = net_from.port;
 			break;
 		}
 
 
-		if (Netchan_Process(&cl->netchan))
+		relseq = cl->netchan.incoming_reliable_sequence;
+		if (SV_NetchanProcessFrom(cl, net_from.port))
 		{	// this is a valid, sequenced packet, so process it
+			//FTESurf P2080: at most sv_clientpackets_perframe of a connection's ACCEPTED packets are handled in one read
+			//cycle (counted after the netchan, so a spoofer cannot use up someone else's); past that, a packet is dropped
+			//unread unless it carried a reliable message, which the netchan has now acknowledged and would be lost
+			if (cl->readcycle != sv_readcycle.id)
+			{
+				cl->readcycle = sv_readcycle.id;
+				cl->readcyclepackets = 0;
+				cl->readcyclereliable = false;
+			}
+			if (sv_clientpackets_perframe.ival > 0 && ++cl->readcyclepackets > (unsigned int)sv_clientpackets_perframe.ival)
+			{	//one reliable past the cap a cycle (an honest client has one in flight), or the bit on every packet beats it
+				if (cl->netchan.incoming_reliable_sequence == relseq || cl->readcyclereliable)
+					break;
+				cl->readcyclereliable = true;
+			}
 			inboundsequence++;
 			svs.stats.packets++;
 			if (cl->state >= cs_connected)
 			{
 				if (cl->send_message)
-					cl->chokecount++;
+					cl->chokecount++, cl->chokedmerged++;
 				else
 					cl->send_message = true;	// reply at end of frame
 
@@ -5125,7 +5581,7 @@ qboolean SV_ReadPackets (float *delay)
 	for (i = 0; i < svs.allocated_client_slots; i++)	//fixme: shouldn't we be using svs.allocated_client_slots ?
 	{
 		cl = &svs.clients[i];
-		while (cl->laggedpacket)
+		while (cl->laggedpacket && !SV_PauseReads())	//FTESurf P2080
 		{
 			//schedule a wakeup so minping is more consistant
 			if (cl->laggedpacket->time > realtime)
@@ -5149,6 +5605,7 @@ qboolean SV_ReadPackets (float *delay)
 				net_message.cursize = lp->length;
 
 				net_from = cl->netchan.remote_address;	//not sure if anything depends on this, but lets not screw them up willynilly
+				net_from.port = lp->port;	//FTESurf P2071: where it really came from (NQ queues only its own port)
 
 #ifdef NQPROT
 				if (ISNQCLIENT(cl))
@@ -5167,14 +5624,14 @@ qboolean SV_ReadPackets (float *delay)
 #endif
 				{
 					/*QW*/
-					if (Netchan_Process(&cl->netchan))
+					if (SV_NetchanProcessFrom(cl, lp->port))
 					{	// this is a valid, sequenced packet, so process it
 						inboundsequence++;
 						svs.stats.packets++;
 						if (cl->state >= cs_connected)
 						{	//make sure they didn't already disconnect
 							if (cl->send_message)
-								cl->chokecount++;
+								cl->chokecount++, cl->chokedmerged++;
 							else
 								cl->send_message = true;	// reply at end of frame
 
@@ -5513,10 +5970,122 @@ static void SV_PauseChanged(void)
 double server_frametime;
 /*
 ==================
+SV_PerfDump_f					FTESurf Patch 273
+
+Divides by FRAMES, not by ticks, so the rows are directly comparable with
+r_speeds' `Server` row -- which is a per-SV_Frame average -- and with every other
+r_speeds bucket.  The three rows plus "other" must add up to that row, and if
+they do not, this instrument is wrong and the reading should be thrown away
+rather than explained.
+
+ticks/frame is the row that decides how to read the rest: at cl_maxfps 1000 with
+sv_mintic 0.015 it should sit near 0.0667, and a per-TICK cost is therefore ~15x
+its per-frame average.  A cheap thing that runs every frame and an expensive
+thing that runs every fifteenth look identical in the `Server` row; here they do
+not.
+==================
+*/
+sv_perf_t sv_perf;
+extern double pr_gc_mainus, pr_gc_worstus;	//qclib initlib.c
+extern size_t pr_gc_scanned;
+extern unsigned int pr_gc_starts, pr_gc_dones;
+static void SV_PerfDump_f (void)
+{
+	unsigned int f = sv_perf.frames;
+	double sum;
+
+	if (!f)
+	{
+		Con_Printf("sv_perfdump: no server frames since the last dump (is a map running?)\n");
+		return;
+	}
+
+	sum = sv_perf.startframe + sv_perf.physics + sv_perf.send;
+	Con_Printf("---- sv_perfdump (us per SV_Frame, %u frames, %u ticks) ----\n", f, sv_perf.ticks);
+	Con_Printf("%12.2f QC StartFrame\n",      (sv_perf.startframe*1000*1000.0)/f);
+	Con_Printf("%12.2f Entity physics\n",     (sv_perf.physics   *1000*1000.0)/f);
+	Con_Printf("%12.2f Snapshot build\n",     (sv_perf.send      *1000*1000.0)/f);
+	Con_Printf("%12.2f  == measured total (r_speeds `Server` less this is unaccounted)\n",
+	                                          (sum               *1000*1000.0)/f);
+	Con_Printf("%12.4f ticks per frame (sv_mintic %g s; 1.0 means a tick every frame)\n",
+	           sv_perf.ticks/(double)f, sv_mintic.value);
+	if (sv_perf.ticks)
+		Con_Printf("%12.2f us per TICK for physics (the per-tick cost, not the smeared one)\n",
+		           (sv_perf.physics*1000*1000.0)/sv_perf.ticks);
+	if (sv_perf.lateticks)
+		Con_Printf("%12.3f ms late, a tick with players (worst %.2f ms, %u of %u over 2 ms)\n",
+		           sv_perf.late*1000.0/sv_perf.lateticks, sv_perf.latemax*1000.0, sv_perf.late2, sv_perf.lateticks);
+	Con_Printf("%12.3f ms busy per wake (worst %.2f ms, %u over 8 ms)\n",
+	           sv_perf.busy*1000.0/f, sv_perf.busymax*1000.0, sv_perf.busy8);
+	if (pr_gc_starts)
+		Con_Printf("%12.3f ms for a script memory collection (%u, %.1f MB, worst start %.2f ms)\n",
+		           pr_gc_mainus/1000/pr_gc_starts, pr_gc_starts, pr_gc_scanned/1048576.0, pr_gc_worstus/1000);
+	pr_gc_mainus = pr_gc_worstus = 0;
+	pr_gc_starts = pr_gc_dones = 0;
+	if (svprogfuncs && sv.world.edicts)
+	{
+		unsigned int e, used = 0, sized = 0;
+		for (e = 0; e < sv.world.num_edicts; e++)
+		{
+			edict_t *ed = EDICT_NUM_PB(svprogfuncs, e);
+			used += !ED_ISFREE(ed);
+			sized += ed->fieldsize;
+		}
+		Con_Printf("%12u entities (%u in use), %u bytes of fields each, %.1f MB; script memory %.1f MB\n", (unsigned)sv.world.num_edicts, used,
+		           EDICT_NUM_PB(svprogfuncs, 0)->fieldsize, sized/1048576.0, svprogfuncs->stringtablesize/1048576.0);
+	}
+	Con_Printf("%12s that worst: packets at the wake %.1f, before reads %.1f, reads %.1f (%u packets), ticks %.1f, sending %.1f, rest %.1f ms\n", "",
+	           sv_perf.worst[0]*1000, sv_perf.worst[1]*1000, sv_perf.worst[2]*1000, sv_perf.worstpackets, sv_perf.worst[3]*1000, sv_perf.worst[4]*1000, sv_perf.worst[5]*1000);
+	Con_Printf("---- end sv_perfdump ----\n");
+
+	memset(&sv_perf, 0, sizeof(sv_perf));
+}
+
+/*
+==================
 SV_Frame
 
 ==================
 */
+double sv_capturestep = -1;	//FTESurf Patch 1747: set by Host_Frame for the next SV_Frame (cl_main.c)
+#ifdef SERVERONLY
+/*FTESurf Patch 2771: how long until the next tick is due. SV_Frame always asked for a whole tick's sleep, from
+whenever it ended: a tick that a packet's wake just missed ran up to a tick late, and an empty server ran 60 a second
+of the 66.7 it should. Patch 2773: with nobody connected for a minute ticks slow to sv_idletic. SV_Physics already lets
+time slide then, and any packet wakes the loop.*/
+static float SV_TickDelay(float delay, double now)
+{
+	static double lastuser;
+	double due;
+	int i;
+	if (sv.state < ss_active || sv.paused || sv.gamespeed <= 0)
+		return delay;
+	for (i = 0; i < sv.allocated_client_slots; i++)
+		if (svs.clients[i].state != cs_free)
+		{
+			lastuser = now;
+			break;
+		}
+	sv_readcycle.until = 0;
+	if (!lastuser || lastuser > now)
+		lastuser = now;	//a new server counts as just left: it may still be fetching or cleaning up
+	if (sv_idletic.value > delay && now - lastuser > 60)
+		return min(sv_idletic.value, 1);
+	due = sv.starttime + (sv.world.physicstime + max(sv_mintic.value, 0.001))/sv.gamespeed - now;
+	if (lastuser == now)
+	{
+		sv_readcycle.least = sv_readcycle.cut?min(sv_readcycle.least*2, 0.025):0.002;
+		sv_readcycle.until = now + max(due, sv_readcycle.least);
+		if (sv_readcycle.cut)
+		{	//the socket is edge-triggered: nothing but this wakes the loop for what was left in it
+			sv_readcycle.cut = false;
+			return 0;
+		}
+	}
+	return bound(0, due + 0.00002, delay);	//a hair past it, or the float above wakes just short and sleeps twice
+}
+#endif
+
 float SV_Frame (void)
 {
 	extern cvar_t pr_imitatemvdsv;
@@ -5527,11 +6096,34 @@ float SV_Frame (void)
 	float timedelta;
 	float delay;
 
+	double wakesend = sv_perf.send, wakeread, wakephys = 0, waketick = 0, wakepack = svs.stats.packets;
+#ifdef SERVERONLY
+	double wakecpu = 0, sendcpu = 0;
+#endif
 	start = Sys_DoubleTime ();
 	svs.stats.idle += start - end;
 	end = start;
 
 	COM_MainThreadWork();
+	SV_NewReadCycle();	//FTESurf P2080: after the work that marks a collection done
+
+	/*
+	  nettest Patch 140.  THE OTHER HALF OF Cmd_Wait_f's DIAGNOSTIC.
+
+	  cmd.c:212 warns "waits without server frames" when a `wait` runs and
+	  cmd_didwait is already set -- i.e. when a second wait happens before the
+	  server has advanced, which is the stall that message exists to catch.  But
+	  cmd_didwait was assigned in exactly one place in the whole tree (`= true`,
+	  cmd.c:215) and cleared nowhere, so after the first two waits of a session
+	  the condition was permanently true and every subsequent wait printed.  With
+	  developer 1 and a wait-driven test config that is one line per wait, forever.
+
+	  A server frame is precisely the event the warning is asking about, so
+	  clearing it here both restores the intended meaning and stops the spam.
+	  Not a suppression: a config that really does queue waits faster than the
+	  server ticks still prints, which is the case worth knowing about.
+	*/
+	cmd_didwait = false;
 
 	//qw qc uses this for newmis handling
 	svs.framenum++;
@@ -5599,8 +6191,15 @@ float SV_Frame (void)
 
 // decide the simulation time
 	{
+		double prevtime = sv.time;	//oldtime is a float: added to every frame it would drift (P1747 review)
 		oldtime = sv.time;
 		sv.time = (Sys_DoubleTime() - sv.starttime)*sv.gamespeed;
+		if (!isDedicated && sv_capturestep >= 0)
+		{	//FTESurf Patch 1747: a fixed-step capture moves this listen server by the video frame, not the wall clock
+			sv.time = prevtime + sv_capturestep*sv.gamespeed;
+			sv.starttime = Sys_DoubleTime() - sv.time/sv.gamespeed;
+			sv_capturestep = -1;
+		}
 		timedelta = sv.time - oldtime;
 		if (sv.time < oldtime)
 		{
@@ -5641,6 +6240,9 @@ float SV_Frame (void)
 #ifdef SUBSERVERS
 		if (sv.state == ss_clustermode)
 		{
+#ifdef NEWSPEEDCHEATPROT
+			SV_CreditMoveTime ();	// P2312
+#endif
 			isidle = !SV_ReadPackets (&delay);
 			SV_SendClientMessages ();
 		}
@@ -5656,6 +6258,8 @@ float SV_Frame (void)
 		return delay;
 	}
 
+	sv_perf.frames++;
+
 // check timeouts
 	SV_CheckTimeouts ();
 
@@ -5665,7 +6269,12 @@ float SV_Frame (void)
 	SV_CheckLog ();
 
 // get packets
+#ifdef NEWSPEEDCHEATPROT
+	SV_CreditMoveTime ();	// P2312: a stall's time is in the bank before the commands queued during it are charged
+#endif
+	wakeread = Sys_DoubleTime();
 	isidle = !SV_ReadPackets (&delay);
+	wakephys = Sys_DoubleTime();
 	if (isDedicated)
 		NET_Tick();
 
@@ -5679,7 +6288,7 @@ float SV_Frame (void)
 	if (sv.multicast.cursize)
 	{
 		Con_TPrintf("Unterminated multicast\n");
-		sv.multicast.cursize=0;
+		SZ_Clear (&sv.multicast);
 	}
 
 	// move autonomous things around if enough time has passed
@@ -5690,7 +6299,17 @@ float SV_Frame (void)
 		if (svs.gametype == GT_QUAKE2)
 			isidle = true;
 #endif
-		if (SV_Physics ())
+		qboolean ticked;
+		wakephys = Sys_DoubleTime();
+#ifdef SERVERONLY
+		wakecpu = SV_CPUTime();
+#endif
+		ticked = SV_Physics ();
+#ifdef SERVERONLY
+		wakecpu = SV_CPUTime() - wakecpu;
+#endif
+		waketick = Sys_DoubleTime() - wakephys;
+		if (ticked)
 		{
 			isidle = false;
 
@@ -5736,7 +6355,7 @@ float SV_Frame (void)
 		if (sv.multicast.cursize)
 		{
 			Con_TPrintf("Unterminated multicast\n");
-			sv.multicast.cursize=0;
+			SZ_Clear (&sv.multicast);
 		}
 
 #ifndef SERVERONLY
@@ -5768,7 +6387,13 @@ float SV_Frame (void)
 		SV_CheckVars ();
 
 // send messages back to the clients that had packets read this frame
-		SV_SendClientMessages ();
+#ifdef SERVERONLY
+		sendcpu = SV_CPUTime();
+#endif
+		SV_PERF(sv_perf.send, SV_SendClientMessages ());
+#ifdef SERVERONLY
+		sendcpu = SV_CPUTime() - sendcpu;
+#endif
 
 #ifdef MVD_RECORDING
 		SV_SendMVDMessage();
@@ -5813,6 +6438,30 @@ float SV_Frame (void)
 	oldpackets = svs.stats.packets;
 
 	server_frametime += end-start;
+	if (net_waketime)
+	{
+		double busy = end - net_waketime;
+		sv_perf.busy += busy;
+		if (busy > sv_perf.busymax)
+		{
+			sv_perf.busymax = busy;
+			sv_perf.worst[0] = start - net_waketime;
+			sv_perf.worst[1] = wakeread - start;
+			sv_perf.worst[2] = wakephys - wakeread;
+			sv_perf.worst[3] = waketick;
+			sv_perf.worst[4] = sv_perf.send - wakesend;
+			sv_perf.worst[5] = busy - (sv_perf.worst[0]+sv_perf.worst[1]+sv_perf.worst[2]+sv_perf.worst[3]+sv_perf.worst[4]);
+			sv_perf.worstpackets = svs.stats.packets - wakepack;
+		}
+#ifdef SERVERONLY
+		if (sv_showwakes.value && busy*1000 > sv_showwakes.value)
+			Con_Printf("wake %.1f ms: poll %.1f pre %.1f read %.1f (%i) tick %.1f (cpu %.1f) send %.1f (cpu %.1f)\n", busy*1000, (start-net_waketime)*1000, (wakeread-start)*1000, (wakephys-wakeread)*1000, (int)(svs.stats.packets-wakepack), waketick*1000, wakecpu*1000, (sv_perf.send-wakesend)*1000, sendcpu*1000);
+#endif
+		sv_perf.busy8 += busy > 0.008;
+	}
+#ifdef SERVERONLY
+	delay = SV_TickDelay(delay, end);
+#endif
 	return delay;
 }
 
@@ -5868,6 +6517,44 @@ void SV_InitLocal (void)
 	extern	cvar_t	pm_flyfriction;
 	extern	cvar_t	pm_edgefriction;
 
+	//FTESurf: pm_player.c
+	extern	cvar_t	pm_physicsmode;
+	extern	cvar_t	pm_ticrate;
+	extern	cvar_t	pm_maxairspeed;
+	extern	cvar_t	pm_jumpvelocity;
+	extern	cvar_t	pm_standablenormal;
+	extern	cvar_t	pm_sourcebounce;
+	extern	cvar_t	pm_maxvelocity;
+	extern	cvar_t	pm_standheight;
+	extern	cvar_t	pm_duckheight;
+	extern	cvar_t	pm_duckspeed;
+	extern	cvar_t	pm_viewheight;
+	extern	cvar_t	pm_duckviewheight;
+	extern	cvar_t	pm_viewscale;
+	extern	cvar_t	pm_noclipspeed, pm_noclipsmooth;
+	extern	cvar_t	pm_stamina;
+	extern	cvar_t	pm_staminajumpcost;
+	extern	cvar_t	pm_staminalandcost;
+	extern	cvar_t	pm_staminarecovery;
+	extern	cvar_t	pm_normalizejump;
+	extern	cvar_t	pm_jumpaddrise;
+	extern	cvar_t	pm_jumpzoffset;
+	extern	cvar_t	pm_walkspeed, pm_walkkeyspeed;
+	extern	cvar_t	pm_groundtracedist;
+	extern	cvar_t	pm_bumpcount;
+	extern	cvar_t	pm_snaptoground;
+	extern	cvar_t	pm_groundquadrants;
+	extern	cvar_t	pm_fixslopes;
+	extern	cvar_t	pm_fixedges;
+	extern	cvar_t	pm_fixrampbugs;
+	extern	cvar_t	pm_rampretrace;
+	extern	cvar_t	pm_ladders;			//Patch 260
+	extern	cvar_t	pm_ladderdampen;
+	extern	cvar_t	pm_ladderangle;
+	extern	cvar_t	pm_slide;			//Patch 280
+	extern	cvar_t	pm_lockmovement;
+	extern	cvar_t	sv_gamemode;	//FTESurf Patch 224
+
 #ifdef VM_Q1	//cvars for pimping ourselves to ktx...
 	static cvar_t qws_name		= CVARF("qws_name",		DISTRIBUTION,			CVAR_NOSET );
 	static cvar_t qws_fullname	= CVARF("qws_fullname", FULLENGINENAME,			CVAR_NOSET );
@@ -5904,11 +6591,17 @@ void SV_InitLocal (void)
 	rcon_password.restriction = RESTRICT_MAX;	//no cheatie rconers changing rcon passwords...
 	Cvar_Register (&sv_rconlim,	cvargroup_servercontrol);
 	Cvar_Register (&sv_crypt_rcon,	cvargroup_servercontrol);
+	Cvar_Register (&sv_crypt_rcon_clockskew,	cvargroup_servercontrol);	//its value is 0 (no limit) until it's registered.
+	sv_crypt_rcon_clockskew.restriction = RESTRICT_MAX;	//FTESurf P2083: like rcon_password, not changed over rcon
 	Cvar_Register (&spectator_password,	cvargroup_servercontrol);
 
 	Cvar_Register (&sv_mintic,	cvargroup_servercontrol);
 	Cvar_Register (&sv_maxtic,	cvargroup_servercontrol);
 	Cvar_Register (&sv_limittics,	cvargroup_servercontrol);
+#ifdef SERVERONLY
+	Cvar_Register (&sv_showwakes,	cvargroup_servercontrol);
+	Cvar_Register (&sv_idletic,	cvargroup_servercontrol);
+#endif
 
 	Cvar_Register (&fraglimit,	cvargroup_serverinfo);
 	Cvar_Register (&timelimit,	cvargroup_serverinfo);
@@ -5922,6 +6615,7 @@ void SV_InitLocal (void)
 	Cvar_Register (&hostname,	cvargroup_serverinfo);
 	Cvar_Register (&deathmatch,	cvargroup_serverinfo);
 	Cvar_Register (&spawn,	cvargroup_servercontrol);
+	SV_HeldSessionInit();
 
 	//arguably cheats. Must be switched on to use.
 	Cvar_Register (&watervis,	cvargroup_serverinfo);
@@ -5949,6 +6643,57 @@ void SV_InitLocal (void)
 	Cvar_Register (&pm_walljump,			cvargroup_serverphysics);
 	Cvar_Register (&pm_edgefriction,		cvargroup_serverphysics);
 
+	//FTESurf: Counter-Strike: Source movement, engine/common/pm_player.c.
+	Cvar_Register (&pm_physicsmode,			cvargroup_serverphysics);
+	Cvar_Register (&pm_ticrate,				cvargroup_serverphysics);
+	Cvar_Register (&pm_maxairspeed,			cvargroup_serverphysics);
+	Cvar_Register (&pm_jumpvelocity,		cvargroup_serverphysics);
+	Cvar_Register (&pm_standablenormal,		cvargroup_serverphysics);
+	Cvar_Register (&pm_sourcebounce,		cvargroup_serverphysics);
+	Cvar_Register (&pm_maxvelocity,			cvargroup_serverphysics);
+	Cvar_Register (&pm_standheight,			cvargroup_serverphysics);
+	Cvar_Register (&pm_duckheight,			cvargroup_serverphysics);
+	Cvar_Register (&pm_duckspeed,			cvargroup_serverphysics);
+	Cvar_Register (&pm_viewheight,			cvargroup_serverphysics);
+	Cvar_Register (&pm_duckviewheight,		cvargroup_serverphysics);
+	Cvar_Register (&pm_viewscale,			cvargroup_serverphysics);
+	Cvar_Register (&pm_noclipspeed,			cvargroup_serverphysics);
+	Cvar_Register (&pm_noclipsmooth,			cvargroup_serverphysics);
+	Cvar_Register (&pm_stamina,				cvargroup_serverphysics);
+	Cvar_Register (&pm_staminajumpcost,		cvargroup_serverphysics);
+	Cvar_Register (&pm_staminalandcost,		cvargroup_serverphysics);
+	Cvar_Register (&pm_staminarecovery,		cvargroup_serverphysics);
+	Cvar_Register (&pm_normalizejump,		cvargroup_serverphysics);
+	Cvar_Register (&pm_jumpaddrise,			cvargroup_serverphysics);
+	Cvar_Register (&pm_jumpzoffset,			cvargroup_serverphysics);
+	Cvar_Register (&pm_walkspeed,			cvargroup_serverphysics);
+	Cvar_Register (&pm_walkkeyspeed,		cvargroup_serverphysics);
+	Cvar_Register (&pm_groundtracedist,		cvargroup_serverphysics);
+	Cvar_Register (&pm_bumpcount,			cvargroup_serverphysics);
+	Cvar_Register (&pm_snaptoground,		cvargroup_serverphysics);
+	Cvar_Register (&pm_groundquadrants,		cvargroup_serverphysics);
+	Cvar_Register (&pm_fixslopes,			cvargroup_serverphysics);
+	Cvar_Register (&pm_fixedges,			cvargroup_serverphysics);
+	Cvar_Register (&pm_fixrampbugs,			cvargroup_serverphysics);
+	Cvar_Register (&pm_rampretrace,			cvargroup_serverphysics);
+	Cvar_Register (&pm_ladders,				cvargroup_serverphysics);	//Patch 260
+	Cvar_Register (&pm_ladderdampen,		cvargroup_serverphysics);
+	Cvar_Register (&pm_ladderangle,			cvargroup_serverphysics);
+	Cvar_Register (&pm_slide,				cvargroup_serverphysics);	//Patch 280
+	Cvar_Register (&pm_lockmovement,		cvargroup_serverphysics);
+	Cvar_Register (&sv_gamemode,			cvargroup_serverphysics);
+
+	//FTESurf Patch 170: must come after every cvar in the locked table is
+	//registered -- Cvar_Hook only sets a field, but a cvar created early from
+	//the command line is re-initialised by its Cvar_Register.
+	SV_HookMovementLock();
+
+	//FTESurf Patch 224: the ruleset a map load picks, and what it picked.
+	Cmd_AddCommandD("movement", SV_Movement_f, "Report the movement ruleset "
+					"this map loaded: which gamemode it was detected as, where "
+					"that came from, and every cvar cfg/mode_<name>.cfg changed "
+					"against cfg/default.cfg's value.");
+
 	Cvar_Register (&sv_compatiblehulls,		cvargroup_serverphysics);
 	Cvar_Register (&dpcompat_stats,			"Darkplaces compatibility");
 
@@ -5965,7 +6710,10 @@ void SV_InitLocal (void)
 	Cvar_Register (&sv_protocol,	cvargroup_servercontrol);
 	Cvar_Register (&sv_guidhash,	cvargroup_servercontrol);
 	Cvar_Register (&sv_serverip,	cvargroup_servercontrol);
+	extern cvar_t sv_portalgun_stage, sv_portalgun_lobbies;
 	Cvar_Register (&sv_public,	cvargroup_servercontrol);
+	Cvar_Register (&sv_portalgun_stage, cvargroup_servercontrol);
+	Cvar_Register (&sv_portalgun_lobbies, cvargroup_servercontrol);
 	sv_public.restriction = RESTRICT_MAX;	//no disabling this over rcon.
 	Cvar_Register (&sv_listen_qw,	cvargroup_servercontrol);
 	Cvar_Register (&sv_listen_nq,	cvargroup_servercontrol);
@@ -5975,6 +6723,18 @@ void SV_InitLocal (void)
 #endif
 	sv_listen_qw.restriction = RESTRICT_MAX;	//no disabling this over rcon.
 	Cvar_Register (&sv_reconnectlimit,	cvargroup_servercontrol);
+	Cvar_Register (&sv_readpause_bytes, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_readpause_temps, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_readpause_packets, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_readpause_ms, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_logoutside_rate, cvargroup_servercontrol);	//FTESurf P1998
+	Cvar_Register (&sv_logoutside_burst, cvargroup_servercontrol);	//FTESurf P1998
+	Cvar_Register (&sv_logoutside_srcrate, cvargroup_servercontrol);	//FTESurf P1998
+	Cvar_Register (&sv_logoutside_srcburst, cvargroup_servercontrol);	//FTESurf P1998
+	Cvar_Register (&sv_clientpackets_perframe, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_connectionless_perframe, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_connect_peraddress, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_connect_peraddress_secs, cvargroup_servercontrol);	//FTESurf P2080
 	Cvar_Register (&sv_use_dns, cvargroup_servercontrol);
 	Cvar_Register (&fraglog_public,	cvargroup_servercontrol);
 
@@ -6031,14 +6791,22 @@ void SV_InitLocal (void)
 
 	Cvar_Register (&pausable,	cvargroup_servercontrol);
 
+	Cvar_Register (&sv_uploadmax, cvargroup_servercontrol);	//FTESurf Patch 418
+	Cvar_Register (&sv_recupload_https, cvargroup_servercontrol);	//FTESurf Patch 1704
 	Cvar_Register (&sv_maxrate, cvargroup_servercontrol);
+	Cvar_Register (&sv_phasebin, cvargroup_servercontrol);	//FTESurf Patch 1942
 	Cvar_Register (&sv_maxdrate, cvargroup_servercontrol);
 	Cvar_ForceCallback(&sv_maxrate);
 	Cvar_ForceCallback(&sv_maxdrate);
 	Cvar_Register (&sv_minping, cvargroup_servercontrol);
 
 	Cvar_Register (&sv_nailhack, cvargroup_servercontrol);
+	Cvar_Register (&sv_debug_animrate, cvargroup_servercontrol);	//nettest Patch 155
 	Cvar_Register (&sv_nopvs, cvargroup_servercontrol);
+	Cvar_Register (&sv_snapcheck, cvargroup_servercontrol);
+	Cvar_Register (&sv_portalpvs, cvargroup_servercontrol);	//FTESurf Patch 802
+
+	Cmd_AddCommandD ("sv_perfdump", SV_PerfDump_f, "Debug: print server time split into game script, physics and sending data to players, then reset.");
 
 	Cmd_AddCommand ("sv_impulse", SV_Impulse_f);
 
@@ -6169,7 +6937,7 @@ void SV_DeDupeName(const char *val, client_t *cl, char *newname, size_t newnames
 	}
 
 	//strip weirdness
-	deleetstring(basic, newname);
+	deleetstring(basic, sizeof(basic), newname);
 
 
 	if (!cl || cl->protocol != SCP_BAD)
@@ -6382,6 +7150,8 @@ void SV_ExtractFromUserinfo (client_t *cl, qboolean verbose)
 	val = InfoBuf_ValueForKey (&cl->userinfo, "nogib");
 	cl->gibfilter = !!atoi(val);
 
+	cl->phasebin = atoi(InfoBuf_ValueForKey(&cl->userinfo, "*phasebin")) >= 1;	//FTESurf Patch 1942
+
 	// rate command
 	val = InfoBuf_ValueForKey (&cl->userinfo, "rate");
 	if (strlen(val))
@@ -6453,9 +7223,14 @@ void SV_ExtractFromUserinfo (client_t *cl, qboolean verbose)
 				if (cl->edict)
 					cl->edict->xv->clientcolors = cl->playercolor;
 #endif
-				MSG_WriteByte (&sv.nqreliable_datagram, svc_updatecolors);
-				MSG_WriteByte (&sv.nqreliable_datagram, cl-svs.clients);
-				MSG_WriteByte (&sv.nqreliable_datagram, cl->playercolor);
+				//FTESurf P2024: this broadcast buffer has no overflow allowance (full, it stops the server) and a client
+				//can change colour many times a frame, so an update that does not fit is skipped.
+				if (sv.nqreliable_datagram.maxsize - sv.nqreliable_datagram.cursize >= 3)
+				{
+					MSG_WriteByte (&sv.nqreliable_datagram, svc_updatecolors);
+					MSG_WriteByte (&sv.nqreliable_datagram, cl-svs.clients);
+					MSG_WriteByte (&sv.nqreliable_datagram, cl->playercolor);
+				}
 			}
 		}
 	}
@@ -6513,7 +7288,7 @@ void SV_ExecInitialConfigs(char *defaultexec)
 	Cbuf_AddText("cvarreset *\n", RESTRICT_LOCAL);			//reset all cvars to their current (engine) defaults
 	Cbuf_AddText("alias restart \"map_restart\"\n",RESTRICT_LOCAL);
 
-	Cbuf_AddText(va("sv_gamedir \"%s\"\n", FS_GetGamedir(true)), RESTRICT_LOCAL);
+	Cbuf_AddText(va("sv_gamedir \"%s\"\n", FS_GamedirWireName(FS_GetGamedir(true))), RESTRICT_LOCAL);	//FTESurf P1593: *gamedir is the wire spelling
 
 	Cbuf_AddText("cl_warncmd 0\n", RESTRICT_LOCAL);
 	Cbuf_AddText(defaultexec, RESTRICT_LOCAL);

@@ -95,6 +95,7 @@ int generatevulkanblobs(struct blobheader *blob, size_t maxblobsize, const char 
 		"FOG",
 		"FRAMEBLEND",
 		"LIGHTSTYLED",
+		"VC",	// PERMUTATION_BIT_VC: bit i is shader.h's PERMUTATION_BIT_*
 		NULL
 	};
 
@@ -274,6 +275,8 @@ int generatevulkanblobs(struct blobheader *blob, size_t maxblobsize, const char 
 						blob->defaulttextures |= 1u<<S_LIGHTMAP0 | 1u<<S_LIGHTMAP1 | 1u<<S_LIGHTMAP2 | 1u<<S_LIGHTMAP3;
 					else if (!strcasecmp(arg, "deluxemaps") || !strcasecmp(arg, "deluxmaps"))
 						blob->defaulttextures |= 1u<<S_DELUXEMAP0 | 1u<<S_DELUXEMAP1 | 1u<<S_DELUXEMAP2 | 1u<<S_DELUXEMAP3;
+					else if (!strcasecmp(arg, "sunvis"))
+						blob->defaulttextures |= 1u<<S_SUNVIS;
 
 					//shader pass
 					else if ((i=atoi(arg)))
@@ -341,7 +344,8 @@ int generatevulkanblobs(struct blobheader *blob, size_t maxblobsize, const char 
 				"uniform sampler2D s_lightmap3;\n",
 				"uniform sampler2D s_deluxmap1;\n",
 				"uniform sampler2D s_deluxmap2;\n",
-				"uniform sampler2D s_deluxmap3;\n"
+				"uniform sampler2D s_deluxmap3;\n",
+				"uniform sampler2D s_sunvis;\n"
 			};
 			int binding = 2;	//defined in sys/defs.h
 			inheader = 0;
@@ -369,6 +373,17 @@ int generatevulkanblobs(struct blobheader *blob, size_t maxblobsize, const char 
 					fprintf(temp, "uniform sampler2D s_t%u;\n", i);
 			}
 			fprintf(temp, "#endif\n");
+			//FTESurf Patch 2487: GPU skinning. The bone block takes the binding after the samplers, as VK_FinishProg
+			//lays it out; SKELETAL itself stays a specialization constant (below), so one module draws both.
+			if (blob->permutations & (1u<<4))	//permutationnames[4], SKELETAL
+			{
+				fprintf(temp, "#define MAX_GPU_BONES 256\n");
+				fprintf(temp, "#ifdef VERTEX_SHADER\n");
+				fprintf(temp, "layout(location=7) in uvec4 v_bone;\n");
+				fprintf(temp, "layout(location=8) in vec4 v_weight;\n");
+				fprintf(temp, "layout(std140, set=0, binding=%u) uniform boneblock\n{\n\tmat3x4 m_bones[MAX_GPU_BONES];\n};\n", binding++);
+				fprintf(temp, "#endif\n");
+			}
 
 			//cvar specialisation constants
 			{
@@ -415,6 +430,12 @@ int generatevulkanblobs(struct blobheader *blob, size_t maxblobsize, const char 
 						fprintf(temp, "layout(constant_id=%u) const int arg_%s = %i;\n", id, name, (int)u[0].u);
 					else if (size == 1 && type == 'F')
 						fprintf(temp, "layout(constant_id=%u) const float arg_%s = %i;\n", id, name, u[0].f);
+					else if (size == 2 && type == 'F')
+					{
+						fprintf(temp, "layout(constant_id=%u) const float arg_%s_x = %f;\n", id, name, u[0].f);
+						fprintf(temp, "layout(constant_id=%u) const float arg_%s_y = %f;\n", id+1, name, u[1].f);
+						fprintf(temp, "vec2 arg_%s = vec2(arg_%s_x, arg_%s_y);\n", name, name, name);
+					}
 					else if (size == 3 && type == 'F')
 					{
 						fprintf(temp, "layout(constant_id=%u) const float arg_%s_x = %f;\n", id+0, name, u[0].f);
@@ -441,6 +462,12 @@ int generatevulkanblobs(struct blobheader *blob, size_t maxblobsize, const char 
 						fprintf(temp, "layout(constant_id=%u) const float cvar_%s_z = %i;\n", id+2, name, id+2);//u[2].f);
 						fprintf(temp, "vec3 cvar_%s = vec3(cvar_%s_x, cvar_%s_y, cvar_%s_z);\n", name, name, name, name);
 					}
+					else if (size == 4 && type == 'f')
+					{
+						for (i = 0; i < 4; i++)
+							fprintf(temp, "layout(constant_id=%u) const float cvar_%s_%c = %u;\n", id+i, name, "xyzw"[i], id+i);
+						fprintf(temp, "vec4 cvar_%s = vec4(cvar_%s_x, cvar_%s_y, cvar_%s_z, cvar_%s_w);\n", name, name, name, name, name);
+					}
 					else 	if (size == 1 && type == 'B')
 					{
 						fprintf(temp, "layout(constant_id=%u) const int _arg_%s = %i;\n", id, name, id);//(int)u[0].u?"true":"false");
@@ -450,12 +477,24 @@ int generatevulkanblobs(struct blobheader *blob, size_t maxblobsize, const char 
 						fprintf(temp, "layout(constant_id=%u) const int arg_%s = %i;\n", id, name, id);//(int)u[0].u);
 					else if (size == 1 && type == 'F')
 						fprintf(temp, "layout(constant_id=%u) const float arg_%s = %i;\n", id, name, id);//u[0].f);
+					else if (size == 2 && type == 'F')
+					{
+						fprintf(temp, "layout(constant_id=%u) const float arg_%s_x = %i;\n", id, name, id);
+						fprintf(temp, "layout(constant_id=%u) const float arg_%s_y = %i;\n", id+1, name, id+1);
+						fprintf(temp, "vec2 arg_%s = vec2(arg_%s_x, arg_%s_y);\n", name, name, name);
+					}
 					else if (size == 3 && type == 'F')
 					{
 						fprintf(temp, "layout(constant_id=%u) const float arg_%s_x = %i;\n", id+0, name, id+0);//u[0].f);
 						fprintf(temp, "layout(constant_id=%u) const float arg_%s_y = %i;\n", id+1, name, id+1);//u[1].f);
 						fprintf(temp, "layout(constant_id=%u) const float arg_%s_z = %i;\n", id+2, name, id+2);//u[2].f);
 						fprintf(temp, "vec3 arg_%s = vec3(arg_%s_x, arg_%s_y, arg_%s_z);\n", name, name, name, name);
+					}
+					else if (size == 4 && type == 'F')
+					{
+						for (i = 0; i < 4; i++)
+							fprintf(temp, "layout(constant_id=%u) const float arg_%s_%c = %u;\n", id+i, name, "xyzw"[i], id+i);
+						fprintf(temp, "vec4 arg_%s = vec4(arg_%s_x, arg_%s_y, arg_%s_z, arg_%s_w);\n", name, name, name, name, name);
 					}
 #endif
 				}
@@ -487,6 +526,8 @@ int generatevulkanblobs(struct blobheader *blob, size_t maxblobsize, const char 
 	fprintf(temp, "#version 460 core\n");
 	if (rayquery)
 		fprintf(temp, "#extension GL_EXT_ray_query : require\n");
+	if (rayquery == 3)
+		fprintf(temp, "#extension GL_EXT_nonuniform_qualifier : require\n");
 	fclose(temp);
 
 	snprintf(command, sizeof(command),
@@ -497,14 +538,14 @@ int generatevulkanblobs(struct blobheader *blob, size_t maxblobsize, const char 
 		"cpp %s -I%s -DVULKAN -DFRAGMENT_SHADER -P >> %s && "
 
 		/*convert to spir-v (annoyingly we have no control over the output file names*/
-		"glslangValidator -g0 -V -l -d %s %s"
+		"glslangValidator -g0 -V %s-l -d %s %s"
 
 		/*strip stuff out, so drivers don't glitch out from stuff that we don't use*/
 //		" && spirv-remap -i vert.spv frag.spv -o vulkan/remap"
 
 		,tempname, incpath, tempvert	//vertex shader args
 		,tempname, incpath, tempfrag	//fragment shader args
-		,tempvert, tempfrag);			//compile/link args.
+		,rayquery ? "--target-env vulkan1.2 " : "", tempvert, tempfrag);	//compile/link args.
 
 	system(command);
 
@@ -514,6 +555,8 @@ int generatevulkanblobs(struct blobheader *blob, size_t maxblobsize, const char 
 
 	if (rayquery)
 		blob->permutations |= 1u<<31;
+	if (rayquery == 3)
+		blob->permutations |= 1u<<30; // material rays also use descriptor set 1
 	return 1;
 }
 
@@ -524,7 +567,7 @@ int main(int argc, const char **argv)
 	FILE *v, *f, *o;
 	char proto[8192];
 	char line[256];
-	int rayquery = (argc>=4)?!!strstr(argv[3], "rq"):0;
+	int rayquery = (argc>=4)?(!strcmp(argv[3], "mrq") ? 3 : !!strstr(argv[3], "rq")):0;
 	int r = 1;
 
 	if (argc == 1)

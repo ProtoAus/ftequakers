@@ -51,6 +51,7 @@ none of these issues will be fixed by a compositing window manager, because ther
 #include <stdio.h>
 #include <signal.h>
 #include <unistd.h>
+#include <spawn.h>
 
 #include <dlfcn.h>
 
@@ -200,6 +201,7 @@ static struct
 	int	 (*pXResizeWindow)(Display *display, Window w, unsigned width, unsigned height);
 	int	 (*pXSelectInput)(Display *display, Window w, long event_mask);
 	Status 	 (*pXSendEvent)(Display *display, Window w, Bool propagate, long event_mask, XEvent *event_send);
+	int	 (*pXSetClassHint)(Display *display, Window w, XClassHint *class_hints);
 	int	 (*pXSetIconName)(Display *display, Window w, char *icon_name);
 	int	 (*pXSetInputFocus)(Display *display, Window focus, int revert_to, Time time);
 	int 	 (*pXSetSelectionOwner)(Display *display, Atom selection, Window owner, Time time);
@@ -307,6 +309,7 @@ static qboolean x11_initlib(void)
 		{(void**)&x11.pXResizeWindow,		"XResizeWindow"},
 		{(void**)&x11.pXSelectInput,		"XSelectInput"},
 		{(void**)&x11.pXSendEvent,		"XSendEvent"},
+		{(void**)&x11.pXSetClassHint,		"XSetClassHint"},
 		{(void**)&x11.pXSetIconName,		"XSetIconName"},
 		{(void**)&x11.pXSetInputFocus,		"XSetInputFocus"},
 		{(void**)&x11.pXSetSelectionOwner,	"XSetSelectionOwner"},
@@ -549,6 +552,8 @@ static qboolean VMODE_Init(void)
 		return false;
 	}
 	
+	if (!vm.lib)	//ftesurf (P386): the soname first; the bare name exists only with -dev packages
+		vm.lib = Sys_LoadLibrary("libXxf86vm.so.1", vm_functable);
 	if (!vm.lib)
 		vm.lib = Sys_LoadLibrary("libXxf86vm", vm_functable);
 
@@ -831,6 +836,8 @@ static qboolean XRandR_Init(void)
 	if (!X11_CheckFeature("xrandr", true))
 		return false;
 
+	if (!xrandr.lib)	//ftesurf (P386): see libXxf86vm
+		xrandr.lib = Sys_LoadLibrary("libXrandr.so.2", xrandr_functable);
 	if (!xrandr.lib)
 		xrandr.lib = Sys_LoadLibrary("libXrandr", xrandr_functable);
 
@@ -1248,6 +1255,11 @@ static void XRandR_SelectMode(const char *devicename, int *x, int *y, int *width
 		best_dist = 9999999;
 		best_fit = -1;
 		best_rate = -1;
+		if (!*width || !*height)
+		{	//FTESurf Patch 2690: no size asked for is the desktop's, as above, not the smallest mode there is
+			*width = DisplayWidth(vid_dpy, scrnum);
+			*height = DisplayHeight(vid_dpy, scrnum);
+		}
 
 		for (i = 0; i < nummodes; i++)
 		{
@@ -1330,6 +1342,8 @@ static qboolean DGAM_Init(void)
 		return false;
 	}
 	
+	if (!dgam.lib)	//ftesurf (P386): see libXxf86vm
+		dgam.lib = Sys_LoadLibrary("libXxf86dga.so.1", dgam_functable);
 	if (!dgam.lib)
 		dgam.lib = Sys_LoadLibrary("libXxf86dga", dgam_functable);
 	return !!dgam.lib;
@@ -1358,6 +1372,25 @@ typedef struct
 #define XISlaveKeyboard		4
 #define XIAllDevices		0
 #define XIAllMasterDevices	1
+#define XI_HierarchyChanged	11
+#define XISlaveRemoved		(1 << 3)
+#define XISlaveDetached		(1 << 5)
+#define XIDeviceDisabled	(1 << 7)
+typedef struct {
+	int deviceid, attachment, use;
+	Bool enabled;
+	int flags;
+} XIHierarchyInfo;
+typedef struct {
+	int type;
+	unsigned long serial;
+	Bool send_event;
+	Display *display;
+	int extension, evtype;
+	Time time;
+	int flags, num_info;
+	XIHierarchyInfo *info;
+} XIHierarchyEvent;
 #define XI_RawButtonPress	15
 #define XI_RawButtonRelease	16
 #define XI_RawMotion		17
@@ -1425,6 +1458,9 @@ static struct
 			float old;
 		} axis[2]; //the meaning of any other axis is unknown. beware that they DO happen.
 		qboolean abs;
+		qboolean xtest;	//Patch 387: an XTEST slave -- synthesized input, counted in in_raw_injected (taken since Patch 2289)
+		qboolean known;	//Patch 387: classified against the live device; cleared on hierarchy change
+		qboolean moved;	//x/y motion from this pointer, not a previous occupant of its XI id
 	} *deviceinfo;
 	int nextqdev;
 
@@ -1433,7 +1469,13 @@ static struct
 	XIDeviceInfo *(*pXIQueryDevice)(Display *dpy, int deviceid, int *ndevices_return);
 	void (*pXIFreeDeviceInfo)(XIDeviceInfo *info);
 } xi2;
-static struct xidevinfo *XI2_GetDeviceInfo(int devid)
+//Patch 387: Xext/xtest.c posts core XTEST requests on "<master> XTEST pointer"; a device with that name is classed xtest.
+static qboolean XI2_IsXTest(const char *n)
+{
+	size_t l = n?strlen(n):0;
+	return l >= 14 && !strcmp(n+l-14, " XTEST pointer");
+}
+static struct xidevinfo *XI2_Slot(int devid)
 {
 	if (devid >= xi2.ndeviceinfos)
 	{
@@ -1442,40 +1484,50 @@ static struct xidevinfo *XI2_GetDeviceInfo(int devid)
 		Z_Free(xi2.deviceinfo);
 		xi2.deviceinfo = n;
 		while (xi2.ndeviceinfos <= devid)
+			xi2.deviceinfo[xi2.ndeviceinfos++].qdev = DEVID_UNSET;	//zeroed: known = false
+	}
+	return &xi2.deviceinfo[devid];
+}
+//Patch 387: (re)classify from a live XIDeviceInfo, keeping qdev. NULL = the device is gone.
+static void XI2_ClassifyInfo(struct xidevinfo *d, int devid, XIDeviceInfo *dev)
+{
+	int j;
+	for (j = 0; j < countof(d->axis); j++)
+	{	//keep .old: it fills an absolute event's missing axis, and zeroing it on every hot-plug snapped the pointer to an edge
+		d->axis[j].abs = false;
+		d->axis[j].min = d->axis[j].max = 0;
+	}
+	d->abs = d->xtest = false;
+	d->known = !!dev;
+	if (!dev)
+		return;
+	d->xtest = XI2_IsXTest(dev->name);
+	for (j = 0; j < dev->num_classes; j++)
+	{
+		if (dev->classes[j]->sourceid == devid && dev->classes[j]->type == XIValuatorClass)
 		{
-			xi2.deviceinfo[xi2.ndeviceinfos].qdev = DEVID_UNSET;
-			if (devid >= 2)
+			XIValuatorClassInfo *v = (XIValuatorClassInfo*)dev->classes[j];
+			if (v->mode == XIModeAbsolute && v->number >= 0 && v->number < countof(d->axis))
 			{
-				int devs;
-				XIDeviceInfo *dev = xi2.pXIQueryDevice(vid_dpy, xi2.ndeviceinfos, &devs);
-				if (dev)
-				{
-					if (devs==1)
-					{
-						int j;
-						for (j = 0; j < dev->num_classes; j++)
-						{
-							if (dev->classes[j]->sourceid == xi2.ndeviceinfos && dev->classes[j]->type == XIValuatorClass)
-							{
-								XIValuatorClassInfo *v = (XIValuatorClassInfo*)dev->classes[j];
-								if (v->mode == XIModeAbsolute && v->number >= 0 && v->number < countof(xi2.deviceinfo[xi2.ndeviceinfos].axis))
-								{
-									xi2.deviceinfo[xi2.ndeviceinfos].abs = xi2.deviceinfo[xi2.ndeviceinfos].axis[v->number].abs = true;
-									xi2.deviceinfo[xi2.ndeviceinfos].axis[v->number].min = v->min;
-									xi2.deviceinfo[xi2.ndeviceinfos].axis[v->number].max = v->max;
-								}
-							}
-						}
-					}
-					xi2.pXIFreeDeviceInfo(dev);
-				}
+				d->abs = d->axis[v->number].abs = true;
+				d->axis[v->number].min = v->min;
+				d->axis[v->number].max = v->max;
 			}
-			
-			xi2.ndeviceinfos++;
 		}
 	}
-		
-	return &xi2.deviceinfo[devid];
+}
+static struct xidevinfo *XI2_GetDeviceInfo(int devid)
+{
+	struct xidevinfo *d = XI2_Slot(devid);
+	if (!d->known && devid >= 2)
+	{	//ids 0/1 are XIAllDevices/XIAllMasterDevices, never a source
+		int devs;
+		XIDeviceInfo *dev = xi2.pXIQueryDevice(vid_dpy, devid, &devs);
+		XI2_ClassifyInfo(d, devid, (dev && devs == 1)?dev:NULL);
+		if (dev)
+			xi2.pXIFreeDeviceInfo(dev);
+	}
+	return d;
 }
 static qboolean XI2_Init(void)
 {
@@ -1529,6 +1581,7 @@ static qboolean XI2_Init(void)
 		XISetMask(maskbuf, XI_RawMotion);
 		XISetMask(maskbuf, XI_RawButtonPress);
 		XISetMask(maskbuf, XI_RawButtonRelease);
+		XISetMask(maskbuf, XI_HierarchyChanged);	//Patch 387: reclassify on hot-plug/create-master
 /*		if (xi2.vmajor >= 2 && xi2.vminor >= 2)
 		{
 			XISetMask(maskbuf, XI_RawTouchBegin);
@@ -1539,6 +1592,70 @@ static qboolean XI2_Init(void)
 		return true;
 	}
 	return false;
+}
+
+//Patch 387: the X11 grant (in_rawmice, in_generic.c Patch 301/326). XI2: enabled relative non-XTEST
+//slave pointers; core/DGA: 0, OS-summed and OS-accelerated. Every cached id is reclassified, so a
+//reused id (xinput create-master) cannot keep a stale "mouse". Keys are core KeyPress: rawkbd 0.
+static qboolean x11_relseen;	//Patch 2289: a relative slave pointer has been listed since the display opened
+static qboolean x11_realmoved;	//a present non-XTEST pointer has moved
+static void X11_PublishGrant(const XIHierarchyEvent *change)
+{
+	int n = 0, i, devs;
+	// The server may already have reused a removed id by the time we query it.
+	for (i = 0; change && i < change->num_info; i++)
+	{
+		const XIHierarchyInfo *info = &change->info[i];
+		if (info->deviceid >= 2 && info->deviceid < xi2.ndeviceinfos &&
+			(info->flags & (XISlaveRemoved | XISlaveDetached | XIDeviceDisabled)))
+			xi2.deviceinfo[info->deviceid].moved = false;
+	}
+	if (x11_input_method == XIM_XI2 && vid_dpy)
+	{
+		XIDeviceInfo *dev = xi2.pXIQueryDevice(vid_dpy, xi2.devicegroup, &devs);
+		for (i = 0; i < xi2.ndeviceinfos; i++)
+			xi2.deviceinfo[i].known = false;
+		for (i = 0; dev && i < devs; i++)
+		{
+			struct xidevinfo *d;
+			if (dev[i].deviceid < 2)
+				continue;
+			d = XI2_Slot(dev[i].deviceid);
+			XI2_ClassifyInfo(d, dev[i].deviceid, &dev[i]);
+			if (!dev[i].enabled || dev[i].use != XISlavePointer || d->xtest)
+				d->moved = false;
+			if (!dev[i].enabled || dev[i].use != XISlavePointer)
+				continue;
+			Con_DPrintf("XInput2: %s \"%s\"\n", d->xtest?"xtest":d->abs?"tablet":"mouse", dev[i].name);
+			if (!d->xtest && !d->abs)
+				n++;
+		}
+		// A failed query isn't evidence that every pointer was unplugged.
+		x11_realmoved = false;
+		for (i = 0; i < xi2.ndeviceinfos; i++)
+		{
+			struct xidevinfo *d = &xi2.deviceinfo[i];
+			if (dev && !d->known)
+				d->moved = false;
+			if (d->moved)
+				x11_realmoved = true;
+		}
+		if (dev)
+			xi2.pXIFreeDeviceInfo(dev);
+		if (in_raw_injected < 0)
+			in_raw_injected = 0;	//monotone, as in_win.c. in_raw_unenum stays -1: not counted here
+	}
+	in_rawmice_live = n;	//the count, for the journal header
+	/*FTESurf Patch 2289: the ranked grant is the raw path itself.  The count reaches 0 whenever the last mouse
+	  leaves (a KVM switch, a re-plug, Bluetooth sleep) although XInput2 keeps delivering raw events from the
+	  next one, and a grant that drops mid-run reads as a change of input.  It is raised only once a relative
+	  pointer has been listed, as in_win.c raises in_rawmice_live: launched with no mouse, or with only an
+	  absolute tablet, it reads 0 until a mouse arrives, and is not lowered when that mouse leaves.*/
+	if (x11_input_method == XIM_XI2 && vid_dpy && n > 0)
+		x11_relseen = true;
+	in_rawpath_live = (x11_input_method == XIM_XI2 && vid_dpy && x11_relseen) ? 1 : 0;
+	in_rawkbd_live = 0;
+	Con_DPrintf("X11 input grant: %i raw mice\n", n);
 }
 
 /*-----------------------------------------------------------------------*/
@@ -2741,6 +2858,7 @@ XKEY_QUAKE_MAP()
 	}
 }
 
+static unsigned int x11_corepressed;	//Patch 387: X buttons whose press arrived as a core ButtonPress
 static void install_grabs(void)
 {
 	if (!mouse_grabbed)
@@ -2809,13 +2927,14 @@ static void uninstall_grabs(void)
 	}
 }
 
+static qboolean x11_room;	//FTESurf Patch 2695: out of full screen for an on-screen keyboard, which needs the pointer
 static void UpdateGrabs(void)
 {
 	qboolean wantmgrabs, allownullcursor;
 	Cursor wantcursor;
 
 	wantmgrabs = (fullscreenflags&FULLSCREEN_ACTIVE) || !!in_windowed_mouse.value;
-	if (!vid.activeapp)
+	if (!vid.activeapp || x11_room)
 		wantmgrabs = false;
 	allownullcursor = wantmgrabs;	//this says whether we can possibly want it. if false then we disallow the null cursor. Yes, this might break mods that do their own sw cursors. such mods are flawed in other ways too.
 	if (!vrui.enabled && Key_MouseShouldBeFree())
@@ -2862,6 +2981,7 @@ static void ClearAllStates (void)
 //	IN_ClearStates ();
 }
 
+static qboolean steamkb_click;	//a press since X11_SteamKeyboard's last look
 static void GetEvent(void)
 {
 	XEvent event, rep;
@@ -2896,10 +3016,17 @@ static void GetEvent(void)
 					if (mouse_grabbed)
 					{
 						XIRawEvent *raw = event.xcookie.data;
-						int *qdev = &XI2_GetDeviceInfo(raw->sourceid)->qdev;
+						int *qdev;
+						struct xidevinfo *devi;
 						int button = raw->detail;	//1-based
 						if (raw->sourceid != raw->deviceid)
-							return;	//ignore master devices to avoid dupes.
+							break;	//ignore master devices to avoid dupes. (Patch 387: break, so XFreeEventData runs)
+						devi = XI2_GetDeviceInfo(raw->sourceid);
+						if (!devi->known)
+							break;	//Patch 387: the device is already gone: dropped uncounted
+						if (devi->xtest && in_raw_injected >= 0)
+							in_raw_injected++;	//Patch 387: X11's SendInput (Barrier, Input Leap, xdotool); Patch 2289: counted and taken
+						qdev = &devi->qdev;
 						if (*qdev == DEVID_UNSET)
 							*qdev = xi2.nextqdev++;
 						switch(button)
@@ -2928,12 +3055,19 @@ static void GetEvent(void)
 					if (mouse_grabbed)
 					{
 						XIRawEvent *raw = event.xcookie.data;
-						struct xidevinfo *dev = XI2_GetDeviceInfo(raw->sourceid);
+						struct xidevinfo *dev;
 						double *val, *raw_val;
 						double axis[2] = {0, 0};
 						int i;
 						if (raw->sourceid != raw->deviceid)
-							return;	//ignore master devices to avoid dupes (we have our own device remapping stuff which should be slightly more friendly).
+							break;	//ignore master devices to avoid dupes (we have our own device remapping stuff which should be slightly more friendly).
+						dev = XI2_GetDeviceInfo(raw->sourceid);
+						if (!dev->known)
+							break;	//Patch 387: as for buttons above
+						if (dev->xtest && in_raw_injected >= 0)
+							in_raw_injected++;
+						if (dev->xtest && !dev->abs && x11_realmoved)
+							break;	//Patch 2289: once another pointer has moved, XTEST motion is counted and not taken
 						if (dev->qdev == DEVID_UNSET)
 							dev->qdev = xi2.nextqdev++;
 						val = raw->valuators.values;
@@ -2946,6 +3080,8 @@ static void GetEvent(void)
 							{
 								if (i == 0) axis[0] = *raw_val;
 								if (i == 1) axis[1] = *raw_val;
+								if (i < 2 && !dev->xtest)
+									dev->moved = x11_realmoved = true;	//x or y, not a scroll valuator
 								val++;
 								raw_val++;
 							}
@@ -2963,6 +3099,9 @@ static void GetEvent(void)
 						}
 						IN_MouseMove(dev->qdev, dev->abs, axis[0], axis[1], 0, 0);
 					}
+					break;
+				case XI_HierarchyChanged:	//Patch 387: hot-plug, create/remove-master, enable/disable, attach/detach
+					X11_PublishGrant(event.xcookie.data);
 					break;
 				default:
 					Con_Printf("Unknown xinput event %u!\n", event.xcookie.evtype);
@@ -3048,9 +3187,14 @@ static void GetEvent(void)
 	case ButtonPress:
 		if (x11_input_method == XIM_XI2 && mouse_grabbed)
 			break;	//no dupes!
+		if (event.xbutton.button < 32)
+			x11_corepressed |= 1u<<event.xbutton.button;	//Patch 387: its release must get through even if a grab starts first
 		b=-1;
 		if (event.xbutton.button == 1)
+		{
 			b = K_MOUSE1;
+			steamkb_click = true;
+		}
 		else if (event.xbutton.button == 2)
 			b = K_MOUSE3;
 		else if (event.xbutton.button == 3)
@@ -3093,6 +3237,12 @@ static void GetEvent(void)
 		break;
 
 	case ButtonRelease:
+		//Patch 387: as ButtonPress -- XI_RawButtonRelease carries it --
+		//unless the press itself came through here (ungrabbed), or its devid-0 key would stay held.
+		if (x11_input_method == XIM_XI2 && mouse_grabbed && !(event.xbutton.button < 32 && (x11_corepressed & (1u<<event.xbutton.button))))
+			break;
+		if (event.xbutton.button < 32)
+			x11_corepressed &= ~(1u<<event.xbutton.button);
 		b=-1;
 		if (event.xbutton.button == 1)
 			b = K_MOUSE1;
@@ -3438,6 +3588,7 @@ static void GetEvent(void)
 
 static void GLVID_Shutdown(void)
 {
+	int i;
 	if (!vid_dpy)
 		return;
 	vid_activecursor = None;
@@ -3520,6 +3671,13 @@ static void GLVID_Shutdown(void)
 	}
 
 	currentpsl = PSL_NONE;
+	x11_input_method = XIM_ORIG;	//Patch 387: the grant dies with the display, as in_win.c
+	in_rawmice_live = 0;
+	in_rawpath_live = 0;	//Patch 2289
+	x11_relseen = x11_realmoved = false;
+	for (i = 0; i < xi2.ndeviceinfos; i++)
+		xi2.deviceinfo[i].moved = false;
+	in_rawkbd_live = 0;
 }
 
 void GLVID_DeInit(void)	//FIXME:....
@@ -3864,6 +4022,8 @@ static void X_StoreIcon(Window wnd)
 	size_t filesize = 0;
 	qbyte *filedata = NULL;
 #ifdef IMAGEFMT_PNG
+	if (!filedata)	//FTESurf Patch 1633: the shipped icon; a gamedir-root icon.png is outside the updater's allowlist (qkupdate.c)
+		filedata = FS_LoadMallocFile("gfx/icons/worldofsurf-256.png", &filesize);
 	if (!filedata)
 		filedata = FS_LoadMallocFile("icon.png", &filesize);
 #endif
@@ -4128,6 +4288,11 @@ static Window X_CreateWindow(rendererstate_t *info, qboolean override, XVisualIn
 	/*set caption*/
 	x11.pXStoreName(vid_dpy, wnd, "FTE QuakeWorld");
 	x11.pXSetIconName(vid_dpy, wnd, "FTEQW");
+	{	//FTESurf Patch 1633: WM_CLASS names the .desktop file (StartupWMClass=worldofsurf, ftesurf.sh); before mapping
+		static char resname[] = "worldofsurf", resclass[] = "WorldofSurf";
+		XClassHint hint = {resname, resclass};
+		x11.pXSetClassHint(vid_dpy, wnd, &hint);
+	}
 	X_StoreIcon(wnd);
 	X_StorePID(wnd);
 	/*make it visible*/
@@ -4521,6 +4686,7 @@ static qboolean X11VID_Init (rendererstate_t *info, unsigned char *palette, int 
 		x11_input_method = XIM_ORIG;
 		Con_DPrintf("Using X11 mouse\n");
 	}
+	X11_PublishGrant(NULL);	//Patch 387
 	XCursor_Init();
 	X11Xss_Init();
 
@@ -4748,6 +4914,11 @@ static struct {
 	Atom prop;
 	Atom owner;
 } x11paste;
+#ifdef WAYLANDQUAKE
+//Patch 1602, gl_vidwayland.c: the paste returns false unless Wayland answered it; the save does nothing off Wayland
+qboolean WL_Clipboard_PasteText(clipboardtype_t cbt, void (*callback)(void *ctx, const char *utf8), void *ctx);
+void WL_SaveClipboard(clipboardtype_t cbt, const char *text);
+#endif
 void Sys_Clipboard_PasteText(clipboardtype_t clipboardtype, void (*callback)(void *ctx, const char *utf8), void *ctx)
 {
 	//if there's a paste already pending, cancel the callback to ensure it always gets called.
@@ -4757,6 +4928,10 @@ void Sys_Clipboard_PasteText(clipboardtype_t clipboardtype, void (*callback)(voi
 	paste_callback = NULL;
 	pastectx = NULL;
 
+#ifdef WAYLANDQUAKE
+	if (WL_Clipboard_PasteText(clipboardtype, callback, ctx))
+		return;
+#endif
 	if(vid_dpy)
 	{
 		Window clipboardowner;
@@ -4838,6 +5013,9 @@ void Sys_SaveClipboard(clipboardtype_t clipboardtype, const char *text)
 {
 	free(clipboard_buffer[clipboardtype]);
 	clipboard_buffer[clipboardtype] = strdup(text);
+#ifdef WAYLANDQUAKE
+	WL_SaveClipboard(clipboardtype, text);
+#endif
 	if(vid_dpy)
 	{
 		Atom xa_clipboard;
@@ -4886,11 +5064,117 @@ qboolean X11_GetDesktopParameters(int *width, int *height, int *bpp, int *refres
 
 
 
+#ifndef NO_X11
+/*FTESurf Patch 2690: Steam's keyboard, in its Game Mode and Big Picture. Those sessions are X11 (gamescope), where no input method
+  offers one; as SDL does, a text field asks Steam by its URL. gl_vidwayland.c has the desktops' own way.*/
+static void X11_SteamKeyboard_URL(const char *url)
+{
+	extern char **environ;
+	char *argv[] = {"xdg-open", (char*)url, NULL};
+	char **env;
+	int i, n;
+	pid_t pid;
+	for (n = 0; environ[n]; n++)
+		;
+	env = Z_Malloc((n+1)*sizeof(*env));
+	for (i = n = 0; environ[i]; i++)
+		if (strncmp(environ[i], "LD_PRELOAD=", 11))	//Steam's overlay is for the game
+			env[n++] = environ[i];
+	//not fork: that copies the page tables of a process this size. sys_linux.c reaps it.
+	i = posix_spawnp(&pid, argv[0], NULL, NULL, argv, env);
+	Con_DPrintf("Steam keyboard: %s%s%s\n", url, i?": ":"", i?strerror(i):"");
+	Z_Free(env);
+}
+static void X11_SteamKeyboard(void)
+{
+	static int usable = -1;
+	static qboolean shown;
+	qboolean want, click = steamkb_click;
+	const float *r = vid.textfield_rect;
+	steamkb_click = false;
+	if (usable < 0)
+	{
+		const char *e = getenv("SDL_ENABLE_STEAM_SCREEN_KEYBOARD");	//Steam sets it for what it starts in those modes
+		if (!e)
+			e = getenv("SteamDeck");	//and only this one before 2026
+		usable = e && *e && *e != '0';
+	}
+	if (!usable)
+		return;
+	want = vid.textfield && vid.activeapp;
+	if (!want)
+	{
+		if (shown)
+			X11_SteamKeyboard_URL("steam://close/keyboard");
+		shown = false;
+	}
+	else if (!shown || (click && mousecursor_x >= r[0] && mousecursor_x < r[0]+r[2] && mousecursor_y >= r[1] && mousecursor_y < r[1]+r[3]))
+	{	//a press on the field asks again: we are not told when the player puts the keyboard away
+		float sx = vid.pixelwidth/(float)max(1,vid.width), sy = vid.pixelheight/(float)max(1,vid.height);
+		X11_SteamKeyboard_URL(va("steam://open/keyboard?XPosition=%i&YPosition=%i&Width=%i&Height=%i&Mode=0", (int)(r[0]*sx), (int)(r[1]*sy), (int)(r[2]*sx), (int)(r[3]*sy)));
+		shown = true;
+	}
+}
+#endif
+
+#if !defined(NO_X11) && defined(__linux__)
+/*FTESurf Patch 2695: an on-screen keyboard that is a normal window (Steam's in Desktop Mode) opens behind the window in front when
+  that is full screen. While something is typed the game is a maximized window instead (EVDEV_KeyboardRoom says when).*/
+static void X11_KeyboardRoom(void)
+{
+	qboolean EVDEV_KeyboardRoom(void);
+	static Window of;
+	qboolean want = EVDEV_KeyboardRoom() && (fullscreenflags & FULLSCREEN_WM) && (fullscreenflags & FULLSCREEN_ACTIVE);
+	XEvent xev;
+	if (of != vid_window)
+	{	//a new window starts as it was asked for
+		of = vid_window;
+		x11_room = false;
+	}
+	if (want == x11_room || (!vid.activeapp && !want))
+		return;	//(out of focus it stays as it is until the player is back)
+	x11_room = want;
+	memset(&xev, 0, sizeof(xev));
+	xev.type = ClientMessage;
+	xev.xclient.window = vid_window;
+	xev.xclient.message_type = x11.pXInternAtom(vid_dpy, "_NET_WM_STATE", False);
+	xev.xclient.format = 32;
+	if (want)
+	{	//first, so that it does not pass through its small size
+		xev.xclient.data.l[0] = 1;	//add
+		xev.xclient.data.l[1] = x11.pXInternAtom(vid_dpy, "_NET_WM_STATE_MAXIMIZED_VERT", False);
+		xev.xclient.data.l[2] = x11.pXInternAtom(vid_dpy, "_NET_WM_STATE_MAXIMIZED_HORZ", False);
+		x11.pXSendEvent(vid_dpy, DefaultRootWindow(vid_dpy), False, SubstructureNotifyMask, &xev);
+	}
+	xev.xclient.data.l[0] = !want;
+	xev.xclient.data.l[1] = x11.pXInternAtom(vid_dpy, "_NET_WM_STATE_FULLSCREEN", False);
+	xev.xclient.data.l[2] = 0;
+	x11.pXSendEvent(vid_dpy, DefaultRootWindow(vid_dpy), False, SubstructureNotifyMask, &xev);
+	x11.pXFlush(vid_dpy);
+	Con_DPrintf("%s full screen for the keyboard\n", want?"Left":"Back to");
+}
+//Full screen by the window manager needs no leaving when focus goes. Under Steam that is often: its overlay, menu and keyboard.
+static qboolean X11_StaysFullscreen(void)
+{
+	qboolean EVDEV_SteamLayouts(void);
+	return (fullscreenflags & FULLSCREEN_WM) && !(fullscreenflags & (FULLSCREEN_VMODE|FULLSCREEN_XRANDR|FULLSCREEN_LEGACY)) && EVDEV_SteamLayouts();
+}
+#else
+#define X11_KeyboardRoom()
+#define X11_StaysFullscreen() false
+#endif
+
 void Sys_SendKeyEvents(void)
 {
 #ifndef CLIENTONLY
 	//this is stupid
 	SV_GetConsoleCommands();
+#endif
+#ifdef WAYLANDQUAKE
+	{	//FTESurf Patch 1916: Wayland reads here too (with vsync off it read only after the swap); X11 reads below
+		qboolean WL_SendKeyEvents(void);
+		WL_SendKeyEvents();
+	}
 #endif
 
 #ifndef NO_X11
@@ -4925,6 +5209,8 @@ void Sys_SendKeyEvents(void)
 
 		while (x11.pXPending(vid_dpy))
 			GetEvent();
+		X11_SteamKeyboard();
+		X11_KeyboardRoom();
 
 		if (modeswitchpending && modeswitchtime < Sys_Milliseconds())
 		{
@@ -4972,7 +5258,7 @@ void Sys_SendKeyEvents(void)
 			if (modeswitchpending < 0)
 			{
 				//leave fullscreen mode
-		 		if (!COM_CheckParm("-stayactive"))
+		 		if (!COM_CheckParm("-stayactive") && !X11_StaysFullscreen())
  				{	//a parameter that leaves the program fullscreen if you taskswitch.
  					//sounds pointless, works great with two moniters. :D
 #ifdef USE_VMODE
@@ -5020,25 +5306,67 @@ void Sys_SendKeyEvents(void)
 }*/
 
 
-//these are done from the x11 event handler. we don't support evdev.
+#ifdef WAYLANDQUAKE
+//Patch 387, gl_vidwayland.c: both return false unless Wayland is the live backend
+qboolean WL_PublishGrant(void);
+qboolean WL_EnumerateDevices(void *ctx, void(*callback)(void *ctx, const char *type, const char *devicename, unsigned int *qdevid));
+#endif
+
+#ifdef __linux__
+//FTESurf Patch 2688, in_evdev.c: game controllers
+void EVDEV_Commands(void);
+void EVDEV_Init(void);
+void EVDEV_Shutdown(void);
+void EVDEV_EnumerateDevices(void *ctx, void(*callback)(void *ctx, const char *type, const char *devicename, unsigned int *qdevid));
+enum controllertype_e EVDEV_GetControllerType(int id);
+void EVDEV_Rumble(int id, quint16_t low, quint16_t high, quint32_t duration);
+#endif
+
+//keyboards and mice come from the wayland or x11 event handler.
 void INS_Move(void)
 {
 }
 void INS_Commands(void)
 {
+#ifdef __linux__
+	EVDEV_Commands();
+#endif
 }
 void INS_Init(void)
 {
+#ifdef __linux__
+	EVDEV_Init();
+#endif
 }
 void INS_ReInit(void)
-{
+{	//Patch 387: in_restart and vid_restart republish the grant
+#ifdef WAYLANDQUAKE
+	if (WL_PublishGrant())
+		return;
+#endif
+#ifndef NO_X11
+	if (vid_dpy)
+		X11_PublishGrant(NULL);
+#endif
 }
 void INS_Shutdown(void)
 {
+#ifdef __linux__
+	EVDEV_Shutdown();
+#endif
 }
 void INS_EnumerateDevices(void *ctx, void(*callback)(void *ctx, const char *type, const char *devicename, unsigned int *qdevid))
 {
+#ifdef __linux__
+	EVDEV_EnumerateDevices(ctx, callback);
+#endif
+#ifdef WAYLANDQUAKE
+	if (WL_EnumerateDevices(ctx, callback))
+		return;	//Patch 387
+#endif
 #ifndef NO_X11
+	if (!vid_dpy)
+		return;	//Patch 387: x11_input_method used to outlive the display, reaching XIQueryDevice(NULL)
 	callback(ctx, "keyboard", "x11", NULL);
 	switch(x11_input_method)
 	{
@@ -5061,7 +5389,7 @@ void INS_EnumerateDevices(void *ctx, void(*callback)(void *ctx, const char *type
 					if (/*dev[i].use == XIMasterPointer ||*/ dev[i].use == XISlavePointer)
 					{
 						struct xidevinfo *devi = XI2_GetDeviceInfo(dev[i].deviceid);
-						callback(ctx, devi->abs?"tablet":"mouse", dev[i].name, &devi->qdev);
+						callback(ctx, devi->xtest?"xtest":devi->abs?"tablet":"mouse", dev[i].name, &devi->qdev);	//Patch 387: xtest
 					}
 //					else if (dev[i].use == XIMasterKeyboard || dev[i].use == XISlaveKeyboard)
 //					{
@@ -5079,12 +5407,18 @@ void INS_EnumerateDevices(void *ctx, void(*callback)(void *ctx, const char *type
 
 enum controllertype_e INS_GetControllerType(int id)
 {
+#ifdef __linux__
+	return EVDEV_GetControllerType(id);
+#else
 	return CONTROLLER_NONE;
+#endif
 }
 /* doubt this will ever happen to begin with */
 void INS_Rumble(int id, quint16_t amp_low, quint16_t amp_high, quint32_t duration)
 {
-	//Con_DPrintf(CON_WARNING "Rumble is unavailable on this platform\n");
+#ifdef __linux__
+	EVDEV_Rumble(id, amp_low, amp_high, duration);
+#endif
 }
 
 void INS_RumbleTriggers(int id, quint16_t left, quint16_t right, quint32_t duration)

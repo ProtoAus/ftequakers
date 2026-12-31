@@ -350,11 +350,12 @@ qboolean Sys_UnlockConditional(void *condv)
 	return true;
 }
 
-qboolean Sys_ConditionWait(void *condv)
+static qboolean Sys_ConditionWaitFor(void *condv, DWORD ms)
 {
 	qboolean done;
 	condvar_t *cv = (condvar_t *)condv;
 	qboolean success;
+	qboolean late = false;
 	int mygen;
 
 	// increase count for non-signaled waiting threads
@@ -369,7 +370,9 @@ qboolean Sys_ConditionWait(void *condv)
 	for(;;)
 	{
 #if 1
-		success = (WaitForSingleObject(cv->evnt, INFINITE) != WAIT_FAILED);
+		DWORD status = WaitForSingleObject(cv->evnt, ms);
+		success = (status != WAIT_FAILED);
+		late = (status == WAIT_TIMEOUT);	//FTESurf Patch 2741: unless a signal picked us meanwhile
 #else
 		do
 		{
@@ -392,11 +395,26 @@ qboolean Sys_ConditionWait(void *condv)
 			LeaveCriticalSection(&cv->countlock);
 			break;
 		}
+		if (late)
+		{
+			cv->waiters--;
+			success = false;
+			LeaveCriticalSection(&cv->countlock);
+			break;
+		}
 		LeaveCriticalSection(&cv->countlock);
 	}
 
 	EnterCriticalSection(&cv->mainlock); // lock as per condition variable definition
 	return success;
+}
+qboolean Sys_ConditionWait(void *condv)
+{
+	return Sys_ConditionWaitFor(condv, INFINITE);
+}
+qboolean Sys_ConditionWaitMs(void *condv, unsigned int ms)
+{
+	return Sys_ConditionWaitFor(condv, ms);
 }
 
 qboolean Sys_ConditionSignal(void *condv)

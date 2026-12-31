@@ -144,7 +144,8 @@ static int QDECL FSPAK_EnumerateFiles (searchpathfuncs_t *handle, const char *ma
 
 	for (num = 0; num<(int)pak->numfiles; num++)
 	{
-		if (wildcmp(match, pak->files[num].name))
+		// NULL requests complete raw inventory; ordinary wildcards remain per-directory.
+		if (!match || wildcmp(match, pak->files[num].name))
 		{
 			//FIXME: time 0? maybe use the pak's mtime?
 			if (!func(pak->files[num].name, pak->files[num].filelen, 0, parm, handle))
@@ -201,7 +202,7 @@ static int QDECL VFSPAK_ReadBytes (struct vfsfile_s *vfs, void *buffer, int byte
 		bytestoread = vfsp->length - (vfsp->currentpos - vfsp->startpos);
 	if (bytestoread <= 0)
 	{
-		return -1;
+		return 0; // normal bounded EOF; preserve negative parent read failures
 	}
 
 	if (Sys_LockMutex(vfsp->parentpak->mutex))
@@ -331,6 +332,10 @@ searchpathfuncs_t *QDECL FSPAK_LoadArchive (vfsfile_t *file, searchpathfuncs_t *
 	}
 	header.dirofs = LittleLong (header.dirofs);
 	header.dirlen = LittleLong (header.dirlen);
+	if (header.dirofs < (int)sizeof(header) || header.dirlen < 0 ||
+	    (qofs_t)header.dirofs > VFS_GETLEN(packhandle) ||
+	    (qofs_t)header.dirlen > VFS_GETLEN(packhandle) - header.dirofs)
+		return NULL;
 
 	numpackfiles = header.dirlen / sizeof(dpackfile_t);
 
@@ -385,6 +390,29 @@ searchpathfuncs_t *QDECL FSPAK_LoadArchive (vfsfile_t *file, searchpathfuncs_t *
 	pack->pub.GeneratePureCRC = FSPAK_GeneratePureCRC;
 	pack->pub.OpenVFS = FSPAK_OpenVFS;
 	return &pack->pub;
+}
+
+// Compact an unopened archive index to an allowlist before it can enter the search paths.
+searchpathfuncs_t *FSPAK_LoadAssets(vfsfile_t *file, const char *desc, const char *(*assetname)(const char *))
+{
+	searchpathfuncs_t *pub = FSPAK_LoadArchive(file, NULL, desc, desc, NULL);
+	pack_t *pak = (pack_t *)pub;
+	int i, kept = 0;
+	qofs_t len;
+	if (!pak)
+		return NULL;
+	len = VFS_GETLEN(file);
+	for (i = 0; i < pak->numfiles; i++)
+	{
+		const char *mapped = assetname(pak->files[i].name);
+		if (!mapped || (qofs_t)pak->files[i].filepos > len ||
+		    (qofs_t)pak->files[i].filelen > len - pak->files[i].filepos)
+			continue;
+		pak->files[kept] = pak->files[i];
+		Q_strncpyz(pak->files[kept++].name, mapped, sizeof(pak->files[i].name));
+	}
+	pak->numfiles = kept;
+	return pub;
 }
 
 #ifdef PACKAGE_DOOMWAD

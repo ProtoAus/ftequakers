@@ -20,6 +20,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 // cl_main.c  -- client main loop
 
 #include "quakedef.h"
+#include "pm_ag.h"
+#include "pm_stamina.h"
 #include "qkupdate.h"
 #include "winquake.h"
 #include <sys/types.h>
@@ -51,9 +53,9 @@ void Host_FinishLoading(void);
 
 
 cvar_t	cl_crypt_rcon = CVARFD("cl_crypt_rcon", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Controls whether to send a hash instead of sending your rcon password as plain-text. Set to 1 for security, or 0 for backwards compatibility.\nYour command and any responses will still be sent as plain text.\nInstead, it is recommended to use rcon ONLY via dtls/tls/wss connections.");	//CVAR_NOTFROMSERVER prevents evil servers from degrading it to send plain-text passwords.
-cvar_t	rcon_password = CVARF("rcon_password", "", CVAR_NOUNSAFEEXPAND);
+cvar_t	rcon_password = CVARF("rcon_password", "", CVAR_NOUNSAFEEXPAND|CVAR_NOTFROMSERVER);	//FTESurf P1598: a server may not set it
 
-cvar_t	rcon_address = CVARF("rcon_address", "", CVAR_NOUNSAFEEXPAND);
+cvar_t	rcon_address = CVARF("rcon_address", "", CVAR_NOUNSAFEEXPAND|CVAR_NOTFROMSERVER);	//FTESurf: as rcon_password: where rcon sends it
 
 cvar_t	cl_timeout = CVAR("cl_timeout", "60");
 
@@ -64,14 +66,15 @@ cvar_t	cl_disconnectreason = CVARAFD("_cl_disconnectreason", "", /*q3*/"com_erro
 cvar_t	cl_pure		= CVARD("cl_pure", "0", "0=standard quake rules.\n1=clients should prefer files within packages present on the server.\n2=clients should use *only* files within packages present on the server.\nDue to quake 1.01/1.06 differences, a setting of 2 is only reliable with total conversions.\nIf sv_pure is set, the client will prefer the highest value set.");
 cvar_t	cl_sbar		= CVARFC("cl_sbar", "0", CVAR_ARCHIVE, CL_Sbar_Callback);
 cvar_t	cl_hudswap	= CVARF("cl_hudswap", "0", CVAR_ARCHIVE);
-cvar_t	cl_maxfps	= CVARFD("cl_maxfps", "250", CVAR_ARCHIVE, "Sets the maximum allowed framerate. If you're using vsync or want to uncap framerates entirely then you should probably set this to 0. Set cl_yieldcpu 0 if you're trying to benchmark.");
+cvar_t	cl_maxfps	= CVARFD("cl_maxfps", "250", CVAR_ARCHIVE, "Highest frame rate allowed. 0 means no limit (good with vsync). While running a map it is raised to the game tick rate unless cheats are on.");
 //nettest: set to 1 by the engine when the user launched STRAIGHT into a game (+connect / +map / a demo) so
 //MenuQC's m_init can SKIP the menu backdrop (whose own `map` would otherwise clobber the launch command).
 //Must be a REGISTERED cvar (not a Cvar_Get/USERCREATED one) so it survives the post-CL_Init usercreated-cvar
 //reset; CVAR_NOSAVE keeps it out of config.cfg.
 cvar_t	cl_launchintogame = CVARFD("cl_launchintogame", "0", CVAR_NOSAVE|CVAR_NORESET, "Engine-set: 1 when launched with a +connect/+map/demo command-line so the mod menu can skip its backdrop.");
 static cvar_t	cl_maxfps_slop	= CVARFD("cl_maxfps_slop", "3", CVAR_ARCHIVE, "If a frame is delayed (eg because of poor system timer precision), this is how much sooner to pretend the frame happened (in milliseconds). If it is set too low then the average framerate will drop below the target, while too high may result in excessively fast frames.");
-static cvar_t	cl_idlefps	= CVARAFD("cl_idlefps", "60", "cl_maxidlefps"/*dp*/, CVAR_ARCHIVE, "This is the maximum framerate to attain while idle/paused/unfocused.");
+static cvar_t	cl_idlefps	= CVARAFD("cl_idlefps", "60", "cl_maxidlefps"/*dp*/, CVAR_ARCHIVE, "Highest frame rate while paused or the window is not focused. During your own run it is never below the tick rate.");
+static cvar_t	fps_max_menu = CVARAFD("fps_max_menu", "120", "fps_max_ui", CVAR_ARCHIVE, "Highest frame rate in the title menu, when you are not in a game. At least 30. Saves power and heat. 0 uses cl_maxfps there too.");	//FTESurf Patch 2950
 cvar_t	cl_yieldcpu = CVARFD("cl_yieldcpu", "1", CVAR_ARCHIVE, "Attempt to yield between frames. This can resolve issues with certain drivers and background software, but can mean less consistant frame times. Will reduce power consumption/heat generation so should be set on laptops or similar (over-hot/battery powered) devices.");
 cvar_t	cl_nopext	= CVARF("cl_nopext", "0", CVAR_ARCHIVE);
 static cvar_t	cl_pext_mask = CVAR("cl_pext_mask", "0xffffffff");
@@ -107,6 +110,8 @@ cvar_t	cl_splitscreen = CVARD("cl_splitscreen", "0", "Enables splitscreen suppor
 cvar_t	lookspring = CVARFD("lookspring","0", CVAR_ARCHIVE, "Recentre the camera when the mouse-look is released.");
 cvar_t	lookstrafe = CVARFD("lookstrafe","0", CVAR_ARCHIVE, "Mouselook enables mouse strafing.");
 cvar_t	sensitivity = CVARF("sensitivity","10", CVAR_ARCHIVE);
+//FTESurf Patch 2712: the client code reads it. Its description tells that code this engine journals the scale (in_generic.c).
+cvar_t	zoom_sensitivity_ratio = CVARFD("zoom_sensitivity_ratio","1", CVAR_ARCHIVE, "Mouse speed through a scope, times Counter-Strike's own slowing (the scope's field of view over 90). Patch 2712.");
 
 cvar_t cl_staticsounds = CVARF("cl_staticsounds", "1", CVAR_ARCHIVE);
 
@@ -116,6 +121,11 @@ cvar_t	m_forward = CVARF("m_forward","1", CVAR_ARCHIVE);
 cvar_t	m_side = CVARF("m_side","0.8", CVAR_ARCHIVE);
 
 cvar_t	cl_lerp_maxinterval = CVARD("cl_lerp_maxinterval", "0.3", "Maximum interval between keyframes, in seconds. Larger values can result in entities drifting very slowly when they move sporadically.");
+//nettest Patch 155: the receiving half of sv_debug_animrate.  See the note there
+//for why this is not gated on `developer`.  Together they are the only way to
+//tell "the server decided to reverse a sequence" from "the client was told", and
+//those are different claims.
+cvar_t	cl_debug_animrate = CVARD("cl_debug_animrate", "0", "Report entities arriving with a networked animation playback rate (.animrate) that is not 1. Throttled to one line per second.");
 cvar_t	cl_lerp_maxdistance = CVARD("cl_lerp_maxdistance", "200", "Maximum distance that an entity may move between snapshots without being considered as having teleported.");
 cvar_t	cl_lerp_players = CVARD("cl_lerp_players", "0", "Set this to make other players smoother, though it may increase effective latency. Affects only QuakeWorld.");
 cvar_t	cl_predict_players			= CVARD("cl_predict_players", "1", "Clear this cvar to see ents exactly how they are on the server.");
@@ -133,6 +143,10 @@ cvar_t	record_flush = CVARD("record_flush", "0", "If set, explicitly flushes dem
 cvar_t cl_demospeed = CVARF("cl_demospeed", "1", 0);
 cvar_t	cl_demoreel = CVARFD("cl_demoreel", "0", CVAR_SAVE, "When enabled, the engine will begin playing a demo loop on startup.");
 
+#if defined(Q2CLIENT) || defined(Q3CLIENT)
+static cvar_t cl_q2q3_enable = CVARFD("cl_q2q3_enable", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Allows joining Quake II and Quake III servers (a server's reply picks the protocol).\n0: off (default); their replies are ignored. Local games are not affected. 1: on.\nOnly you can set this.");
+#define CL_Q2Q3_OFF_TEXT "Quake II/III servers are off; set cl_q2q3_enable 1 to allow"
+#endif
 cvar_t cl_loopbackprotocol = CVARD("cl_loopbackprotocol", "qw", "Which protocol to use for single-player/the internal client. Should be one of: qw, qwid, nqid, nq, fitz, bjp3, dp6, dp7, auto. If 'auto', will use qw protocols for qw mods, and nq protocols for nq mods.");
 #ifdef FTE_TARGET_WEB
 static cvar_t cl_verify_urischeme = CVARAFD("cl_verify_urischeme", "2", "cl_verify_qwprotocol"/*ezquake, inappropriate for misc schemes*/, CVAR_NOSAVE/*checked at startup, so its only really default.cfg that sets it*/, "0: Do nothing.\n1: Check whether our protocol scheme is registered and prompt the user to register associations.\n2: Always re-register on every startup, without prompting. Sledgehammer style.");
@@ -140,6 +154,14 @@ static cvar_t cl_verify_urischeme = CVARAFD("cl_verify_urischeme", "2", "cl_veri
 static cvar_t cl_verify_urischeme = CVARAFD("cl_verify_urischeme", "0", "cl_verify_qwprotocol"/*ezquake, inappropriate for misc schemes*/, CVAR_NOSAVE/*checked at startup, so its only really default.cfg that sets it*/, "0: Do nothing.\n1: Check whether our protocol scheme is registered and prompt the user to register associations.\n2: Always re-register on every startup, without prompting. Sledgehammer style.");
 #endif
 
+//nettest Patch 141.  See the note at the call site, in the frame loop: this
+//one-shot reload after a map's first drawn frame costs a FULL re-parse of every
+//live shader (~633ms on a 197-material map) to correct a handful of water
+//shaders.  Default 1 keeps the water fix; 0 trades it for the load time.
+cvar_t r_shader_reload_afterframe = CVARD("r_shader_reload_afterframe", "0", "Reload shaders once after the first frame of a map. Can cause a hitch, so normally off. 0 off, 1 on.");
+#ifdef LOADERTHREAD
+static cvar_t cl_upload_budget_ms = CVARD("cl_upload_budget_ms", "4", "Client per-frame main-thread loader budget in milliseconds (0: drain as before; one job can exceed it).");
+#endif
 cvar_t cl_fakeframes = CVARD("cl_fakeframes", "0", "Slow GPU? Want to see higher framerates get reported! Unleash the power of the lie to see much higher framerates! Many people said it couldn't be done, that the people wouldn't accept it, but to hell with the neighsayers and non-believers! WE WANT BIGGER NUMBERS AND WE'RE DAMN WELL GONNA GET THEM!... For best results, combine with an external tool like fluid motion frames...");
 
 
@@ -167,7 +189,151 @@ cvar_t	skin		= CVARAF("skin",		"",			"_cl_playerskin"/*dp*/, CVAR_ARCHIVE | CVAR
 cvar_t	model		= CVARAF("model",		"",			"_cl_playermodel"/*dp*/, CVAR_ARCHIVE | CVAR_USERINFO);
 cvar_t	topcolor	= CVARF("topcolor",		"13",			CVAR_ARCHIVE | CVAR_USERINFO);
 cvar_t	bottomcolor	= CVARF("bottomcolor",	"12",			CVAR_ARCHIVE | CVAR_USERINFO);
-cvar_t	rate		= CVARAFD("rate",		"30000"/*"6480"*/,		"_cl_rate"/*dp*/, CVAR_ARCHIVE | CVAR_USERINFO, "A rough measure of the bandwidth to try to use while playing. Too high a value may result in 'buffer bloat'.");
+cvar_t	rate		= CVARAFD("rate", "200000", "_cl_rate"/*dp*/, CVAR_ARCHIVE | CVAR_USERINFO, "Requested gameplay download rate in bytes/sec. 0 uses the server's limit (unlimited if the server also sets sv_maxrate 0). Use cmd rate to see the effective limit.");
+#ifndef QUAKETC
+//FTESurf Patch 2850: Linux draws with Vulkan by default. default.cfg set "gl" there and configs saved it, chosen or not.
+static cvar_t cl_renderer_default_migrated = CVARFD("cl_renderer_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Whether the old World of Surf OpenGL default on Linux has been migrated.");
+static qboolean cl_renderer_default_migration_pending;
+static cvar_t cl_rate_migrated = CVARFD("cl_rate_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER, "Whether the old World of Surf default rate has been migrated.");
+static qboolean cl_rate_migration_pending;
+static cvar_t cl_shadow_default_migrated = CVARFD("cl_shadow_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Whether the old World of Surf renderer-default shadow value has been migrated.");
+static qboolean cl_shadow_default_migration_pending;
+//FTESurf Patch 2394: r_bloom's default went 0 -> -1 (Patch 2249), on for OpenGL too now; configs saved the old 0.
+static cvar_t cl_bloom_default_migrated = CVARFD("cl_bloom_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Whether the old World of Surf r_bloom default has been migrated.");
+static qboolean cl_bloom_default_migration_pending;
+//FTESurf Patch 2317: vid_minonfocusloss's default went 1 -> 2 (borderless no longer minimizes on alt-tab).
+static cvar_t cl_focus_default_migrated = CVARFD("cl_focus_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Whether the old World of Surf vid_minonfocusloss default has been migrated.");
+static qboolean cl_focus_default_migration_pending;
+//FTESurf Patch 2938: r_mapready_predict's default went 4 -> 10: a slow processor ran out of time on a map's first load.
+static cvar_t cl_prepare_default_migrated = CVARFD("cl_prepare_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Whether the old World of Surf r_mapready_predict default has been migrated.");
+static qboolean cl_prepare_default_migration_pending;
+// Register before startup configs. Old binds and new menu controls must write
+// the same value, even before the first map starts CSQC.
+cvar_t cl_quake_player = CVARAFD("cl_ragdoll_player", "2", "cl_quake_player", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Base model: 1 mounted Quake, otherwise Ragdoll Man. Open Story chapter 8 to equip Beta House in Inventory.");
+static cvar_t cl_ragdoll_settings[] = {
+	CVARAF("cl_ragdoll_skin", "0", "cl_ragman_skin", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_player_scale", "1.33", "cl_quake_player_scale", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_enabled", "1", "cl_quake_ragdoll", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_max", "5", "cl_quake_ragdoll_max", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_fail", "0", "cl_quake_failragdoll", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_crash", "1", "cl_quake_crash", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_remote_crashes", "1", "cl_quake_remote_crashes", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_pileup", "1", "cl_quake_pileup", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_pileup_live", "16", "cl_quake_pileup_live", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_sfx", "1", "cl_quake_sfx", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_impact_volume", "0.8", "cl_quake_impact_volume", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_blood", "1", "cl_quake_blood", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_blood_max", "192", "cl_quake_blood_max", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_clear", "0", "cl_quake_clear", CVAR_NOSAVE),
+	CVARAF("cl_ragdoll_warm", "1", "cl_quake_warm", CVAR_NOSAVE),
+	CVARF("cl_ragdoll_eyes", "1", CVAR_ARCHIVE),
+	CVARF("cl_ragdoll_throw", "0.65", CVAR_ARCHIVE),
+	CVARF("cl_ragdoll_break", "50", CVAR_ARCHIVE),
+	CVARF("cl_ragdoll_cogs", "4", CVAR_ARCHIVE),
+	CVARF("cl_ragdoll_sparks", "1", CVAR_ARCHIVE),
+	CVARF("cl_ragdoll_fade", "2", CVAR_ARCHIVE)
+};
+
+static void CL_QuakeAvatar_f(void)
+{
+	// This is a local preference and a local Steam mount, never a server command.
+	if (Cmd_IsInsecure())
+		return;
+	if (Cmd_Argc() == 2 && !strcmp(Cmd_Argv(1), "off"))
+	{
+		Cbuf_InsertText("seta cl_ragdoll_player 2\n", RESTRICT_LOCAL, false);
+		Con_Printf("Base model: Ragdoll Man. Open Story chapter 8 to equip Beta House in Inventory.\n");
+	}
+	else if (Cmd_Argc() == 1 || (Cmd_Argc() == 2 && !strcmp(Cmd_Argv(1), "on")))
+	{
+		if (!Q_strcasecmp(Cmd_Argv(0), "ragdoll"))
+			Cbuf_InsertText("seta cl_ragdoll_player 2\n", RESTRICT_LOCAL, false);
+		else
+			Cbuf_InsertText("fs_load quake-player\nseta cl_ragdoll_player 1\n", RESTRICT_LOCAL, false);
+	}
+	else
+		Con_Printf("usage: %s [on|off]\n", Cmd_Argv(0));
+}
+
+static void CL_MigrateRateDefault_f(void)
+{
+	if (Cmd_FromGamecode() || Cmd_IsInsecure() || cl_rate_migrated.ival || cl_rate_migration_pending ||
+	    Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+		return;
+	/* Saved configs included the old default even when the player never changed it. */
+	if (!strcmp(rate.string, "30000"))
+		Cvar_Set(&rate, rate.enginevalue);
+	cl_rate_migration_pending = true;
+}
+
+static void CL_MigrateShadowDefault_f(void)
+{
+	extern cvar_t r_shadows;
+	if (Cmd_FromGamecode() || Cmd_IsInsecure() || cl_shadow_default_migrated.ival ||
+	    cl_shadow_default_migration_pending || Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+		return;
+	// Configs saved 0 even if untouched. It meant default (not hard Off) on Vulkan.
+	if (r_shadows.value == 0)
+		Cvar_Set(&r_shadows, "-1");
+	cl_shadow_default_migration_pending = true;
+}
+
+static void CL_MigrateBloomDefault_f(void)
+{
+	cvar_t *bloom = Cvar_FindVar("r_bloom");	// gl_bloom.c, absent from server-only builds
+	if (Cmd_FromGamecode() || Cmd_IsInsecure() || cl_bloom_default_migrated.ival ||
+	    cl_bloom_default_migration_pending || Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+		return;
+	if (bloom && bloom->value == 0)
+		Cvar_Set(bloom, "-1");
+	cl_bloom_default_migration_pending = true;
+}
+
+static void CL_MigrateRendererDefault_f(void)
+{
+#if defined(__linux__) && !defined(ANDROID) && defined(VKQUAKE)
+	extern cvar_t vid_renderer;
+	if (Cmd_FromGamecode() || Cmd_IsInsecure() || cl_renderer_default_migrated.ival ||
+	    cl_renderer_default_migration_pending || Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+		return;
+	if (!strcmp(vid_renderer.string, "gl"))
+	{
+		Cvar_Set(&vid_renderer, "");
+		Con_Printf("World of Surf draws with Vulkan on Linux now. Settings > Video > Renderer changes it back.\n");
+	}
+	cl_renderer_default_migration_pending = true;
+#endif
+}
+
+static void CL_MigrateFocusDefault_f(void)
+{
+	extern cvar_t vid_minonfocusloss;
+	if (Cmd_FromGamecode() || Cmd_IsInsecure() || cl_focus_default_migrated.ival ||
+	    cl_focus_default_migration_pending || Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+		return;
+	// Configs saved the old default 1 even if untouched; it minimized borderless on every alt-tab.
+	if (!strcmp(vid_minonfocusloss.string, "1"))
+		Cvar_Set(&vid_minonfocusloss, vid_minonfocusloss.enginevalue);
+	cl_focus_default_migration_pending = true;
+}
+
+static void CL_MigratePrepareDefault_f(void)
+{
+	extern cvar_t r_mapready_predict;
+	if (Cmd_FromGamecode() || Cmd_IsInsecure() || cl_prepare_default_migrated.ival ||
+	    cl_prepare_default_migration_pending || Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+		return;
+	if (!strcmp(r_mapready_predict.string, "4"))
+		Cvar_Set(&r_mapready_predict, r_mapready_predict.enginevalue);
+	cl_prepare_default_migration_pending = true;
+}
+#endif
 static cvar_t	drate		= CVARFD("drate",		"3000000",	CVAR_ARCHIVE | CVAR_USERINFO, "A rough measure of the bandwidth to try to use while downloading (in bytes per second).");		// :)
 static cvar_t	noaim		= CVARF("noaim",		"",			CVAR_ARCHIVE | CVAR_USERINFO);
 cvar_t	msg			= CVARFD("msg",			"1",		CVAR_ARCHIVE | CVAR_USERINFO, "Filter console prints/messages. Only functions on QuakeWorld servers. 0=pickup messages. 1=death messages. 2=critical messages. 3=chat.");
@@ -184,7 +350,7 @@ cvar_t	cl_chatsound	= CVAR("cl_chatsound","1");
 cvar_t	cl_enemychatsound	= CVAR("cl_enemychatsound", "misc/talk.wav");
 cvar_t	cl_teamchatsound	= CVAR("cl_teamchatsound", "misc/talk.wav");
 
-cvar_t	r_torch					= CVARFD("r_torch",	"0",	CVAR_CHEAT, "Generate a dynamic light at the player's position.");
+cvar_t	r_torch					= CVARFD("r_torch",	"0",	0, "Generate a dynamic light at the player's position.");	//FTESurf Patch 2297: no longer CVAR_CHEAT
 cvar_t	r_rocketlight			= CVARFC("r_rocketlight",	"1", CVAR_ARCHIVE, Cvar_Limiter_ZeroToOne_Callback);
 cvar_t	r_lightflicker			= CVAR("r_lightflicker",	"1");
 cvar_t	cl_r2g					= CVARFD("cl_r2g",	"0", CVAR_ARCHIVE, "Uses progs/grenade.mdl instead of progs/missile.mdl when 1.");
@@ -203,8 +369,28 @@ cvar_t  cl_gunanglez			= CVAR("cl_gunanglez", "0");
 
 cvar_t	cl_proxyaddr			= CVAR("cl_proxyaddr", "");
 cvar_t	cl_sendguid				= CVARD("cl_sendguid", "", "Send a randomly generated 'globally unique' id to servers, which can be used by servers for score rankings and stuff. Different servers will see different guids. Delete the 'qkey' file in order to appear as a different user.\nIf set to 2, all servers will see the same guid. Be warned that this can show other people the guid that you're using.");
+cvar_t	cl_download_threaded	= CVARFD("cl_download_threaded", "1", CVAR_NOTFROMSERVER|CVAR_ARCHIVE, "Download maps and files in the background so the game does not hitch. 0 off, 1 on.");
 cvar_t	cl_downloads			= CVARAFD("cl_downloads", "1", /*q3*/"cl_allowDownload", CVAR_NOTFROMSERVER|CVAR_ARCHIVE, "Allows you to block all automatic downloads.");
 cvar_t	cl_download_csprogs		= CVARFD("cl_download_csprogs", "1", CVAR_NOTFROMSERVER|CVAR_ARCHIVE, "Download updated client gamecode if available. Warning: If you clear this to avoid downloading vm code, you should also clear cl_download_packages.");
+//ftesurf (P282): two halves of "why did my HUD vanish".  Both default OFF so a
+//stock build is byte-identical; cfg/default.cfg turns them on for FTESurf, where
+//the whole HUD is CSQC and losing it silently is a bug report rather than a
+//curiosity.  csqc_warnfail must stay 0 by default because a plain QuakeWorld
+//server legitimately advertises no csprogs, and erroring on every one of those
+//would be noise on somebody else's game.
+cvar_t	csqc_warnfail			= CVARFD("csqc_warnfail", "0", CVAR_NOTFROMSERVER|CVAR_ARCHIVE, "Print a message when the server's client-side game code fails to start. 0 off, 1 on.");
+cvar_t	cl_download_csprogs_selfheal = CVARFD("cl_download_csprogs_selfheal", "0", CVAR_NOTFROMSERVER|CVAR_ARCHIVE, "If the saved client game code does not match the server's, delete it and download it again once. 0 off, 1 on.");
+//ftesurf (P284): the client half of fs_automount. Off by default = today's
+//behaviour exactly, which is that a joining player never mounts the map's
+//dependency pack and gets an untextured map even though they own the game.
+cvar_t	cl_automount			= CVARFD("cl_automount", "0", CVAR_ARCHIVE, "When joining a server, load the map's extra asset pack so textures from other games show up. 0 off, 1 on.");
+//ftesurf (P285): the client decides whether to start CSQC as soon as the modellist
+//is complete, but the server's *csprogs key arrives as a fullserverinfo STUFFTEXT
+//that runs a frame later -- so whether the client game loads is a race, nothing
+//retries it, and losing it costs the whole map's HUD. Measured: "" at the decision
+//point, "0x60a5a738" two seconds afterwards, same connection. Seconds to wait when
+//the key is absent; 0 = off = the old race.
+cvar_t	cl_csqc_waitforserverinfo = CVARFD("cl_csqc_waitforserverinfo", "0", CVAR_ARCHIVE, "Seconds to wait for the server to announce its client game code when joining. 0 does not wait.");
 cvar_t	cl_download_redirection	= CVARFD("cl_download_redirection", "2", CVAR_NOTFROMSERVER|CVAR_ARCHIVE, "Follow download redirection to download packages instead of individual files. Also allows the server to send nearly arbitary download commands.\n2: allows redirection only to named packages files (and demos/*.mvd), which is a bit safer.");
 cvar_t	cl_download_packages	= CVARFD("cl_download_packages", "1", CVAR_NOTFROMSERVER, "0=Do not download packages simply because the server is using them. 1=Download and load packages as needed (does not affect games which do not use this package). 2=Do download and install permanently (use with caution!)");
 cvar_t	requiredownloads		= CVARAFD("cl_download_wait", "1", /*old*/"requiredownloads", CVAR_ARCHIVE, "0=join the game before downloads have even finished (might be laggy). 1=wait for all downloads to complete before joining.");
@@ -342,6 +528,7 @@ static struct
 qboolean	nomaster;
 
 double		oldrealtime;			// last frame run
+double		cl_frametop_sys;		// FTESurf Patch 2390: Sys_DoubleTime() when realtime was last set (Host_Frame)
 int			host_framecount;
 
 qbyte		*host_basepal;
@@ -349,6 +536,8 @@ qbyte		*h2playertranslations;
 
 cvar_t	host_speeds = CVAR("host_speeds","0");		// set for running times
 cvar_t	cl_debug_spikes = CVARD("cl_debug_spikes", "0", "Logs a timing breakdown whenever a client Host_Frame exceeds cl_debug_spike_ms.");
+extern cvar_t r_budget;	//FTESurf Patch 782, cl_screen.c
+extern cvar_t r_spikes;	//FTESurf Patch 1444, cl_screen.c
 cvar_t	cl_debug_spike_ms = CVARD("cl_debug_spike_ms", "2.0", "Frame time threshold, in milliseconds, for cl_debug_spikes logging.");
 
 int			fps_count;
@@ -427,40 +616,107 @@ void CL_UpdateWindowTitle(void)
 void CL_MakeActive(char *gamename)
 {
 	extern int fs_finds;
+	extern qboolean SCR_GamecodeLoadingActive(void);
+	const char *maxvel;
 	if (fs_finds)
 	{
 		Con_DPrintf("%i additional FS searches\n", fs_finds);
 		fs_finds = 0;
 	}
+	P_LoadedCensus("CL_MakeActive begin");	//FTESurf Patch 272: the effect-set census at each step of activation.
+
 	cl.matchgametimestart = 0;
 	cls.state = ca_active;
 
 	//this might be expensive, don't count any of this as time spent *playing* the demo. this avoids skipping the first $LOADDURATION seconds.
 	cl.stillloading = true;
 
+	// Keep the loading card visible through first-frame preparation, not just content loading.
+	if (SCR_GamecodeLoadingActive())
+		SCR_SetLoadingFileNow("preparing the first frame");
+
 	//kill sounds left over from the last map.
+	SCR_LoadTimesStage("purge sounds");
 	S_Purge(true);
 
 	//kill models left over from the last map.
+	SCR_LoadTimesStage("purge models");
 	Mod_Purge(MP_MAPCHANGED);
+	P_LoadedCensus("CL_MakeActive after Mod_Purge");
 
 	//and reload shaders now if needed (this was blocked earlier)
+	SCR_LoadTimesStage("shader reload");
+	shader_reload_why = "CL_ParseServerData/ca_active";
 	Shader_DoReload();
+	P_LoadedCensus("CL_MakeActive after Shader_DoReload");
+	{	//FTESurf Patch 1277: the remembered permutations, after the reload and behind the loading screen
+		void GLSLWarm_MapActive(void);
+		SCR_LoadTimesStage("shader warm list");
+		GLSLWarm_MapActive();
+	}
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+	{
+		void VKBE_SourceWorldMapActive(void);
+		VKBE_SourceWorldMapActive();
+	}
+#endif
+#ifdef GLQUAKE
+	if (qrenderer == QR_OPENGL)
+	{	//FTESurf Patch 1575: the water capture targets, so the first sight of water allocates nothing
+		void GLBE_CaptureTargets_MapActive(void);
+		SCR_LoadTimesStage("capture targets");
+		GLBE_CaptureTargets_MapActive();
+	}
+#endif
+#if defined(GLQUAKE) || defined(VKQUAKE)
+	{
+		void R_WarmSourceModelLights(void);
+		R_WarmSourceModelLights();
+	}
+#endif
+#ifdef CSQC_DAT
+	SCR_LoadTimesStage("qc collector buffers");	//FTESurf Patch 1451: their pages here, not in the first collection
+	CSQC_PrewarmGC();
+#endif
 
 	//and now free any textures that were not still needed.
+	SCR_LoadTimesStage("purge images");
 	Image_Purge();
+	P_LoadedCensus("CL_MakeActive after Image_Purge");
+	SCR_LoadTimesEnd();
 
 	SCR_EndLoadingPlaque();
 	CL_UpdateWindowTitle();
+
+	maxvel = Cvar_ServerValue(Cvar_FindVar("sv_maxvelocity"));
+	if (maxvel)
+	{
+		char quoted[128];
+		Con_Printf("Server sv_maxvelocity: %s\n", COM_QuotedString(maxvel, quoted, sizeof(quoted), true));
+	}
 
 #ifdef MVD_RECORDING
 	if (sv_demoAutoRecord.ival && !sv.mvdrecording && !cls.demorecording && !cls.demoplayback && MVD_CheckSpace(false))
 	{	//don't auto-record if we're already recording... or playing a different demo.
 		extern cvar_t sv_demoAutoPrefix;
-		char timestamp[64];
+		char timestamp[64], dir[MAX_QPATH], file[MAX_QPATH], *c;
 		time_t tm = time(NULL);
 		strftime(timestamp, sizeof(timestamp), "%Y%m%d_%H%M%S", localtime(&tm));
-		Cbuf_AddText(va("record %s%s%s%s_%s\n", sv_demoDir.string, *sv_demoDir.string?"/":"", sv_demoAutoPrefix.string, host_mapname.string, timestamp), RESTRICT_LOCAL);
+		/*Patch 1086: a server can set all three strings (stufftext cvars, its map name) and
+		  this line runs at local level, so a ';' or newline in them was a local command.
+		  Name characters only (no '.', so no ".."); '/' only in sv_demoDir, never leading.*/
+		Q_strncpyz(dir, sv_demoDir.string, sizeof(dir));
+		Q_snprintfz(file, sizeof(file), "%s%s_%s", sv_demoAutoPrefix.string, host_mapname.string, timestamp);
+		for (c = dir; *c; c++)
+			if (!isalnum((unsigned char)*c) && *c != '_' && *c != '-' && *c != '/')
+				*c = '_';
+		for (c = file; *c; c++)
+			if (!isalnum((unsigned char)*c) && *c != '_' && *c != '-')
+				*c = '_';
+		for (c = dir; *c == '/'; c++)
+			;
+		Cbuf_AddText(va("record %s%s%s\n", c, *c?"/":"", file), RESTRICT_LOCAL);
 	}
 #endif
 
@@ -483,16 +739,30 @@ void CL_Quit_f (void)
 {
 	if (!host_initialized)
 		return;
+	if (Cmd_IsInsecure())
+		return;	//only the local user closes the game
 
-	if (forcesaveprompt && strcmp(Cmd_Argv(1), "force"))
-	{
-		forcesaveprompt = false;
-		if (Cmd_Exists("menu_quit"))
-		{
-			Cmd_ExecuteString("menu_quit", RESTRICT_LOCAL);
-			return;
-		}
-	}
+	/*
+	FTESurf Patch 211: `quit` always quits.  No prompt, no menu, no argument.
+
+	The branch that used to sit here handed the whole command to `menu_quit`
+	whenever `forcesaveprompt` was set, unless you spelled `quit force`.  Its one
+	and only setter in the tree is m_options.c:1247 -- applying a PRESET from the
+	engine's built-in options menu, which sets it beside an `fs_restart` because
+	the preset it just applied is not on disk yet.  So the prompt existed to catch
+	one screen's unsaved work.
+
+	FTESurf never opens that screen: its options live in menu.dat and its own
+	settings are written by cfg_save, so `forcesaveprompt` can only ever be false
+	here -- which means deleting this is not a behaviour change today.  It is
+	deleted rather than left because `quit` is BOUND TO F10 (cfg/default.cfg), and
+	a key that quits nine times out of ten and opens a menu the tenth is worse
+	than either.  `exit` is registered as a second name for exactly this function,
+	so the two cannot drift.
+
+	The config is still written: Sys_Quit -> Host_Shutdown -> Cvar_WriteVariables
+	is the path cfg_save_auto rides, and it is below this line, not above it.
+	*/
 
 	TP_ExecTrigger("f_quit", true);
 	Cbuf_Execute();
@@ -804,7 +1074,13 @@ static void CL_SendConnectPacket (netadr_t *to)
 	//fixme: we shouldn't cycle these so much
 	connectinfo.qport = qport.value;
 	if (to->type != NA_LOOPBACK)
-		Cvar_SetValue(&qport, (connectinfo.qport+1)&0xffff);
+	{	//FTESurf P2071: the next connect takes a random qport, not this one plus one
+		qbyte r[2];
+		if (Sys_RandomBytes(r, sizeof(r)))
+			Cvar_SetValue(&qport, (r[0] | (r[1]<<8)) & 0xffff);
+		else
+			Cvar_SetValue(&qport, (connectinfo.qport+1)&0xffff);
+	}
 
 	if (connectinfo.protocol == CP_QUAKE2 && (connectinfo.subprotocol == PROTOCOL_VERSION_R1Q2 || connectinfo.subprotocol == PROTOCOL_VERSION_Q2PRO))
 		connectinfo.qport &= 0xff;
@@ -984,6 +1260,20 @@ static void CL_ResolvedServer(void *vctx, void *data, size_t a, size_t b)
 		return;
 	}
 
+	if (!CL_Q2EAllowed())
+	{	//FTESurf Patch 2089: a q2e address or connectq2e that got this far stops here, not as plain udp.
+		qboolean q2e = connectinfo.mode == CIM_Q2EONLY;
+		for (i = 0; i < ctx->found; i++)
+			if (ctx->adr[i].prot == NP_KEXLAN)
+				q2e = true;
+		if (q2e)
+		{
+			connectinfo.resolving = false;
+			CL_ConnectAbort(CL_Q2E_OFF_TEXT);
+			return;
+		}
+	}
+
 #ifdef HAVE_DTLS
 	for (i = 0; i < ctx->found; i++)
 	{
@@ -1027,6 +1317,23 @@ static void CL_ResolveServer(void *vctx, void *data, size_t a, size_t b)
 
 	COM_AddWork(WG_MAIN, CL_ResolvedServer, ctx, data, a, b);
 }
+#if defined(Q2CLIENT) || defined(Q3CLIENT)
+static qboolean CL_Q2Q3Allowed(void)
+{	//a remote reply may only switch us to Quake II or III code when the player turned that on
+	static float throttle;
+	if (cl_q2q3_enable.ival || net_from.type == NA_LOOPBACK)
+		return true;
+	if (connectinfo.trying && CL_IsPendingServerAddress(&net_from))
+		Con_ThrottlePrintf(&throttle, 0, CON_WARNING CL_Q2Q3_OFF_TEXT "\n");
+	return false;
+}
+#endif
+#ifdef Q3CLIENT
+static qboolean CL_Q3Loaded(void)
+{	//anything that switches to Quake 3 needs the plugin's client half (it may be missing, unloaded, or a server-only build)
+	return q3 && q3->cl.SendConnectPacket && q3->cl.Established && q3->cl.ParseServerMessage;
+}
+#endif
 qboolean CL_IsPendingServerAddress(netadr_t *adr)
 {
 	size_t i;
@@ -1052,6 +1359,71 @@ Resend a connect message if the last one has timed out
 
 =================
 */
+/*FTESurf Patch 2022: CL_ReadPacket can disconnect, but whatever handed it the packet (NET_ReadPackets' loop over the
+  collection, an ICE or stream handler, NET_Tick) goes on using the collection and that connection after it returns.
+  While that runs, closing detaches instead: cls.sockets (or its "conn" route) is let go at once, as before, so a new
+  connection never shares it, and the detached one is closed by CL_ReadPackets once nothing is reading.*/
+static int cl_readingpacket;
+static ftenet_connections_t *cl_detachedcols[8];
+static ftenet_generic_connection_t *cl_detachedconns[8];
+static void CL_CloseSockets(qboolean all)
+{
+	size_t i, j;
+	if (!cls.sockets)
+		return;
+	if (!cl_readingpacket)
+	{
+		if (all)
+			NET_CloseClient();
+#ifdef TCPCONNECT
+		else	//disconnects it, without disconnecting the others.
+			FTENET_AddToCollection(cls.sockets, "conn", NULL, NA_INVALID, NP_DGRAM);
+#endif
+		return;
+	}
+	if (all)
+	{
+		for (i = 0; i < countof(cl_detachedcols) && cl_detachedcols[i]; i++)
+			;
+		if (i == countof(cl_detachedcols))
+			return;	//left open (leaks) rather than freed under a reader
+		cl_detachedcols[i] = cls.sockets;
+		cls.sockets = NULL;
+		return;
+	}
+#ifdef TCPCONNECT
+	for (j = 0; j < MAX_CONNECTIONS; j++)
+		if (cls.sockets->conn[j] && !strcmp(cls.sockets->conn[j]->name, "conn"))
+		{
+			for (i = 0; i < countof(cl_detachedconns) && cl_detachedconns[i]; i++)
+				;
+			if (i == countof(cl_detachedconns))
+				return;
+			cl_detachedconns[i] = cls.sockets->conn[j];
+			cls.sockets->conn[j] = NULL;
+		}
+#endif
+	(void)j;
+}
+static void CL_CloseDetachedSockets(void)
+{
+	size_t i;
+	if (cl_readingpacket)
+		return;
+	for (i = 0; i < countof(cl_detachedconns); i++)	//first: their owner may be a detached collection
+		if (cl_detachedconns[i])
+		{
+			cl_detachedconns[i]->Close(cl_detachedconns[i]);
+			cl_detachedconns[i] = NULL;
+		}
+	for (i = 0; i < countof(cl_detachedcols); i++)
+		if (cl_detachedcols[i])
+		{
+			FTENET_CloseCollection(cl_detachedcols[i]);
+			cl_detachedcols[i] = NULL;
+		}
+}
+
 void CL_CheckForResend (void)
 {
 	char	data[2048];
@@ -1152,7 +1524,14 @@ void CL_CheckForResend (void)
 			}
 #ifdef Q3CLIENT
 			else if (!strcmp(lbp, "q3"))
+			{
+				if (!CL_Q3Loaded())
+				{
+					CL_ConnectAbort("Quake 3 plugin not loaded\n");
+					return;
+				}
 				cls.protocol = CP_QUAKE3;
+			}
 #endif
 #ifdef NQPROT
 			else if (!strcmp(lbp, "random"))
@@ -1436,6 +1815,11 @@ void CL_CheckForResend (void)
 		CL_ConnectAbort ("Illegal server address\n");
 		return;
 	}
+	if ((to->prot == NP_KEXLAN || connectinfo.mode == CIM_Q2EONLY) && !CL_Q2EAllowed())
+	{	//FTESurf Patch 2089: also a reconnect, cl_transfer or retained q2e address: no route, no packet, no other transport.
+		CL_ConnectAbort(CL_Q2E_OFF_TEXT);
+		return;
+	}
 
 	if (!connectinfo.clogged)
 	{
@@ -1492,7 +1876,7 @@ void CL_CheckForResend (void)
 			COM_Parse(com_protocolname.string);
 			if (!strcmp(com_token, "Quake2"))
 			{
-				if (connectinfo.nextadr>3)	//don't create an extra channel until we know our preferred one has failed.
+				if (connectinfo.nextadr>3 && CL_Q2EAllowed())	//don't create an extra channel until we know our preferred one has failed. FTESurf Patch 2089: only with q2e on.
 					contype |= 4; /*q2e's kex lan layer*/
 			}
 			else
@@ -1602,7 +1986,7 @@ void CL_CheckForResend (void)
 		{
 			CL_ConnectAbort ("Unable to connect to %s, giving up\n", cls.servername);
 
-			NET_CloseClient();
+			CL_CloseSockets(true);	//FTESurf Patch 2022: was NET_CloseClient (a KEX or ICE reply runs this inside a read)
 		}
 	}
 }
@@ -1613,6 +1997,14 @@ static void CL_BeginServerConnect(char *chain, int port, qboolean noproxy, enum 
 	const char *schemeend;
 	char *arglist, *c;
 	size_t presize;
+
+	//FTESurf Patch 2089: connectq2e and any q2e:// target only when the player turned q2e on. Refused here, before any
+	//lookup, route or packet, and never tried as a plain udp connect to the same host instead.
+	if ((mode == CIM_Q2EONLY || Q_strcasestr(chain, "q2e://")) && !CL_Q2EAllowed())
+	{
+		CL_ConnectAbort(CL_Q2E_OFF_TEXT);
+		return;
+	}
 
 	Q_strncpyz(cls.serverurl, chain, sizeof(cls.serverurl));
 
@@ -1674,10 +2066,12 @@ static void CL_BeginServerConnect(char *chain, int port, qboolean noproxy, enum 
 					memmove(sl, sl+5, strlen(sl+5)+1);
 				}
 				else if (!strncmp(sl, "/qtvplay", 5))
-				{
-					char buf[256];
+				{	//FTESurf: at the level connect came from, the address as one checked argument
 					*sl = 0;
-					Cmd_ExecuteString(va("qtvplay %s\n", COM_QuotedString(schemeend+3, buf,sizeof(buf), false)), RESTRICT_LOCAL);
+					if (Cmd_OutsideTextSafe(schemeend+3, false) && strlen(schemeend+3) < 1024)
+						Cmd_ExecuteString(va("qtvplay \"%s\"\n", schemeend+3), Cmd_ExecLevel ? Cmd_ExecLevel : RESTRICT_LOCAL);
+					else
+						Con_Printf("connect: that qtvplay address can't be used\n");
 					return;
 				}
 				else if (!strncmp(sl, "/", 1) && (sl[1] == 0 || sl[1]=='?'))
@@ -2019,10 +2413,15 @@ void CL_IRCConnect_f (void)
 #ifdef TCPCONNECT
 void CL_TCPConnect_f (void)
 {
+	if (!Cmd_OutsideTextSafe(Cmd_Argv(1), false) || strlen(Cmd_Argv(1)) > 1024)	//FTESurf P1971: queued again, without the quotes it had
+	{
+		Con_Printf("%s: that address can't be used\n", Cmd_Argv(0));
+		return;
+	}
 	if (!Q_strcasecmp(Cmd_Argv(0), "tlsconnect"))
-		Cbuf_InsertText(va("connect tls://%s", Cmd_Argv(1)), Cmd_ExecLevel, true);
+		Cbuf_InsertText(va("connect \"tls://%s\"", Cmd_Argv(1)), Cmd_ExecLevel, true);
 	else
-		Cbuf_InsertText(va("connect tcp://%s", Cmd_Argv(1)), Cmd_ExecLevel, true);
+		Cbuf_InsertText(va("connect \"tcp://%s\"", Cmd_Argv(1)), Cmd_ExecLevel, true);
 }
 #endif
 
@@ -2040,6 +2439,12 @@ void CL_Rcon_f (void)
 	char	*password;
 	int		i;
 	netadr_t	to;
+
+	if (Cmd_IsInsecure())
+	{	//FTESurf: the player's password signs only what the player typed
+		Con_DPrintf("rcon: only from the player's own console\n");
+		return;
+	}
 
 	i = 1;
 	password = rcon_password.string;
@@ -2158,6 +2563,35 @@ void CL_BlendFog(fogstate_t *result, fogstate_t *oldf, float time, fogstate_t *n
 	FloatInterpolate(oldf->density, nfrac, newf->density, result->density);	//this should be non-linear, but that sort of maths is annoying.
 	VectorInterpolate(oldf->colour, nfrac, newf->colour, result->colour);
 
+	/*
+	  FTESurf Patch 254: under r_fog_linear the two geometry fields change
+	  MEANING, and interpolating them is no longer harmless.
+
+	  In exp/exp2 mode `density` is a rate and 0 means "no fog", so fading it up
+	  from 0 over the one second CL_Fog_f asks for (cl_main.c: `time += 1`) is a
+	  fog that thickens smoothly.  In linear mode `density` is the fog END
+	  DISTANCE and `depthbias` the START, so density 0 does not mean "no fog", it
+	  means "the fog ends at the eye" -- i.e. EVERYTHING is fully fogged.  The
+	  renderer only treats density==0 as off (PERMUTATION_FOG, gl_backend.c), so
+	  every intermediate value along the fade DOES run the shader: one frame in,
+	  end is ~200 units and the screen is solid fog colour, receding over a
+	  second.  That fires on map load and on every entity-I/O fog switch, and it
+	  fires in reverse too -- turning fog off blends 8000 down through 100 before
+	  snapping to 0, so the whiteout happens on the way out as well.
+
+	  So in linear mode the distances snap and only alpha and colour animate.
+	  Alpha is the correct knob for a fade anyway: alpha 0 is exactly "no fog",
+	  at any distance.
+	*/
+	{
+		extern cvar_t r_fog_linear;
+		if (r_fog_linear.ival)
+		{
+			result->density   = newf->density;
+			result->depthbias = newf->depthbias;
+		}
+	}
+
 	result->time = time;
 }
 void CL_ResetFog(int ftype)
@@ -2274,8 +2708,24 @@ void CL_ClearState (qboolean gamestart)
 #endif
 
 	CL_ReconfigureCommands(cls.protocol);
+	CL_NetCapture_Clear();
+	CL_PropRingClear();	//FTESurf P2313: the last connection's command numbers
 
 	CL_UpdateWindowTitle();
+
+	/*FTESurf Patch 202: throw away any open input journal, WITHOUT writing it.  This
+	  is reached by both paths that matter -- the map-change ParseServerData calls and
+	  CL_Disconnect -- and dropping rather than salvaging is the same rule the .view
+	  sidecar already follows: the server discards its half of the recording at
+	  SV_TimerMapInit, so a journal saved here would describe a run whose .rec no
+	  longer exists.*/
+	IN_Journal_Drop();
+
+	/*FTESurf Patch 270: the received-delta counters are indexed by modelindex,
+	  and modelindices are only meaningful within one map's precache list.  Not
+	  clearing them here would carry the previous map's counts across, so the
+	  first second on a new map would read a rate that never happened.*/
+	CL_ClearDeltaCounts();
 
 	CL_AllowIndependantSendCmd(false);	//model stuff could be a problem.
 
@@ -2303,6 +2753,7 @@ void CL_ClearState (qboolean gamestart)
 	CL_ClearCustomTEnts();
 	Surf_ClearSceneCache();
 	CL_WipePersistentDecals();	//nettest: drop cached persistent lit decals on map change / disconnect
+	CL_WorldMesh_Free();	//FTESurf Patch 2717
 #ifdef HEXEN2
 	T_FreeInfoStrings();
 #endif
@@ -2478,11 +2929,14 @@ Sends a disconnect message to the server
 This is also called on Host_Error, so it shouldn't cause any errors
 =====================
 */
+void CL_PasteDrop(void (*give)(const unsigned int *text, int chars, unsigned int vm));
 void CL_Disconnect (const char *reason)
 {
 	qbyte	final[13];
 	int i;
 
+	CL_PasteDrop(NULL);	//cancel clipboard data before either VM or connection changes
+	Key_FooterReset();	//FTESurf: the player footer's actions belong to this connection
 	if (reason)
 		Cvar_Set(&cl_disconnectreason, reason);
 
@@ -2589,6 +3043,7 @@ void CL_Disconnect (const char *reason)
 	cls.signon=0;
 #endif
 	CL_StopUpload();
+	CL_Receipt_Disarm();	//FTESurf Patch 418: an offer to one server, not the next
 
 	CL_FlushClientCommands();
 
@@ -2611,10 +3066,7 @@ void CL_Disconnect (const char *reason)
 		Z_Free(v);
 	}
 
-#ifdef TCPCONNECT
-	//disconnects it, without disconnecting the others.
-	FTENET_AddToCollection(cls.sockets, "conn", NULL, NA_INVALID, NP_DGRAM);
-#endif
+	CL_CloseSockets(false);	//FTESurf Patch 2022: was here directly
 
 	Cvar_ForceSet(&cl_servername, "");
 
@@ -2640,7 +3092,7 @@ void CL_Disconnect_f (void)
 
 	CL_Disconnect (NULL);
 	CL_ConnectAbort(NULL);
-	NET_CloseClient();
+	CL_CloseSockets(true);	//FTESurf Patch 2022: was NET_CloseClient here
 
 	(void)CSQC_UnconnectedInit();
 }
@@ -2725,7 +3177,8 @@ void CL_Users_f (void)
 	{
 		if (cl.players[i].name[0])
 		{
-			Con_TPrintf ("%6i %4i ^[%s\\player\\%i^]\n", cl.players[i].userid, cl.players[i].frags, cl.players[i].name, i);
+			char safename[256];	//FTESurf: the name inside the engine's own link
+			Con_TPrintf ("%6i %4i ^[%s\\player\\%i^]\n", cl.players[i].userid, cl.players[i].frags, Con_LinkSafeName(cl.players[i].name, safename, sizeof(safename)), i);
 			c++;
 		}
 	}
@@ -3035,7 +3488,7 @@ void CL_PakDownloads(int mode)
 	char *s = cl.serverpackhashes;
 	int i;
 
-	if (!cl.serverpakschanged || !mode)
+	if (!cl.serverpakschanged || !mode || !cl.serverpacknames)
 		return;
 
 	Cmd_TokenizeString(cl.serverpacknames, false, false);
@@ -3053,6 +3506,10 @@ void CL_PakDownloads(int mode)
 		sep = strchr(pname, '/');
 		if (!sep || strchr(sep+1, '/'))
 			continue;	//don't try downloading weird ones here... paks inside paks is screwy stuff!
+		//FTESurf Patch 1015: a Source map's own pak (maps/<name>.bsp) is the map, which comes by its own route
+		//(cl_download_mapsrc); asked for here it was refused on every load ("Server permissions deny").
+		if (!Q_strcasecmp(COM_GetFileExtension(pname, NULL), ".bsp"))
+			continue;
 
 		if ((mode&3) != 2)
 		{
@@ -3140,9 +3597,12 @@ void CL_CheckServerInfo(void)
 	s = InfoBuf_ValueForKey(&cl.serverinfo, "allow_skybox");
 	if (!*s)
 		s = InfoBuf_ValueForKey(&cl.serverinfo, "allow_skyboxes");
-	if (!*s)
-		cls.allow_unmaskedskyboxes = (cl.worldmodel && cl.worldmodel->fromgame != fg_quake);
-	else cls.allow_unmaskedskyboxes = !!atoi(s);
+	if (*s)
+		cls.allow_unmaskedskyboxes = !!atoi(s);
+	else if (cl.worldmodel)
+		cls.allow_unmaskedskyboxes = (cl.worldmodel->fromgame != fg_quake);
+	else	//FTESurf Patch 1022: map type not known yet (a map change's serverinfo); flipping it here
+		cls.allow_unmaskedskyboxes = oldskyboxes;	//and back at CL_LoadModels re-parsed every shader
 
 	s = InfoBuf_ValueForKey(&cl.serverinfo, "fbskins");
 	if (*s)
@@ -3205,6 +3665,150 @@ void CL_CheckServerInfo(void)
 		movevars.edgefriction = *s?Q_atof(s):2;
 		if (!(movevars.flags&MOVEFLAG_VALID))
 			movevars.flags = (movevars.flags&~MOVEFLAG_QWEDGEBOX) | (*s?0:MOVEFLAG_QWEDGEBOX);
+		//FTESurf Patch 977: a remote server's live values (its QC publishes them on
+		//change) rather than the connect-time serverdata. A listen server writes the
+		//shared movevars itself, exactly, before every move. After the edge-box
+		//line above, which reads `s` as pm_edgefriction.
+#ifdef HAVE_SERVER
+		if (sv.state != ss_active)
+#endif
+		{
+			const char *v = InfoBuf_ValueForKey(&cl.serverinfo, "sv_accelerate");
+			if (*v) movevars.accelerate = Q_atof(v);
+			v = InfoBuf_ValueForKey(&cl.serverinfo, "sv_airaccelerate");
+			if (*v) movevars.airaccelerate = Q_atof(v);
+			v = InfoBuf_ValueForKey(&cl.serverinfo, "sv_friction");
+			if (*v) movevars.friction = Q_atof(v);
+			v = InfoBuf_ValueForKey(&cl.serverinfo, "sv_stopspeed");
+			if (*v) movevars.stopspeed = Q_atof(v);
+		}
+
+		//FTESurf: Counter-Strike: Source movement (engine/common/pm_player.c).
+		//The client MUST predict with byte-identical parameters or every ramp
+		//rubber-bands, so each one falls back to the same default the server's
+		//SV_SetSourceMoveVars uses rather than to 0.
+		movevars.physicsmode = Q_atoi(InfoBuf_ValueForKey(&cl.serverinfo, "pm_physicsmode"));
+		//No key means an old server: predict its drift, not the new swimmer.
+		movevars.sourceversion = Q_atoi(InfoBuf_ValueForKey(&cl.serverinfo, "pm_sourceversion"));
+		if (movevars.physicsmode == PHYSMODE_AG)
+			movevars.sourceversion = Q_atoi(InfoBuf_ValueForKey(&cl.serverinfo, "pm_agversion"));
+		//Patch 3042: a mover this build has never heard of. Predicting it with another one feels like rubber bands all the
+		//time, so leave and say why. A demo needs no prediction of its own player's keys and still plays.
+		else if (movevars.physicsmode == PHYSMODE_SOURCE && !PMSRC_KNOWN(movevars.sourceversion) &&
+			cls.state >= ca_onserver && !cls.demoplayback)
+		{
+			if (movevars.sourceversion <= PMSRC_OLDMOVER)	//Patch 3054: that movement is gone
+				Host_EndGame("This server runs an older movement (%i), which your World of Surf does not have any more. The server has to be updated.", movevars.sourceversion);
+			Host_EndGame("This server runs movement %i, and your World of Surf only knows them up to %i. Please update and connect again.", movevars.sourceversion, PMSRC_VERSION);
+		}
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_ticrate");
+		movevars.ticrate = *s?Q_atof(s):0.015;
+		{	//Patch 1589: HL2 kinds predict PMSrc with agprofile 0; any other unrated identity refuses (-1).
+			const char *id = InfoBuf_ValueForKey(&cl.serverinfo, "*movementprofile");
+			const pmprofile_t *prof = PM_ProfileByIdentity(id);
+			movevars.profilekind = prof ? prof->kind : PMPROFILE_NONE;
+			movevars.agprofile = PMAg_ProfileRate(id, movevars.sourceversion, movevars.ticrate);
+			if (!movevars.agprofile && *id && !(prof && PM_ProfileHL2(prof->kind) && movevars.physicsmode == PHYSMODE_SOURCE))
+				movevars.agprofile = -1;
+		}
+		//Patch 1591: an older server publishes pm_autobunny 1 but its AG mover never autohops.
+		if (movevars.physicsmode == PHYSMODE_AG && !Q_atoi(InfoBuf_ValueForKey(&cl.serverinfo, "pm_agautohop")))
+			movevars.autobunny = false;
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_maxairspeed");
+		movevars.maxairspeed = *s?Q_atof(s):30;
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_jumpvelocity");
+		movevars.jumpvelocity = *s?Q_atof(s):301.9933774;
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_standablenormal");
+		movevars.standablenormal = *s?Q_atof(s):0.7;
+		//FTESurf Patch 260: same defaults as SV_SetSourceMoveVars, or the client
+		//predicts a climb the server does not run.
+		movevars.ladders = Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_ladders"));
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_ladderdampen");
+		movevars.ladderdampen = (*s && Q_atof(s) > 0)?Q_atof(s):0.2;
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_ladderangle");
+		movevars.ladderangle = (*s && Q_atof(s))?Q_atof(s):-0.707;
+		//FTESurf Patch 280: same default as SV_SetSourceMoveVars (pm_slide ships 1),
+		//or a client would predict a slide the server does not run, or vice versa.
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_slide");
+		movevars.slide = *s?Q_atof(s):1;
+		movevars.bounce = Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_sourcebounce"));
+		//FTESurf: resolved in the same order as SV_SetSourceMoveVars -- pm_maxvelocity
+		//is an optional override and sv_maxvelocity is the real knob, as in Momentum.
+		//sv_maxvelocity only became CVAR_SERVERINFO in build 41; before that the client
+		//could not see it at all, so a map that raised it desynced by construction.
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_maxvelocity");
+		if (!*s || Q_atof(s) <= 0)
+			s = InfoBuf_ValueForKey(&cl.serverinfo, "sv_maxvelocity");
+		movevars.maxvelocity = (*s && Q_atof(s) > 0)?Q_atof(s):3500;
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_standheight");
+		movevars.standheight = *s?Q_atof(s):62;
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_duckheight");
+		movevars.duckheight = *s?Q_atof(s):45;
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_duckspeed");
+		movevars.duckspeed = *s?Q_atof(s):0.34;
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_viewheight");
+		movevars.viewheight = *s?Q_atof(s):64;
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_duckviewheight");
+		movevars.duckviewheight = *s?Q_atof(s):47;
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_viewscale");
+		movevars.viewscale = (*s && Q_atof(s) > 0)?Q_atof(s):0.5;
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_noclipspeed");
+		movevars.noclipspeed = *s?Q_atof(s):4;
+		movevars.noclipsmooth = Q_atoi(InfoBuf_ValueForKey(&cl.serverinfo, "pm_noclipsmooth")) != 0;
+		movevars.stamina = Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_stamina"));
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_staminajumpcost");
+		movevars.staminajumpcost = *s?Q_atof(s):PMSTAMINA_JUMPCOST;
+		movevars.staminalandcost = Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_staminalandcost"));
+		movevars.staminarecovery = PMStamina_Recovery(Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_staminarecovery")));
+		//NOTE the fallback is 1, not 0: pm_normalizejump is the first of these
+		//whose default is non-zero, so the bare Q_atof idiom used for pm_stamina
+		//above would silently predict stock-Source jumps against a normalising
+		//server the moment the key went missing.
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_normalizejump");
+		movevars.normalizejump = *s?Q_atof(s):1;
+		//FTESurf Patch 241.  Bare Q_atof is CORRECT here and is not the bug the
+		//note above describes: this one's engine default is 0, so a missing key
+		//and an absent server agree.  Left explicit so it does not get "fixed"
+		//into a `*s?:1` that would predict the old additive jump.
+		movevars.jumpaddrise = Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_jumpaddrise"));
+		movevars.jumpzoffset = Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_jumpzoffset"));
+		//Fallback 0 = off, matching the engine default: a server that does not
+		//publish this key is one whose walk key is Quake's clientside
+		//cl_movespeedkey, and scaling maxspeed here as well would halve it twice.
+		movevars.walkspeed = Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_walkspeed"));
+		movevars.walkkeyspeed = Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_walkkeyspeed"));	//Patch 3045
+		//FTESurf Patch 172.  ALL FOUR default non-zero, so all four need the
+		//`*s?:` form rather than the bare Q_atof above -- see the note on
+		//pm_normalizejump.  A missing key here would predict ground detection
+		//against a 0-unit trace and a 0-bump move loop, i.e. the client would
+		//believe it was permanently airborne and permanently stuck, which is
+		//about the loudest desync this file can produce.
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_groundtracedist");
+		movevars.groundtracedist = *s?Q_atof(s):2;
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_bumpcount");
+		movevars.bumpcount = *s?Q_atof(s):8;
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_snaptoground");
+		movevars.snaptoground = *s?Q_atof(s):1;
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_groundquadrants");
+		movevars.groundquadrants = *s?Q_atof(s):1;
+		//FTESurf Patch 176.  Both default 1, so both need the `*s?:` form too.
+		//These two decide whether a landing happens at all, so a client that
+		//defaulted them to 0 against a server running them at 1 would predict
+		//itself onto every ramp it rides past.
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_fixslopes");
+		movevars.fixslopes = *s?Q_atof(s):1;
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_fixedges");
+		movevars.fixedges = *s?Q_atof(s):1;
+		//FTESurf Patch 177.  Both non-zero defaults, so both take the `*s?:`
+		//form as well.  pm_fixrampbugs in particular decides whether a stuck
+		//trace is recovered from or stopped on, so a client that defaulted it
+		//to 0 would predict a dead stop on every ramp seam the server rode
+		//straight through - the loudest possible rubber-band, and only on the
+		//ramps that matter.
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_fixrampbugs");
+		movevars.fixrampbugs = *s?Q_atof(s):1;
+		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_rampretrace");
+		movevars.rampretrace = *s?Q_atof(s):0.2;
 	}
 	movevars.coordtype = cls.netchan.netprim.coordtype;
 
@@ -3319,9 +3923,14 @@ void CL_CheckServerInfo(void)
 	if (oldteamplay != cl.teamplay)
 		Skin_FlushPlayers();
 	if (oldwatervis != cls.allow_watervis || oldskyboxes != cls.allow_unmaskedskyboxes)
+	{
+		shader_needreload_why = "watervis/skybox permission";
 		Shader_NeedReload(false);
+	}
 
 	CSQC_ServerInfoChanged();
+
+	P_LoadedCensus("CL_CheckServerInfo");	//FTESurf Patch 272: effect-set census after every serverinfo change.
 }
 
 /*
@@ -3500,6 +4109,15 @@ void CL_SetInfoBlob_f (void)
 		return;
 	}
 
+	//a server has no business choosing which of the client's files become its
+	//userinfo: this reads any gamedir-readable file (up to 64mb) and puts the
+	//CONTENTS on the wire as a base64 blob.  Same shape as condump.  (Patch 483)
+	if (Cmd_IsInsecure())
+	{
+		Con_TPrintf ("%s: not allowed (from server)\n", Cmd_Argv(0));
+		return;
+	}
+
 	data = FS_MallocFile(Cmd_Argv(2), FS_GAME, &fsize);
 	if (!data)
 	{
@@ -3567,7 +4185,7 @@ void CL_Packet_f (void)
 	}
 
 
-	if (Cmd_FromGamecode())	//some mvdsv servers stuffcmd a packet command which lets them know which ip the client is from.
+	if (Cmd_IsInsecure())	//some mvdsv servers stuffcmd a packet command which lets them know which ip the client is from.
 	{						//unfortunatly, 50% of servers are badly configured resulting in them poking local services that THEY MUST NOT HAVE ACCESS TO.
 		const char *addrdesc;
 		const char *realdesc;
@@ -3579,16 +4197,19 @@ void CL_Packet_f (void)
 
 		if (!NET_CompareAdr(&adr, &cls.netchan.remote_address))
 		{
-			if (NET_ClassifyAddress(&adr, &addrdesc) < ASCOPE_LAN)
+			enum addressscope_e scope = NET_ClassifyAddress(&adr, &addrdesc);
+			enum addressscope_e realscope = NET_ClassifyAddress(&cls.netchan.remote_address, &realdesc);
+			if (scope < ASCOPE_LAN || scope < realscope)	//FTESurf: nor a LAN address for a server outside the LAN
 			{
-				if (NET_ClassifyAddress(&cls.netchan.remote_address, &realdesc) < ASCOPE_LAN)
+				if (realscope < ASCOPE_LAN)
 				{	//this isn't necessarily buggy... but its still a potential exploit so we need to block it regardless.
 					Con_Printf (CON_WARNING "Ignoring buggy %s realip request for %s server.\n", addrdesc, realdesc);
+					return;
 				}
 				else
 				{
 					adr = cls.netchan.remote_address;
-					Con_Printf (CON_WARNING "Ignoring buggy %s realip request, sending to %s server instead.\n", addrdesc, realdesc);
+					Con_Printf (CON_WARNING "Ignoring buggy %s realip request, sending to %s server instead.\n", addrdesc, realdesc?realdesc:"this");
 				}
 			}
 		}
@@ -3608,6 +4229,11 @@ void CL_Packet_f (void)
 	send[0] = send[1] = send[2] = send[3] = 0xff;
 
 	l = strlen (in);
+	if (l > sizeof(send)-5)
+	{	//FTESurf: it can come from the server. The escapes only make it shorter.
+		Con_Printf ("packet: contents too long\n");
+		return;
+	}
 	for (i=0 ; i<l ; i++)
 	{
 		if (in[i] == '\\' && in[i+1] == 'n')
@@ -3646,7 +4272,7 @@ void CL_Packet_f (void)
 		return;
 	NET_SendPacket (cls.sockets, out-send, send, &adr);
 
-	if (Cmd_FromGamecode())
+	if (Cmd_IsInsecure())
 	{
 		//realip
 		char *temp = Z_Malloc(strlen(in)+1);
@@ -3666,10 +4292,21 @@ CL_NextDemo
 Called to play the next demo in the demo loop
 =====================
 */
+/*Patch 1086: the playdemo line runs at local level and cl_autodemos is any cvar a server
+  or CSQC can create, so a name is only file characters -- never a quote, ';' or newline.*/
+static qboolean CL_DemoLoopName(const char *s)
+{
+	for (; *s; s++)
+		if (!isalnum((unsigned char)*s) && !strchr("_-./", *s))
+			return false;
+	return true;
+}
+
 void CL_NextDemo (void)
 {
 	cvar_t *cl_autodemos;
 	char	str[1024];
+	const char *name;
 
 	if (cls.demonum < 0)
 		return;		// don't play demos
@@ -3686,10 +4323,17 @@ void CL_NextDemo (void)
 		if (cls.demonum >= Cmd_Argc())
 			cls.demonum = 0;	//restart the loop
 
-		if (!strcmp(Cmd_Argv(cls.demonum), "quit"))
+		name = Cmd_Argv(cls.demonum);
+		if (!strcmp(name, "quit"))
 			Q_snprintfz (str, sizeof(str), "quit\n");
+		else if (CL_DemoLoopName(name))
+			Q_snprintfz (str, sizeof(str), "playdemo \"demos/%s\"\n", name);
 		else
-			Q_snprintfz (str, sizeof(str), "playdemo \"demos/%s\"\n", Cmd_Argv(cls.demonum));
+		{
+			Con_Printf ("demo loop stopped: cl_autodemos names a file with unsafe characters\n");
+			cls.demonum = -1;
+			return;
+		}
 	}
 	else
 	{
@@ -3706,8 +4350,14 @@ void CL_NextDemo (void)
 
 		if (!strcmp(cls.demos[cls.demonum], "quit"))
 			Q_snprintfz (str, sizeof(str), "quit\n");
-		else
+		else if (CL_DemoLoopName(cls.demos[cls.demonum]))
 			Q_snprintfz (str, sizeof(str), "playdemo %s\n", cls.demos[cls.demonum]);
+		else
+		{
+			Con_Printf ("demo loop stopped: startdemos named a file with unsafe characters\n");
+			cls.demonum = -1;
+			return;
+		}
 	}
 	Cbuf_InsertText (str, RESTRICT_LOCAL, false);
 	cls.demonum++;
@@ -3734,6 +4384,11 @@ void CL_Startdemos_f (void)
 {
 	int		i, c;
 
+	if (Cmd_IsInsecure())	//Patch 1086: the loop's playdemo lines run at local level
+	{
+		Con_Printf ("%s: local console only\n", Cmd_Argv(0));
+		return;
+	}
 	c = Cmd_Argc() - 1;
 	if (c > MAX_DEMOS)
 	{
@@ -3762,6 +4417,11 @@ Return to looping demos
 void CL_Demos_f (void)
 {
 	const char *mode = Cmd_Argv(1);
+	if (Cmd_IsInsecure())	//Patch 1086: as startdemos
+	{
+		Con_Printf ("%s: local console only\n", Cmd_Argv(0));
+		return;
+	}
 	if (!strcmp(mode, "idle"))
 	{	//'demos idle' only plays the demos when we're idle.
 		//this can be used for menu backgrounds (engine and menuqc).
@@ -3809,6 +4469,14 @@ void CL_Changing_f (void)
 
 	cls.demoseeking = DEMOSEEK_NOT;	//don't seek over it
 
+	SCR_LoadTimesBegin("server changing map");
+	// A named change used to put up a plaque without a loading stage, so the
+	// menu VM could show a blank screen while the remote server built the map.
+	if (cls.state >= ca_connected)
+	{
+		SCR_SetLoadingStage(LS_CLIENT);
+		SCR_SetLoadingFile("waiting for server map");
+	}
 	if (*mapname)
 		SCR_ImageName(mapname);
 	else
@@ -3886,6 +4554,54 @@ void CL_Reconnect_f (void)
 	CL_BeginServerReconnect();
 }
 
+//ftesurf (P167): Source's `retry`.  In Source this means "put me back into the
+//game I am already in", which on a listen server is a map reload -- and that is
+//the surf-practice gesture: reset the map, keep the session.
+//
+//`reconnect` cannot be used for it.  On a listen server cls.state is
+//ca_connected, so CL_Reconnect_f takes its first branch and sends "new": that
+//re-runs the CLIENT handshake against a server whose entities, doors and
+//triggers have not moved.  The world does not reset, which is the entire point.
+//So: if we are the server, reload the map; otherwise fall through to the
+//reconnect that a remote `retry` should mean anyway.
+void CL_Retry_f (void)
+{
+#ifdef HAVE_SERVER
+	if (sv.state == ss_active)
+	{
+		/*ftesurf (P186): offer it to the mod BEFORE restarting the map.
+
+		  A mod that handles `retry` wants to write its side of the run state to
+		  disk while the world it describes still exists -- the restart below
+		  calls PR_Deinit and CSQC_Shutdown, so nothing at all survives it in
+		  either VM and disk is the only channel.
+
+		  It cannot see this command any other way.  Cmd_ExecuteString returns
+		  the instant an engine command matches (cmd.c), so cmd beats alias beats
+		  cvar beats CSQC -- and PF_cs_registercommand refuses a name that
+		  already exists, so registercommand("retry") from QC is a silent no-op
+		  rather than a shadow.  Offering it here is the only hook there is.
+		  Same idiom the console and menu already use.
+
+		  INSIDE the ss_active test on purpose: a client of a REMOTE server must
+		  not be able to send its mod a "restart the map" gesture for a map that
+		  is not ours to restart, for everyone on it.
+
+		  Returns false when there is no CSQC or no handler, so a mod that does
+		  not want this -- quakers, sharing this tree -- is byte-identical.
+		*/
+#ifdef CSQC_DAT
+		if (CSQC_ConsoleCommand(-1, "retry"))
+			return;
+#endif
+
+		Cbuf_AddText("map_restart\n", RESTRICT_LOCAL);
+		return;
+	}
+#endif
+	CL_Reconnect_f();
+}
+
 static void CL_ConnectionlessPacket_Connection(char *tokens)
 {
 	unsigned int ncflags;
@@ -3947,7 +4663,8 @@ static void CL_ConnectionlessPacket_Connection(char *tokens)
 			else if (!strncmp(com_token, "map=", 4))
 				SCR_ImageName(com_token+4);
 			else if (!strncmp(com_token, "dlserver=", 9))
-				Q_strncpyz(cls.downloadurl, com_token+9, sizeof(cls.downloadurl));
+				;	//FTESurf Patch 1979: ignored: it was never cleared, so it outlived the server that sent it.
+					//A server's own sv_dlURL serverinfo key still works.
 			else if (!strcmp(com_token, STRINGIFY(PROTOCOL_VERSION_Q2EX)))
 				connectinfo.subprotocol = atoi(com_token);
 			else
@@ -4013,15 +4730,19 @@ void CL_ConnectionlessPacket (void)
 	int		c;
 	char	adr[MAX_ADR_SIZE];
 
-	MSG_BeginReading (&net_message, msg_nullnetprim);
-	MSG_ReadLong ();        // skip the -1
+	if (net_message.cursize < 4)
+		return;	//FTESurf: shorter than its own header (the rest would be a previous packet's bytes)
 
-	Cmd_TokenizeString(net_message.data+4, false, false);
-
+	//FTESurf: ended before anything reads it as text, the tokenizer included
 	if (net_message.cursize == sizeof(net_message_buffer))
 		net_message.data[sizeof(net_message_buffer)-1] = '\0';
 	else
 		net_message.data[net_message.cursize] = '\0';
+
+	MSG_BeginReading (&net_message, msg_nullnetprim);
+	MSG_ReadLong ();        // skip the -1
+
+	Cmd_TokenizeString(net_message.data+4, false, false);
 
 #ifdef PLUGINS
 	if (Plug_ConnectionlessClientPacket(net_message.data+4, net_message.cursize-4))
@@ -4102,7 +4823,9 @@ void CL_ConnectionlessPacket (void)
 				if (CL_IsPendingServerAddress(&net_from))
 				{
 					struct dtlspeercred_s cred = {cls.servername}; //FIXME
-					if (!NET_EnsureRoute(cls.sockets, "redir", &cred, data, &adr, true))
+					if ((adr.prot == NP_KEXLAN || Q_strcasestr(data, "q2e://")) && !CL_Q2EAllowed())
+						Con_Printf (CON_ERROR"Unable to redirect to %s: "CL_Q2E_OFF_TEXT"\n", data);	//FTESurf Patch 2089: not followed, not rewritten
+					else if (!NET_EnsureRoute(cls.sockets, "redir", &cred, data, &adr, true))
 						Con_Printf (CON_ERROR"Unable to redirect to %s\n", data);
 					else
 					{
@@ -4155,6 +4878,8 @@ void CL_ConnectionlessPacket (void)
 #ifdef Q3CLIENT
 		if (!strcmp(com_token, "onnectResponse"))
 		{
+			if (!CL_Q3Loaded() || !CL_Q2Q3Allowed())
+				return;	//can't be ours: we never asked for Quake 3 without it
 			connectinfo.protocol = CP_QUAKE3;
 			CL_ConnectionlessPacket_Connection(s);
 			return;
@@ -4163,6 +4888,8 @@ void CL_ConnectionlessPacket (void)
 #ifdef Q2CLIENT
 		if (!strcmp(com_token, "lient_connect"))
 		{
+			if (!CL_Q2Q3Allowed())
+				return;
 			connectinfo.protocol = CP_QUAKE2;
 			CL_ConnectionlessPacket_Connection(s);
 			return;
@@ -4184,6 +4911,13 @@ void CL_ConnectionlessPacket (void)
 		{
 			/*Quake3 - "\xff\xff\xff\xffchallengeResponse challenge [clchallenge protover]" (no \n)*/
 #ifdef Q3CLIENT
+			if (!CL_Q3Loaded())
+			{
+				Con_Printf("\nUnable to connect to Quake3: its plugin is not loaded\n");
+				return;
+			}
+			if (!CL_Q2Q3Allowed())
+				return;
 			if (connectinfo.protocol == CP_QUAKE3 || connectinfo.protocol == CP_UNKNOWN)
 			{
 				/*throttle*/
@@ -4245,6 +4979,8 @@ void CL_ConnectionlessPacket (void)
 			}
 
 #ifdef Q2CLIENT
+			if (!CL_Q2Q3Allowed())
+				return;
 			if (connectinfo.protocol == CP_QUAKE2 || connectinfo.protocol == CP_UNKNOWN)
 			{
 				connectinfo.protocol = CP_QUAKE2;
@@ -4411,7 +5147,7 @@ void CL_ConnectionlessPacket (void)
 			{
 				Cvar_Set(&cl_disconnectreason, va("DTLS is disabled, but server requires it. not connecting\n"));
 				connectinfo.trying = false;
-				Con_Printf("DTLS is disabled, but server requires it. Set ^[/net_enable_dtls 1^] before connecting again.\n");
+				Con_Printf("DTLS is disabled, but server requires it. Set ^[/net_enable_dtls 1%s^] before connecting again.\n", Cmd_LinkTag(NULL, NULL));
 				return;
 			}
 		}
@@ -4545,12 +5281,14 @@ void CL_ConnectionlessPacket (void)
 					Con_Printf("%u.%u.%u.%u:%u\n", b[0], b[1], b[2], b[3], b[5]|(b[4]<<8));
 					b+=6;
 				}
-				else if (*b == '/')
-				{
+				else if (*b == '/' && b+19 <= net_message.data+net_message.cursize)
+				{	//FTESurf: the whole 19-byte record is there
 					b+=1;
 					Con_Printf("[%04x:%04x:%04x:%04x:%04x:%04x:%04x:%04x]:%u\n", (b[0]<<8)|b[1], (b[2]<<8)|b[3], (b[4]<<8)|b[5], (b[6]<<8)|b[7], (b[8]<<8)|b[9], (b[10]<<8)|b[11], (b[12]<<8)|b[13], (b[14]<<8)|b[15], b[17]|(b[16]<<8));
 					b+=18;
 				}
+				else
+					break;	//FTESurf: anything else (or a short record) ends it; it looped here forever
 			}
 			return;
 		}
@@ -4590,7 +5328,7 @@ void CL_ConnectionlessPacket (void)
 				connectinfo.time = 0;	//send a new challenge NOW.
 			}
 			else
-				CL_ConnectAbort("Unable to initialise dtls driver. You may need to adjust tls_provider or disable dtls with ^[/net_enable_dtls 0^]\n");	//this is a local issue, and not a result on remote packets.
+				CL_ConnectAbort("Unable to initialise dtls driver. You may need to adjust tls_provider or disable dtls with ^[/net_enable_dtls 0%s^]\n", Cmd_LinkTag(NULL, NULL));	//this is a local issue, and not a result on remote packets.
 #else
 			Con_Printf ("dtlsopened (unsupported)\n");
 #endif
@@ -4826,13 +5564,20 @@ void CLNQ_ConnectionlessPacket(void)
 void CL_MVDUpdateSpectator (void);
 void CL_WriteDemoMessage (sizebuf_t *msg, int payloadoffset);
 
+static void CL_ReadPacket_Body(void);
 void CL_ReadPacket(void)
 {
-	if (!qrenderer)
+	cl_readingpacket++;	//FTESurf Patch 2022 (a longjmp out is reset in Host_Frame)
+	CL_ReadPacket_Body();
+	cl_readingpacket--;
+}
+static void CL_ReadPacket_Body(void)
+{
+	if (!qrenderer || !cls.sockets)	//a packet before this one can have closed them
 		return;
 
 #ifdef HAVE_DTLS
-	if (*(int *)net_message.data != -1)
+	if (net_message.cursize >= 4 && *(int *)net_message.data != -1)	//FTESurf: a shorter one has no header to read
 		if (NET_DTLS_Decode(cls.sockets))
 			if (!net_message.cursize)
 				return;
@@ -4864,7 +5609,7 @@ void CL_ReadPacket(void)
 	//
 	// remote command packet
 	//
-	if (*(int *)net_message.data == -1)
+	if (net_message.cursize >= 4 && *(int *)net_message.data == -1)
 	{
 		CL_ConnectionlessPacket ();
 		return;
@@ -4967,6 +5712,8 @@ void CL_ReadPacket(void)
 		}
 		MSG_ChangePrimitives(cls.netchan.netprim);
 		CLQW_ParseServerMessage ();
+		CL_NetGraph_Packet();	//FTESurf Patch 1901
+		CL_NetCapture_Packet();
 		break;
 	case CP_UNKNOWN:
 		break;
@@ -4979,13 +5726,19 @@ CL_ReadPackets
 */
 void CL_ReadPackets (void)
 {
+	CL_CloseDetachedSockets();	//FTESurf Patch 2022: one let go during NET_Tick
 	if	(cls.demoplayback != DPB_NONE)
 	{
 		while(CL_GetDemoMessage())
 			CL_ReadPacket();
 	}
 	else
+	{
+		cl_readingpacket++;	//its connections' own code runs between packets too (KEX, ICE replies)
 		NET_ReadPackets(cls.sockets);
+		cl_readingpacket--;
+	}
+	CL_CloseDetachedSockets();
 
 	//
 	// check timeout
@@ -5266,8 +6019,18 @@ void CL_DownloadSize_f(void)
 	size = Cmd_Argv(2);
 	if (!strcmp(size, "e"))
 	{
-		Con_Printf(CON_ERROR"Download of \"%s\" failed. Not found.\n", rname);
-		CL_DownloadFailed(rname, NULL, DLFAIL_SERVERFILE);
+		//FTESurf Patch 1026: a file the game does without (a map's precached sound: bhop_ceaseless
+		//names plar/booster.wav and packs none) says so at developer 1; a required one is an error.
+		qboolean required = cls.download && !stricmp(cls.download->remotename, rname) && (cls.download->flags & (DLLF_REQUIRED|DLLF_VERBOSE));
+		//the not-found chunk usually lands first and has already failed (and freed) the download
+		for (dl = cl.faileddownloads; dl; dl = dl->next)
+			if (!strcmp(dl->rname, rname) && (dl->flags & (DLLF_REQUIRED|DLLF_VERBOSE)))
+				required = true;
+		dl = CL_DownloadFailed(rname, NULL, DLFAIL_SERVERFILE);
+		if (required || (dl->flags & (DLLF_REQUIRED|DLLF_VERBOSE)))
+			Con_Printf(CON_ERROR"Download of \"%s\" failed. Not found.\n", rname);
+		else
+			Con_DPrintf("Download of \"%s\" failed. Not found.\n", rname);
 	}
 	else if (!strcmp(size, "p"))
 	{
@@ -5699,6 +6462,12 @@ void CL_Status_f(void)
 			count++;
 		}
 		Con_Printf("csqc entities    : %i/%i/%i (mem: %.1f%%)\n", count, csqc_world.num_edicts, csqc_world.max_edicts, 100*(float)(csqc_world.progs->stringtablesize/(double)csqc_world.progs->stringtablemaxsize));
+		{	//FTESurf Patch 763
+			extern size_t PR_AddressableNoStringsInfo(pubprogfuncs_t *ppf, unsigned int *blocks);
+			unsigned int blocks;
+			size_t skip = PR_AddressableNoStringsInfo(csqc_world.progs, &blocks);
+			Con_Printf("csqc gc reads    : %.1f MiB of %.1f MiB (%u blocks marked)\n", (csqc_world.progs->stringtablesize - skip)/(1024.0*1024), csqc_world.progs->stringtablesize/(1024.0*1024), blocks);
+		}
 		for (count = 1; count < MAX_CSMODELS; count++)
 			if (!*cl.model_csqcname[count])
 				break;
@@ -5773,6 +6542,11 @@ void CL_Init (void)
 		cls.userinfo[seat].ChangeCTX = &cls.userinfo[seat];
 		cls.userinfo[seat].ChangeCB = CL_UserinfoChanged;
 		InfoBuf_SetStarKey (&cls.userinfo[seat], "*ver", ver);
+		InfoBuf_SetStarKey (&cls.userinfo[seat], "*agmove", "1");
+		InfoBuf_SetStarKey (&cls.userinfo[seat], "*pmsource", STRINGIFY(PMSRC_VERSION));
+		InfoBuf_SetStarKey (&cls.userinfo[seat], "*pmtrial", STRINGIFY(PMSRC_TRIAL_BASE));	//Patch 3042
+		InfoBuf_SetStarKey (&cls.userinfo[seat], "*pmprofile", STRINGIFY(PMPROFILE_CLIENTVERSION));	//Patch 1589; 1591 = AG autohop
+		InfoBuf_SetStarKey (&cls.userinfo[seat], "*phasebin", "1");	//FTESurf Patch 1942: svcfte_sourcephase
 	}
 
 	InitValidation();
@@ -5784,6 +6558,7 @@ void CL_Init (void)
 	CL_InitDlights();
 	PM_Init ();
 	TP_Init();
+	CL_Receipt_Init();	/*FTESurf Patch 417: the run-signing key and rec_sign*/
 
 //
 // register our commands
@@ -5797,6 +6572,7 @@ void CL_Init (void)
 #endif
 	Cvar_Register (&host_speeds, cl_controlgroup);
 	Cvar_Register (&cl_debug_spikes, cl_controlgroup);
+	CL_Discord_Init();	//FTESurf Patch 1691
 	Cvar_Register (&cl_debug_spike_ms, cl_controlgroup);
 
 	Cvar_Register (&cfg_save_name, cl_controlgroup);
@@ -5814,6 +6590,13 @@ void CL_Init (void)
 	Cvar_Register (&cl_backspeed, cl_inputgroup);
 	Cvar_Register (&cl_sidespeed, cl_inputgroup);
 	Cvar_Register (&cl_movespeedkey, cl_inputgroup);
+	Cvar_Register (&in_speedbutton, cl_inputgroup);	//FTESurf
+	{
+		extern cvar_t cl_noclipsmooth, cl_noclipsmooth_time;
+		Cvar_Register(&cl_noclipsmooth, cl_inputgroup);
+		Cvar_Register(&cl_noclipsmooth_time, cl_inputgroup);	//FTESurf Patch 2301
+		CL_SetInfo(0, "ncsmooth", va("%g", bound(50, cl_noclipsmooth_time.value > 0 ? cl_noclipsmooth_time.value : 250, 1500)));
+	}
 	Cvar_Register (&cl_yawspeed, cl_inputgroup);
 	Cvar_Register (&cl_pitchspeed, cl_inputgroup);
 	Cvar_Register (&cl_anglespeedkey, cl_inputgroup);
@@ -5824,6 +6607,7 @@ void CL_Init (void)
 	Cvar_Register (&cl_maxfps,	cl_screengroup);
 	Cvar_Register (&cl_maxfps_slop,	cl_screengroup);
 	Cvar_Register (&cl_idlefps, cl_screengroup);
+	Cvar_Register (&fps_max_menu, cl_screengroup);
 	Cvar_Register (&cl_yieldcpu, cl_screengroup);
 	Cvar_Register (&cl_timeout, cl_controlgroup);
 	Cvar_Register (&cl_vrui_force, cl_controlgroup);
@@ -5831,6 +6615,7 @@ void CL_Init (void)
 	Cvar_Register (&lookspring, cl_inputgroup);
 	Cvar_Register (&lookstrafe, cl_inputgroup);
 	Cvar_Register (&sensitivity, cl_inputgroup);
+	Cvar_Register (&zoom_sensitivity_ratio, cl_inputgroup);
 
 	Cvar_Register (&m_pitch, cl_inputgroup);
 	Cvar_Register (&m_yaw, cl_inputgroup);
@@ -5842,6 +6627,7 @@ void CL_Init (void)
 	Cvar_Register (&rcon_address,	cl_controlgroup);
 
 	Cvar_Register (&cl_lerp_maxinterval, cl_controlgroup);
+	Cvar_Register (&cl_debug_animrate, cl_controlgroup);	//nettest Patch 155
 	Cvar_Register (&cl_lerp_maxdistance, cl_controlgroup);
 	Cvar_Register (&cl_lerp_players, cl_controlgroup);
 	Cvar_Register (&cl_predict_players,	cl_predictiongroup);
@@ -5886,7 +6672,12 @@ void CL_Init (void)
 	Cvar_Register (&r_drawflame, "Item effects");
 
 	Cvar_Register (&cl_downloads, cl_controlgroup);
+	Cvar_Register (&cl_download_threaded, cl_controlgroup);	//FTESurf Patch 1114
 	Cvar_Register (&cl_download_csprogs, cl_controlgroup);
+	Cvar_Register (&csqc_warnfail, cl_controlgroup);				//ftesurf (P282)
+	Cvar_Register (&cl_download_csprogs_selfheal, cl_controlgroup);	//ftesurf (P282)
+	Cvar_Register (&cl_automount, cl_controlgroup);					//ftesurf (P284)
+	Cvar_Register (&cl_csqc_waitforserverinfo, cl_controlgroup);		//ftesurf (P285)
 	Cvar_Register (&cl_download_redirection, cl_controlgroup);
 	Cvar_Register (&cl_download_packages, cl_controlgroup);
 
@@ -5902,6 +6693,20 @@ void CL_Init (void)
 	Cvar_Register (&topcolor,					cl_controlgroup);
 	Cvar_Register (&bottomcolor,				cl_controlgroup);
 	Cvar_Register (&rate,						cl_controlgroup);
+#ifndef QUAKETC
+	Cvar_Register (&cl_rate_migrated,			cl_controlgroup);
+	Cmd_AddCommand ("cl_migrateratedefault", CL_MigrateRateDefault_f);
+	Cvar_Register(&cl_shadow_default_migrated, "client console variables");
+	Cmd_AddCommand ("cl_migrateshadowdefault", CL_MigrateShadowDefault_f);
+	Cvar_Register(&cl_bloom_default_migrated, "client console variables");	//FTESurf Patch 2394
+	Cvar_Register(&cl_prepare_default_migrated, "client console variables");	//FTESurf Patch 2938
+	Cmd_AddCommand ("cl_migratepreparedefault", CL_MigratePrepareDefault_f);
+	Cmd_AddCommand ("cl_migratebloomdefault", CL_MigrateBloomDefault_f);
+	Cvar_Register(&cl_renderer_default_migrated, "client console variables");
+	Cmd_AddCommand ("cl_migraterendererdefault", CL_MigrateRendererDefault_f);	//FTESurf Patch 2850
+	Cvar_Register(&cl_focus_default_migrated, "client console variables");
+	Cmd_AddCommand ("cl_migratefocusdefault", CL_MigrateFocusDefault_f);	//FTESurf Patch 2317
+#endif
 	Cvar_Register (&drate,						cl_controlgroup);
 	Cvar_Register (&msg,						cl_controlgroup);
 #ifdef Q2CLIENT
@@ -5934,10 +6739,17 @@ void CL_Init (void)
 
 	Cvar_Register (&cl_splitscreen,					cl_controlgroup);
 
+#ifdef LOADERTHREAD
+	Cvar_Register (&cl_upload_budget_ms, cl_controlgroup);
+#endif
 	Cvar_Register (&cl_fakeframes,					cl_controlgroup);
+	Cvar_Register (&r_shader_reload_afterframe,		cl_controlgroup);	//nettest Patch 141
 
 #ifndef SERVERONLY
 	Cvar_Register (&cl_loopbackprotocol,			cl_controlgroup);
+#if defined(Q2CLIENT) || defined(Q3CLIENT)
+	Cvar_Register (&cl_q2q3_enable,				cl_controlgroup);
+#endif
 #endif
 	Cvar_Register (&cl_verify_urischeme,			cl_controlgroup);
 
@@ -6009,7 +6821,11 @@ void CL_Init (void)
 #endif
 
 	Cmd_AddCommand ("cl_status", CL_Status_f);
-	Cmd_AddCommandD ("quit", CL_Quit_f, "Use this command when you get angry. Does not save any cvars. Use cfg_save to save settings, or use the menu for a prompt.");
+	Cmd_AddCommandD ("quit", CL_Quit_f, "Closes the game immediately, with no prompt. Archived cvars are still written on the way out; use cfg_save first if you want the rest.");
+	//FTESurf Patch 211: `exit` is the same function, not an alias -- an alias would
+	//be a separate object that a later edit to one could leave disagreeing with the
+	//other, and cmd.c refuses to forward some things through aliases at all.
+	Cmd_AddCommandD ("exit", CL_Quit_f, "Closes the game immediately, with no prompt. Identical to `quit`.");
 
 #if defined(CL_MASTER) && defined(HAVE_PACKET)
 	Cmd_AddCommandAD ("connectbr", CL_ConnectBestRoute_f, CL_Connect_c, "connect address:port\nConnect to a qw server using the best route we can detect.");
@@ -6063,8 +6879,14 @@ void CL_Init (void)
 #endif
 #ifdef HAVE_LEGACY
 	Cmd_AddCommandAD("qwurl", CL_Connect_f, CL_Connect_c, "For compat with ezquake.");
+	Cvar_Register(&cl_quake_player, "Ragdolls");
+	for (seat = 0; seat < countof(cl_ragdoll_settings); seat++)
+		Cvar_Register(&cl_ragdoll_settings[seat], "Ragdolls");
+	Cmd_AddCommandD("ragdoll", CL_QuakeAvatar_f, "Use Ragdoll Man. Open Story chapter 8 to equip the original Beta House in Inventory.");
+	Cmd_AddCommandD("quake", CL_QuakeAvatar_f, "Enable the mounted Quake remaster player, or use quake off for Ragdoll Man.");
 #endif
 	Cmd_AddCommand ("reconnect", CL_Reconnect_f);
+	Cmd_AddCommandD ("retry", CL_Retry_f, "Source-style retry: reloads the current map when we are hosting it, otherwise reconnects to the server.");	//ftesurf P167
 	Cmd_AddCommandAD ("join", CL_Join_f, CL_Connect_c, "Switches away from spectator mode, optionally connecting to a different server.");
 	Cmd_AddCommandAD ("observe", CL_Observe_f, CL_Connect_c, "Switches to spectator mode, optionally connecting to a different server.");
 
@@ -6121,6 +6943,9 @@ void CL_Init (void)
 	Cmd_AddCommandD ("waterfog", CL_Fog_f, "waterfog <density> <red> <green> <blue> <alpha> <depthbias>");
 	Cmd_AddCommandD ("skyroomfog", CL_Fog_f, "skyroomfog <density> <red> <green> <blue> <alpha> <depthbias>");
 	Cmd_AddCommandD ("skygroup", CL_Skygroup_f, "Provides a way to associate a skybox name with a series of maps, so that the requested skybox will override on a per-map basis.");
+#if defined(CSQC_DAT) && defined(AVAIL_GZDEC)
+	Cmd_AddCommandD ("saves_compact", PF_SavesCompact_f, "Makes the save files you already have smaller, in the background. New saves are stored that way by themselves.");	//FTESurf Patch 2727
+#endif
 	Cmd_AddCommandD ("r_imagelist_wad", WAD_ImageList_f, "displays the available wad images.");
 //
 //  Windows commands
@@ -6178,6 +7003,7 @@ NORETURN void VARGS Host_EndGame (const char *message, ...)
 
 	Cvar_Set(&cl_shownet, "0");
 
+	IN_Journal_AbortClose();
 	longjmp (host_abort, 1);
 }
 
@@ -6675,7 +7501,7 @@ done:
 		{
 			//play directly via system path, no prompts needed
 			FS_FixupGamedirForExternalFile(f->fname, loadcommand, sizeof(loadcommand));
-			Cbuf_AddText(va("playdemo \"%s\"\n", loadcommand), RESTRICT_LOCAL);
+			Cbuf_AddOutsideArg("playdemo", loadcommand, true, RESTRICT_LOCAL);	//FTESurf P1971: a file name can hold anything
 		}
 		goto done;
 	}
@@ -6686,11 +7512,13 @@ done:
 		if (FS_FixupGamedirForExternalFile(f->fname, qname, sizeof(qname)) && !Q_strncasecmp(qname, "maps/", 5))
 		{
 			COM_StripExtension(qname+5, loadcommand, sizeof(loadcommand));
-			Cbuf_AddText(va("map \"%s\"\n", loadcommand), RESTRICT_LOCAL);
+			Cbuf_AddOutsideArg("map", loadcommand, true, RESTRICT_LOCAL);	//FTESurf P1971
 			goto done;
 		}
 
-		Q_snprintfz(loadcommand, sizeof(loadcommand), "map \"%s\"\n", shortname);
+		*loadcommand = 0;	//FTESurf P1971: installed, but not started, if its name can't be a command's
+		if (Cmd_OutsideTextSafe(shortname, false))
+			Q_snprintfz(loadcommand, sizeof(loadcommand), "map \"%s\"\n", shortname);
 		Q_snprintfz(displayname, sizeof(displayname), "map: %s", shortname);
 		Q_snprintfz(qname, sizeof(qname), "maps/%s.bsp", shortname);
 	}
@@ -6749,7 +7577,7 @@ done:
 		if (!FS_FixupGamedirForExternalFile(f->fname, loadcommand, sizeof(loadcommand)))
 			Con_TPrintf("%s is not within the current gamedir\n", f->fname);
 		else
-			Cbuf_AddText(va("modelviewer \"%s\"\n", loadcommand), RESTRICT_LOCAL);
+			Cbuf_AddOutsideArg("modelviewer", loadcommand, true, RESTRICT_LOCAL);	//FTESurf P1971
 		goto done;
 	}
 	else if (f->flags & HRF_ARCHIVE)
@@ -6986,7 +7814,6 @@ qboolean Host_RunFile(const char *fname, int nlen, vfsfile_t *file)
 			//we'll chop off any non-auth prefix, its just so we can handle multiple protocols via a single uri scheme.
 			char *t, *cmd, *args;
 			const char *url;
-			char buffer[8192];
 			const char *schemestart = strchr(fname, ':');
 			int schemelen, urilen;
 
@@ -7007,12 +7834,11 @@ qboolean Host_RunFile(const char *fname, int nlen, vfsfile_t *file)
 				slen = strlen(netschemes[i]);
 				if (schemelen == slen && !strncmp(schemestart, netschemes[i], slen))
 				{
-					char quoted[8192];
 					char *t = Z_Malloc(urilen+1);
 					memcpy(t, schemestart, urilen);
 					t[urilen] = 0;
 
-					Cbuf_AddText(va("connect %s\n", COM_QuotedString(t, quoted, sizeof(quoted), false)), RESTRICT_LOCAL);
+					Cbuf_AddOutsideArg("connect", t, false, RESTRICT_LOCAL);	//FTESurf P1971: one argument, or nothing
 
 					if(file)
 						VFS_CLOSE(file);
@@ -7030,7 +7856,6 @@ qboolean Host_RunFile(const char *fname, int nlen, vfsfile_t *file)
 			t[urilen] = 0;
 			url = t+schemelen;
 
-			*buffer = 0;
 			for (args = t+schemelen; *args; args++)
 			{
 				if (*args == '?')
@@ -7048,18 +7873,15 @@ qboolean Host_RunFile(const char *fname, int nlen, vfsfile_t *file)
 				}
 			}
 
-			//quote the url safely.
-			url = COM_QuotedString(url, buffer, sizeof(buffer), false);
-
-			//now figure out what the command actually was
+			//now figure out what the command actually was. FTESurf P1971: the url as one argument, or nothing.
 			if (!Q_strcasecmp(cmd, "join"))
-				Cbuf_AddText(va("join %s\n", url), RESTRICT_LOCAL);
+				Cbuf_AddOutsideArg("join", url, false, RESTRICT_LOCAL);
 			else if (!Q_strcasecmp(cmd, "spectate") || !strcmp(cmd, "observe"))
-				Cbuf_AddText(va("observe %s\n", url), RESTRICT_LOCAL);
+				Cbuf_AddOutsideArg("observe", url, false, RESTRICT_LOCAL);
 			else if (!Q_strcasecmp(cmd, "qtvplay"))
-				Cbuf_AddText(va("qtvplay %s\n", url), RESTRICT_LOCAL);
+				Cbuf_AddOutsideArg("qtvplay", url, false, RESTRICT_LOCAL);
 			else if (!*cmd || !Q_strcasecmp(cmd, "connect"))
-				Cbuf_AddText(va("connect %s\n", url), RESTRICT_LOCAL);
+				Cbuf_AddOutsideArg("connect", url, false, RESTRICT_LOCAL);
 			else
 				Con_Printf("Unknown url command: %s\n", cmd);
 
@@ -7070,6 +7892,13 @@ qboolean Host_RunFile(const char *fname, int nlen, vfsfile_t *file)
 		}
 	}
 
+#ifdef MENU_DAT
+	{	//FTESurf Patch 1746: while the menu's map upload asks for files, a dropped or picked one goes to it
+		qboolean MP_FileDropped(const char *fname, int nlen, vfsfile_t **file);
+		if (MP_FileDropped(fname, nlen, &file))
+			return true;
+	}
+#endif
 	f = Z_Malloc(sizeof(*f) + nlen);
 	memcpy(f->fname, fname, nlen);
 	f->fname[nlen] = 0;
@@ -7101,10 +7930,9 @@ int		nopacketcount;
 void SNDDMA_SetUnderWater(qboolean underwater);
 
 /* When sys_framepacing is active, Host_Frame yields the remaining frame time to
- * the high-precision paced wait (sys_win.c) instead of busy-waiting, regardless
- * of cl_yieldcpu.  Only the native win32 build provides the pacer; everywhere
- * else this is a no-op. */
-#if defined(_WIN32) && !defined(FTE_SDL)
+ * the high-precision paced wait (sys_win.c; sys_linux.c since Patch 1607) instead of busy-waiting, regardless
+ * of cl_yieldcpu.  Elsewhere this is a no-op. */
+#if (defined(_WIN32) || (defined(__linux__) && !defined(ANDROID))) && !defined(FTE_SDL)	//FTESurf Patch 1607: sys_linux.c too
 extern qboolean Sys_FramePacingActive(void);
 extern qboolean Sys_FramePacingAnchor(void);
 extern qboolean Sys_FramePacePresentActive(void);
@@ -7112,14 +7940,94 @@ extern double   Sys_FramePaceAnchorDelay(double interval, double now, double fra
 #define FRAMEPACING_ACTIVE() Sys_FramePacingActive()
 #define FRAMEPACING_ANCHOR() Sys_FramePacingAnchor()
 #define FRAMEPACING_PRESENT() Sys_FramePacePresentActive()
+extern qboolean Sys_FramePacePredictActive(void);
+extern double Sys_FramePacePredictDelay(double fps);
+#define FRAMEPACING_PREDICT() Sys_FramePacePredictActive()
 #define FRAMEPACING_ANCHORDELAY(interval, now, ref) Sys_FramePaceAnchorDelay(interval, now, ref)
 #else
 #define FRAMEPACING_ACTIVE() false
 #define FRAMEPACING_ANCHOR() false
 #define FRAMEPACING_PRESENT() false
+#define FRAMEPACING_PREDICT() false
+#define Sys_FramePacePredictDelay(fps) 0
 #define FRAMEPACING_ANCHORDELAY(interval, now, ref) ((interval) - ((now) - (ref)))
 #endif
 
+/*FTESurf Patch 1936: the server runs sv_cheats 1. cls.allow_cheats alone is not it: every single-player game sets that
+  whatever sv_cheats says. So both: the client's server-derived allowance (never a client cvar; "strict" clears it) and
+  the server's own cheats -- its *cheats star key, or a local server's cvar for protocols without serverinfo.*/
+qboolean CL_ServerSvCheats(void)	//Patch 1938: r_latewarp.c's test cvars ask it too
+{
+	if (!cls.allow_cheats || cls.demoplayback)
+		return false;
+	if (!stricmp(InfoBuf_ValueForKey(&cl.serverinfo, "*cheats"), "on"))
+		return true;
+#ifdef HAVE_SERVER
+	{
+		extern cvar_t sv_cheats;
+		if (sv.state == ss_active && sv_cheats.ival)
+			return true;
+	}
+#endif
+	return false;
+}
+//FTESurf Patch 1472: while playing with the Source mover, a frame cap under its tick rate is raised to it -- below
+//it one usercmd covers two of the movement's whole ticks with one input. Lex, 10 Nov: nobody plays under 66 fps.
+//Patch 1936: every cap goes through here (cl_maxfps, cl_idlefps, minimized, sys_framepacing's grid), and the server's
+//sv_cheats 1 lifts the floor (Lex, 29 Nov: "allow lower BELOW if sv_cheats 1 is on").
+//Patch 2275: cl_tickinput gives every tick its own command at any frame rate (CL_TickSlotCmd), and lowers it to 10,
+//or to 32 command slots a frame for tiny AG slots: past either a frame's extra time is dropped and the run clock
+//falls behind.
+//Patch 2290: the tick-rate floor while the player's own run is armed, timed or recorded, or the focused window shows
+//the game (CL_FPSFloorRun); unfocused, minimized or spectating outside a run keep the player's caps. cl_tickinput's
+//low floor stays (CL_SendCmd's 32 slots).
+static qboolean CL_FPSFloorRun(void)
+{	//an engine spectator sees the tracked player's stats; else WorldofSurf's STAT_FS_SPEC (103: watching someone),
+	//STAT_FS_TIMERSTATE (52) TS_ARMED (1: in the start zone) or TS_RUNNING (2), and STAT_FS_TIMERFLAGS (57)
+	//TF_RECORDING (2), as r_latewarp.c reads it
+	const float *st = cl.playerview[0].statsf;
+	if (cl.playerview[0].spectator || st[103])
+		return false;
+	if (st[52] == 1 || st[52] == 2 || ((int)st[57] & 2))
+		return true;
+	//outside a run: still floored while the window is focused and shown, so a restart followed at once by leaving
+	//the start zone (before TS_ARMED arrives) runs floored; unfocused and minimized keep the player's caps
+	return vid.activeapp && !vid.isminimized;
+}
+float CL_MaxFPSFloor(float fps)
+{
+	float tickfps;
+	if (fps <= 0 || cls.state != ca_active || cls.demoplayback ||
+		(movevars.physicsmode != PHYSMODE_SOURCE && movevars.physicsmode != PHYSMODE_AG) || movevars.ticrate <= 0 ||
+		CL_ServerSvCheats())
+		return fps;
+	if (CL_TickInputActive())
+	{
+		extern float cl_tickslotms;	//cl_input.c
+		float least = (cl_tickslotms > 0 && 1000 / (32 * cl_tickslotms) > 10) ? 1000 / (32 * cl_tickslotms) : 10;
+		return fps < least ? least : fps;
+	}
+	if (!CL_FPSFloorRun())
+		return fps;
+	tickfps = 1.0f / movevars.ticrate;
+	if (movevars.physicsmode == PHYSMODE_AG && tickfps > 250)
+		tickfps = 250;	//Patch 1589: AG batches ticks per command; ag-1000 must not force 1000 fps
+	return fps < tickfps ? tickfps : fps;
+}
+
+extern qboolean r_spikes_on;	//cl_screen.c
+//FTESurf Patch 2656: tells NVIDIA Reflex where this frame reads its input
+static void CL_LowLatencyInput(void)
+{
+#ifdef VKQUAKE
+	extern void VK_LowLatency_Input(void);
+	if (qrenderer == QR_VULKAN)
+		VK_LowLatency_Input();
+#endif
+}
+double cl_framestart, cl_frameinterval;	//FTESurf Patch 2696: Sys_DoubleTime when this frame began, and the time until the next is due (0: no cap)
+double cl_framecap;	//FTESurf Patch 3027: seconds from frame to frame at the cap in force, 0 without one
+qboolean cl_frameuncapped;	//FTESurf Patch 2234: no frame cap this frame (sys_framepacing_uncapped bounds the GPU queue then)
 double Host_Frame (double time)
 {
 	static double		time0 = 0;
@@ -7131,6 +8039,7 @@ double Host_Frame (double time)
 	double newrealtime, spare;
 	float maxfps;
 	qboolean maxfpsignoreserver;
+	qboolean predict;	//FTESurf Patch 1413
 	qboolean idle;
 	static qboolean hadwork;
 	unsigned int vrflags;
@@ -7147,11 +8056,31 @@ double Host_Frame (double time)
 	double spike_clienttime = 0;
 	double spike_gfx = 0;
 	double spike_audio = 0;
+	double hostwork_start;	//FTESurf Patch 782
+	int hostwork_depth;
+	double capturestep;		//FTESurf Patch 1747
+
+	extern int cmd_execdepth;
 
 	RSpeedLocals();
 
+	cmd_execdepth = 0;	//a QC error can leave a command by longjmp (host_abort, mp_abort)
 	if (setjmp (host_abort) )
 	{
+		cl_readingpacket = 0;	//FTESurf Patch 2022: jumped out of a packet; whatever delivered it is gone too
+#ifdef CSQC_DAT
+		{	/*FTESurf Patch 625: if this was a QC error inside the key handler,
+			  the "a device's key is being delivered" flags were jumped past.*/
+			void CSQC_RealKeyAbort(void);
+			CSQC_RealKeyAbort();
+		}
+#endif
+#ifdef MENU_DAT
+		{
+			void MP_HostAbort(void);	//FTESurf Patch 1550: a menu call it jumped out of
+			MP_HostAbort();
+		}
+#endif
 		return 0;			// something bad happened, or the server disconnected
 	}
 
@@ -7160,6 +8089,8 @@ double Host_Frame (double time)
 
 	time = newrealtime - realtime;
 	realtime = newrealtime;
+	cl_frametop_sys = Sys_DoubleTime();	//FTESurf Patch 2390
+	capturestep = time;	//FTESurf Patch 1747: the forced step before cl.gamespeed (SV_Frame applies sv.gamespeed itself)
 
 	if (oldrealtime > realtime)
 		oldrealtime = realtime;
@@ -7170,10 +8101,19 @@ double Host_Frame (double time)
 	spike_enabled = !!cl_debug_spikes.ival;
 	if (spike_enabled)
 		spike_start = Sys_DoubleTime();
+	//FTESurf Patch 782: latched so every RSpeed bracket in this frame agrees; the frame's own work is
+	//timed from here to its end, and an early return between frames adds nothing to it (that is idle)
+	r_speeds_timing = (r_speeds.ival > 1 || r_budget.ival || r_spikes.ival);
+	rspeed_depth = 0;	//every bracket of this frame nests under this one; an unclosed one from before is gone
+	hostwork_start = RSpeed_Begin(&hostwork_depth);
 
 #ifdef WEBCLIENT
 //	FTP_ClientThink();
+	CL_Receipt_Think();
 	HTTP_CL_Think(NULL, NULL);
+#endif
+#if defined(CSQC_DAT) && defined(AVAIL_GZDEC)
+	PF_Pack_Frame();	//FTESurf Patch 2727
 #endif
 
 	if (r_blockvidrestart)
@@ -7190,6 +8130,13 @@ double Host_Frame (double time)
 	if (startuppending)
 		CL_StartCinematicOrMenu();
 
+	/* ftesurf (P186): drain a little of the asset-cache harvest, if one is armed and has
+	stopped growing.  Here rather than at the end of the map load because the CLIENT's texture
+	loads continue after SV_SpawnServer returns, and because a player who loads one map and
+	then quits would otherwise never write a cache at all -- the map-change drain never runs
+	for them.  Bounded per frame (see FS_CACHE_TICK*), so it cannot show up as a hitch. */
+	FS_Cache_Tick();
+
 	if (cl.paused)
 		cl.gametimemark += time;
 
@@ -7202,10 +8149,12 @@ double Host_Frame (double time)
 	//should smooth out a few things, and increase download speeds.
 	if (!cls.timedemo)
 		CL_ReadPackets ();
+	CL_ScriptLapseSync ();	/*FTESurf Patch 1646: publish script lapses counted off the main thread*/
+	CL_PadInputSync ();		/*FTESurf Patch 1694: likewise controller input*/
 
 	if (idle && cl_idlefps.value > 0 && !(vrflags&VRF_OVERRIDEFRAMETIME))
 	{
-		double idlesec = 1.0 / cl_idlefps.value;
+		double idlesec = 1.0 / CL_MaxFPSFloor(cl_idlefps.value);	//FTESurf Patch 1936: unfocused, still one frame a tick
 		if (idlesec > 0.1)
 			idlesec = 0.1; // limit to at least 10 fps
 #ifdef HAVE_MEDIA_ENCODER
@@ -7219,7 +8168,7 @@ double Host_Frame (double time)
 			{
 				RSpeedRemark();
 				SV_Frame();
-				RSpeedEnd(RSPEED_SERVER);
+				RSpeedEnd(RSPEED_SERVERIDLE);	//Patch 782: between frames, outside RSPEED_HOSTWORK
 			}
 			else
 				MSV_PollSlaves();
@@ -7233,7 +8182,9 @@ double Host_Frame (double time)
 #ifdef PLUGINS
 	Plug_Tick();
 #endif
+	cl_readingpacket++;	//FTESurf Patch 2022: ICE delivers packets and transfers from here
 	NET_Tick();
+	cl_readingpacket--;
 	if (spike_enabled)
 		spike_early = Sys_DoubleTime();
 
@@ -7262,21 +8213,59 @@ double Host_Frame (double time)
 		if ((cl_netfps.value>0 || cls.demoplayback || runningindepphys))
 	{	//limit the fps freely, and expect the netfps to cope.
 		maxfpsignoreserver = true;
-		maxfps = cl_maxfps.ival;
+		extern float LateWarp_RenderFPS(float fps);
+		maxfps = CL_MaxFPSFloor(LateWarp_RenderFPS(cl_maxfps.value));
 	}
 	else
 	{
 		maxfpsignoreserver = false;
-		maxfps = (cl_maxfps.ival>0||cls.protocol!=CP_QUAKEWORLD)?cl_maxfps.value:((cl_netfps.value>0)?cl_netfps.value:cls.maxfps);
+		maxfps = CL_MaxFPSFloor((cl_maxfps.ival>0||cls.protocol!=CP_QUAKEWORLD)?cl_maxfps.value:((cl_netfps.value>0)?cl_netfps.value:cls.maxfps));
 		/*gets buggy at times longer than 250ms (and 0/negative, obviously)*/
 		if (maxfps < 4)
 			maxfps = 4;
 	}
 
-	if (vid.isminimized && (maxfps <= 0 || maxfps > 10))
-		maxfps = 10;
+	//FTESurf Patch 2950: not while connecting, loading or playing a demo: there every frame moves things on
+	if (cls.state == ca_disconnected && !connectinfo.trying && !cls.demoplayback && !cls.timedemo && !SCR_GetLoadingStage() &&
+#ifdef HAVE_SERVER
+		!sv.state &&
+#endif
+		fps_max_menu.value > 0)
+	{
+		float menufps = max(30, fps_max_menu.value);
+		if (maxfps <= 0 || maxfps > menufps)
+			maxfps = menufps;
+	}
 
-	if (maxfps > 0
+	if (vid.isminimized)
+	{	//10 fps -- FTESurf Patch 1936: but never under the tick rate in a game (minimized mid-run, the run goes on)
+		float minimizedfps = CL_MaxFPSFloor(10);
+		if (maxfps <= 0 || maxfps > minimizedfps)
+			maxfps = minimizedfps;
+	}
+	cl_frameuncapped = maxfps <= 0;
+	cl_framecap = maxfps > 0 ? 1.0 / maxfps : 0;
+
+	predict = maxfps > 0 && maxfpsignoreserver && !vid.isminimized && !cls.timedemo
+#ifdef HAVE_MEDIA_ENCODER
+		&& Media_Capturing() != 2
+#endif
+		&& !(vrflags&VRF_OVERRIDEFRAMETIME)
+		&& FRAMEPACING_PREDICT();
+	if (!predict)
+		(void)Sys_FramePacePredictDelay(0);	//FTESurf Patch 1413: drops a mode-5 start that never presented
+	if (predict)
+	{	//FTESurf Patch 1413: sys_framepacing 5 starts the frame its predicted render time before its present slot
+		double wait = Sys_FramePacePredictDelay(maxfps);
+		if (wait > 0)
+		{
+			while(COM_DoWork(0, false))
+				;
+			return wait;
+		}
+		spare = 0;
+	}
+	else if (maxfps > 0
 #ifdef HAVE_MEDIA_ENCODER
 		&& Media_Capturing() != 2
 #endif
@@ -7299,6 +8288,8 @@ double Host_Frame (double time)
 		}
 		if (spare > cl_maxfps_slop.ival)
 			spare = cl_maxfps_slop.ival;
+		if (CL_TickInputActive())
+			spare = 0;	//FTESurf Patch 2280: a frame's msecs length is then its drawn length, which the run readers check
 		spare /= 1000;
 		if (spare > 0.5/maxfps)	//don't delay the next by
 			spare = 0.5/maxfps;
@@ -7307,6 +8298,9 @@ double Host_Frame (double time)
 	}
 	else
 		spare = 0;
+	cl_framestart = Sys_DoubleTime();	//FTESurf Patch 2696
+	cl_frameinterval = maxfps > 0 ? 1.0 / maxfps - spare : 0;
+	cl_tickclean = spare == 0;	//FTESurf Patch 2280: no carry into the next frame's time (CL_TickJournal)
 	host_frametime = (realtime-spare - oldrealtime)*cl.gamespeed;
 	oldrealtime = realtime-spare;
 	if (spike_enabled)
@@ -7327,7 +8321,23 @@ double Host_Frame (double time)
 		|| (cls.state < ca_active && worker_flush.ival && COM_HasWork())
 #endif
 		;
+	if (cls.state == ca_active && cl.worldmodel && cl.worldmodel->archive && cl.worldmodel->loadstate == MLS_LOADED && !COM_HasWork())
+		FSZIP_AheadEnd(cl.worldmodel->archive);	//FTESurf Patch 2739: what nothing read by now
+	RSpeedRemark();
+#ifdef LOADERTHREAD
+	{
+		// Pump completed background jobs without turning an entire queue into one
+		// visible frame. Explicit signon/required-resource syncs keep their old semantics.
+		float budget = cl_upload_budget_ms.value;
+		double end = budget > 0 ? Sys_DoubleTime() + min(budget, 100) * 0.001 : 0;
+		while (COM_DoWork(WG_MAIN, false) && worker_flush.ival &&
+			(!end || Sys_DoubleTime() < end))
+			;
+	}
+#else
 	COM_MainThreadWork();
+#endif
+	RSpeedEnd(RSPEED_MAINTHREAD);	//Patch 782
 	if (spike_enabled)
 		spike_work = Sys_DoubleTime();
 
@@ -7335,6 +8345,30 @@ double Host_Frame (double time)
 //		host_frametime = 0.2;
 
 	// get new key events
+	RSpeedRemark();
+	if (r_spikes_on)
+	{	//r_spikes: the input bucket's four steps
+		extern double r_spikes_inus[3];
+		extern qboolean cmd_spikes;
+		double t0 = Sys_DoubleTime(), t1, t2;
+		R_PipelineHud_FrameInput();	//FTESurf Patch 2197
+		CL_LowLatencyInput();
+		Sys_SendKeyEvents ();	//from windowing system (sys_win.c splits pipe and pump)
+		t1 = Sys_DoubleTime();
+		INS_Move();
+		IN_Commands ();
+		t2 = Sys_DoubleTime();
+		cmd_spikes = true;
+		Cbuf_Execute ();
+		cmd_spikes = false;
+		r_spikes_inus[0] += (t1 - t0) * 1000000;
+		r_spikes_inus[1] += (t2 - t1) * 1000000;
+		r_spikes_inus[2] += (Sys_DoubleTime() - t2) * 1000000;
+	}
+	else
+	{
+	R_PipelineHud_FrameInput();	//FTESurf Patch 2197: the frame's input read starts now
+	CL_LowLatencyInput();
 	Sys_SendKeyEvents ();	//from windowing system
 	INS_Move();				//from things that need special polling
 
@@ -7343,6 +8377,9 @@ double Host_Frame (double time)
 
 	// process console commands from said click/button events
 	Cbuf_Execute ();
+	}
+	RSpeedEnd(RSPEED_INPUT);	//Patch 782
+	CL_Discord_Frame();	//FTESurf Patch 1691
 	if (spike_enabled)
 		spike_input = Sys_DoubleTime();
 
@@ -7423,6 +8460,8 @@ double Host_Frame (double time)
 	if (sv.state)
 	{
 		float ohft = host_frametime;
+		extern double sv_capturestep;
+		sv_capturestep = (Media_Capturing() == 2 && !cls.demoplayback)?capturestep:-1;	//FTESurf Patch 1747
 		RSpeedRemark();
 		SV_Frame();
 		RSpeedEnd(RSPEED_SERVER);
@@ -7486,7 +8525,9 @@ double Host_Frame (double time)
 			{
 				RSpeedMark();
 				vid.ime_allow = false;
+				vid.textfield = vid.textkey = false;
 				vrui.enabled |= cl_vrui_force.ival || (vrflags&VRF_UIACTIVE);
+				P_LoadedCensus("frame");	//FTESurf Patch 272: effect-set census once per frame, loading screens included.
 				if (SCR_UpdateScreen())
 					fps_count += 1+max(0, cl_fakeframes.ival);
 				//nettest: connect-time water renders see-through until a shader reload happens AFTER the first frame.
@@ -7496,9 +8537,29 @@ double Host_Frame (double time)
 				//active frame has been drawn, request ONE reload.  shader_reload_needed is consumed at the top of the
 				//NEXT frame's Shader_DoReload (before the world is drawn), so that frame shows corrected water.
 				//cl.servercount (fresh per signon) re-arms it per map; the marker lives in cls (survives the cl wipe).
-				if (cls.state == ca_active && cls.shader_reload_servercount != cl.servercount
+				//nettest Patch 141: MEASURED, and it is the second most expensive
+				//thing in a map load.  Shader_DoReload has no way to reload a
+				//SUBSET, so this one-line request to fix a handful of water
+				//shaders re-parses every live shader on the map:
+				//
+				//  shaders  660ms  reload from CL_ParseServerData/ca_active, 195 live
+				//  shaders  633ms  reload from SCR_UpdateScreen (per frame), 197 live
+				//
+				//on kz_bhop_yonkoma -- 1.3s per map load, of which this is half,
+				//and it scales with the map's material count.  It cannot simply be
+				//deleted: without it the water bug it was written for comes back,
+				//and dropping the OTHER reload instead just moves the same work to
+				//frame 1.  The real fix is a targeted reload, which is its own job.
+				//Until then this is at least a choice you can make: set
+				//r_shader_reload_afterframe 0 to skip it and take the ~600ms, at the
+				//cost of water that stays stale until the next reload.
+				//Patch 1267: off by default. After the activation reload it changed no shader, water
+				//included (a first connect onto surf_hourglass, bikini_bottom, frey_remake).
+				if (r_shader_reload_afterframe.ival
+					&& cls.state == ca_active && cls.shader_reload_servercount != cl.servercount
 					&& cl.worldmodel && cl.worldmodel->loadstate == MLS_LOADED)
 				{
+					shader_needreload_why = "post-first-frame water fixup";
 					Shader_NeedReload(false);
 					cls.shader_reload_servercount = cl.servercount;
 				}
@@ -7591,6 +8652,7 @@ double Host_Frame (double time)
 
 	host_framecount++;
 	cl.lasttime = cl.time;
+	RSpeed_Finish(RSPEED_HOSTWORK, hostwork_start, hostwork_depth);	//Patch 782
 	return 0;
 }
 
@@ -7746,6 +8808,10 @@ void CL_ArgumentOverrides(void)
 	int i;
 	if (COM_CheckParm ("-window") || COM_CheckParm ("-startwindowed"))
 		Cvar_Set(Cvar_FindVar("vid_fullscreen"), "0");
+	//FTESurf Patch 268: "1" is deliberate and unchanged. Under the default
+	//vid_fullscreen_order it now selects BORDERLESS rather than exclusive, which is
+	//the better reading of a bare -fullscreen: it fills the screen without taking
+	//the display mode away from everything else. Either numbering gives a fullscreen.
 	if (COM_CheckParm ("-fullscreen"))
 		Cvar_Set(Cvar_FindVar("vid_fullscreen"), "1");
 
@@ -7781,6 +8847,19 @@ void CL_ArgumentOverrides(void)
 		Cvar_ForceSet(Cvar_FindVar("forceqmenu"), "1");
 }
 
+#ifndef QUAKETC
+static int CL_StartupConfigDepth(const char *name)
+{
+	flocation_t loc;
+	int depth = FS_FLocateFile(name, FSLF_DEEPONFAILURE|FSLF_DONTREFERENCE|FSLF_IGNOREPURE, &loc);
+
+	// Match exec's initial lookup and its refusal to run scripts from addon mounts and maps.
+	if (!loc.search || (loc.search->flags & (SPF_ADDON|SPF_TEMPORARY)))
+		return FDEPTH_MISSING;
+	return depth;
+}
+#endif
+
 //note that this does NOT include commandline.
 void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 {
@@ -7795,15 +8874,13 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 	Cbuf_AddText("alias restart_ents \"changelevel . .\"\n",RESTRICT_LOCAL);
 	Cbuf_AddText("alias restart map_restart\n",RESTRICT_LOCAL);
 	Cbuf_AddText("alias startmap_sp \"map start\"\n", RESTRICT_LOCAL);
-#ifdef QUAKESTATS
-	Cbuf_AddText("alias +attack2 +button3\n", RESTRICT_LOCAL);
-	Cbuf_AddText("alias -attack2 -button3\n", RESTRICT_LOCAL);
-#endif
+	//FTESurf Patch 1646 review 2: +attack2 / -attack2 are commands now (cl_input.c); an alias of them is refused
+	//(an old saved config's `alias +attack2 "+button3"` silently, cmd.c).
 	Cbuf_AddText("cl_warncmd 0\n", RESTRICT_LOCAL);
 	Cbuf_AddText("cvar_purgedefaults\n", RESTRICT_LOCAL);	//reset cvar defaults to their engine-specified values. the tail end of 'exec default.cfg' will update non-cheat defaults to mod-specified values.
 	Cbuf_AddText("cvarreset *\n", RESTRICT_LOCAL);			//reset all cvars to their current (engine) defaults
 #ifdef HAVE_SERVER
-	Cbuf_AddText(va("sv_gamedir \"%s\"\n", FS_GetGamedir(true)), RESTRICT_LOCAL);
+	Cbuf_AddText(va("sv_gamedir \"%s\"\n", FS_GamedirWireName(FS_GetGamedir(true))), RESTRICT_LOCAL);	//FTESurf P1593: *gamedir is the wire spelling
 #endif
 	Cbuf_AddText(resetcommand, RESTRICT_LOCAL);
 	Cbuf_AddText("\n", RESTRICT_LOCAL);
@@ -7813,8 +8890,8 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 	Cbuf_AddText("register_bestweapon reset\n", RESTRICT_LOCAL);
 #endif
 
-	def = COM_FDepthFile("default.cfg", true);	//q2/q3/tc
 #ifdef QUAKETC
+	def = COM_FDepthFile("default.cfg", true);	//q2/q3/tc
 	Cbuf_AddText ("exec default.cfg\n", RESTRICT_LOCAL);
 	if (COM_FDepthFile ("config.cfg", true) <= def)
 		Cbuf_AddText ("exec config.cfg\n", RESTRICT_LOCAL);
@@ -7822,8 +8899,9 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 		Cbuf_AddText ("exec autoexec.cfg\n", RESTRICT_LOCAL);
 #else
 	//who should we imitate?
-	qrc = COM_FDepthFile("quake.rc", true);	//q1
-	hrc = COM_FDepthFile("hexen.rc", true);	//h2
+	def = CL_StartupConfigDepth("default.cfg");	//q2/q3
+	qrc = CL_StartupConfigDepth("quake.rc");	//q1
+	hrc = CL_StartupConfigDepth("hexen.rc");	//h2
 
 	if (qrc <= def && qrc <= hrc && qrc!=FDEPTH_MISSING)
 	{
@@ -7838,12 +8916,12 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 	else
 	{	//they didn't give us an rc file!
 //		int cfg = COM_FDepthFile ("config.cfg", true);
-		int q3cfg = COM_FDepthFile ("q3config.cfg", true);
+		int q3cfg = CL_StartupConfigDepth("q3config.cfg");
+		int cfgdef = CL_StartupConfigDepth("cfg/default.cfg");
 	//	Cbuf_AddText ("bind ` toggleconsole\n", RESTRICT_LOCAL);	//in case default.cfg does not exist. :(
 		//quakers: prefer <gamedir>/cfg/default.cfg so the mod can keep every config in one folder.
-		//Falls back to the root name when absent, so stock games and a cfg-less install boot
-		//exactly as before. Same COM_FileSize idiom the dedicated server already uses below.
-		if (COM_FileSize("cfg/default.cfg") != -1)
+		//Fall back to the root name when there is no local cfg/default.cfg.
+		if (cfgdef != FDEPTH_MISSING)
 			Cbuf_AddText ("exec cfg/default.cfg\n", RESTRICT_LOCAL);
 		else
 			Cbuf_AddText ("exec default.cfg\n", RESTRICT_LOCAL);
@@ -7851,7 +8929,18 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 			Cbuf_AddText ("exec q3config.cfg\n", RESTRICT_LOCAL);
 		else if (!FS_FileIsAddonOnly("config.cfg"))	//nettest: skip a foreign config.cfg from a fs_load addon (mounted game)
 			Cbuf_AddText ("exec config.cfg\n", RESTRICT_LOCAL);
-		if (def!=FDEPTH_MISSING && !FS_FileIsAddonOnly("autoexec.cfg"))	//nettest: ditto — don't run a mounted game's autoexec.cfg
+		else if (*fs_manifest->mainconfig && Q_strcasecmp(fs_manifest->mainconfig, "config.cfg") &&
+			Q_strcasecmp(fs_manifest->mainconfig, "q3config.cfg"))
+		{
+			char quoted[MAX_OSPATH * 2 + 3];
+			// The normal config.cfg exec would also load these named settings.
+			Cbuf_AddText(va("exec %s\n", COM_QuotedString(fs_manifest->mainconfig, quoted, sizeof(quoted), false)), RESTRICT_LOCAL);
+		}
+		// After the saved profile; autoexec and final +set overrides win.
+		// Custom quake.rc/hexen.rc paths keep control of their own config order.
+		if (!Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+			Cbuf_AddText ("cl_migrateratedefault\ncl_migrateshadowdefault\ncl_migratebloomdefault\ncl_migratefocusdefault\ncl_migraterendererdefault\ncl_migratepreparedefault\n", RESTRICT_LOCAL);
+		if ((def != FDEPTH_MISSING || cfgdef != FDEPTH_MISSING) && !FS_FileIsAddonOnly("autoexec.cfg"))
 			Cbuf_AddText ("exec autoexec.cfg\n", RESTRICT_LOCAL);
 	}
 #endif
@@ -7886,6 +8975,39 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 
 	//and disable the 'you have unsaved stuff' prompt.
 	Cvar_Saved();
+#ifndef QUAKETC
+	if (cl_rate_migration_pending)
+	{
+		// Mark the archive after startup's dirty-state reset, for normal autosave.
+		Cvar_Set(&cl_rate_migrated, "1");
+		cl_rate_migration_pending = false;
+	}
+	if (cl_shadow_default_migration_pending)
+	{
+		Cvar_Set(&cl_shadow_default_migrated, "1");
+		cl_shadow_default_migration_pending = false;
+	}
+	if (cl_bloom_default_migration_pending)
+	{
+		Cvar_Set(&cl_bloom_default_migrated, "1");
+		cl_bloom_default_migration_pending = false;
+	}
+	if (cl_renderer_default_migration_pending)
+	{
+		Cvar_Set(&cl_renderer_default_migrated, "1");
+		cl_renderer_default_migration_pending = false;
+	}
+	if (cl_prepare_default_migration_pending)
+	{
+		Cvar_Set(&cl_prepare_default_migrated, "1");
+		cl_prepare_default_migration_pending = false;
+	}
+	if (cl_focus_default_migration_pending)
+	{
+		Cvar_Set(&cl_focus_default_migrated, "1");
+		cl_focus_default_migration_pending = false;
+	}
+#endif
 
 	Ruleset_Scan();
 }
@@ -8130,6 +9252,7 @@ void Host_Init (quakeparms_t *parms)
 
 	Cvar_ParseWatches();
 	host_initialized = true;
+	Log_CrashPath();	//FTESurf Patch 2976
 	forcesaveprompt = false;
 
 #ifdef PLUGINS
@@ -8169,11 +9292,15 @@ void Host_Shutdown(void)
 
 	//disconnect server/client/etc
 	CL_Disconnect_f();
+	CL_Discord_Shutdown();	//FTESurf Patch 1691: closing the pipe clears the presence
 
 	M_Shutdown(true);
 
 #ifdef CSQC_DAT
 	CSQC_Shutdown();
+#endif
+#if defined(CSQC_DAT) && defined(AVAIL_GZDEC)
+	PF_Pack_Shutdown();	//FTESurf Patch 2727
 #endif
 
 	S_Shutdown(true);

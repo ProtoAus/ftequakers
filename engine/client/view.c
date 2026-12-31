@@ -24,6 +24,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "winquake.h"
 #include "glquake.h"
 #include "shader.h"
+#include "com_mesh.h"	//FTESurf Patch 291: galiasinfo_t and Mod_ShaderForSkin, so shader_here can name a model's material
 
 #include <ctype.h> // for isdigit();
 
@@ -167,6 +168,35 @@ static cvar_t	scr_autoid_enemycolour	= CVARD("scr_autoid_enemycolour", STRINGIFY
 #endif
 
 cvar_t	chase_active			= CVAR("chase_active", "0");
+static cvar_t cl_surf_camera = CVARFD("cl_surf_camera", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
+	"Surf camera: 0 = first person with automatic crash views, 1 = third person, 2 = first person without crash views.");
+
+static void V_SurfThirdPerson_f(void)
+{
+	if (Cmd_IsInsecure())
+		return;
+	Cvar_SetValue(&chase_active, 0);
+	Cvar_SetValue(&cl_surf_camera, 1);
+}
+
+static void V_SurfFirstPerson_f(void)
+{
+	if (Cmd_IsInsecure())
+		return;
+	Cvar_SetValue(&chase_active, 0);
+	Cvar_SetValue(&cl_surf_camera, 0);
+#ifdef CSQC_DAT
+	// Leave the current crash without saving a veto on the next one.
+	CSQC_ConsoleCommand(-1, "firstperson");
+#endif
+}
+
+qboolean V_SurfCameraAllowed(playerview_t *pv)
+{
+	return cl_surf_camera.ival != 2 && cls.state == ca_active && !cls.demoplayback &&
+		cl.intermissionmode == IM_NONE && pv && !pv->spectator && pv->viewentity > 0 &&
+		pv->viewentity == pv->playernum + 1 && !r_refdef.fixedview && !r_refdef.recurse;
+}
 cvar_t	chase_back				= CVAR("chase_back", "48");
 cvar_t	chase_up				= CVAR("chase_up", "24");
 cvar_t	chase_right				= CVAR("chase_right", "0");
@@ -388,6 +418,36 @@ cvar_t		v_gammainverted = CVARFCD("v_gammainverted", "0", CVAR_ARCHIVE, V_Gamma_
 cvar_t		v_contrast = CVARAFCD("contrast", "1.0", "v_contrast", CVAR_ARCHIVE, V_Gamma_Callback, "Scales colour values linearly to make your screen easier to see. Setting this to anything but 1 without hardware gamma will reduce your framerates a little.");
 cvar_t		v_contrastboost = CVARFCD("v_contrastboost", "1.0", CVAR_ARCHIVE, V_Gamma_Callback, "Amplifies contrast in dark areas");
 cvar_t		v_brightness = CVARAFCD("brightness", "0.0", "v_brightness", CVAR_ARCHIVE, V_Gamma_Callback, "Brightness is how much 'white' to add to each and every pixel on the screen.");
+cvar_t		v_shadows = CVARAFCD("shadows", "0", "v_shadows", CVAR_ARCHIVE, V_Gamma_Callback, "Lift OpenGL scene shadows, 0..1. Preserves the deepest blacks and highlights; 0 disables. Uses spatial dither, not a raised black floor.");
+
+//FTESurf Patch 883: R_ShutdownRenderer's Mod_Shutdown frees mod_known and cl.worldmodel points into it until
+//R_ApplyRenderer_Load reloads; VID_DeInit, window messages and the new renderer's loads ask in between, so
+//they get the answers taken before the free.
+static qboolean v_worldfreed, v_world_source, v_world_deluxe;
+void V_WorldFreed(qboolean freed)
+{
+	if (freed && !v_worldfreed)	//a second shutdown before the reload must not read the freed model
+	{
+		v_world_source = cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP);
+		v_world_deluxe = cl.worldmodel && cl.worldmodel->lightmaps.deluxemapping;
+	}
+	v_worldfreed = freed;
+}
+qboolean V_WorldIsSource(void)
+{
+	return v_worldfreed ? v_world_source : (cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP));
+}
+qboolean V_WorldHasDeluxe(void)
+{
+	return v_worldfreed ? v_world_deluxe : (cl.worldmodel && cl.worldmodel->lightmaps.deluxemapping);
+}
+
+qboolean V_UseSceneGamma(void)
+{
+	// Source scenes must not depend on OS gamma ramps (or brighten the HUD).
+	return vid_hardwaregamma.ival == 4 ||
+		((qrenderer == QR_OPENGL || qrenderer == QR_VULKAN) && (v_shadows.value > 0 || V_WorldIsSource()));
+}
 
 qbyte		gammatable[256];	// palette is sent through this
 
@@ -727,6 +787,16 @@ void V_SetContentsColor (int contents)
 	int i;
 	playerview_t *pv = r_refdef.playerview;
 	cvar_t *v;
+	extern cvar_t r_sourcewater;
+
+	//Patch 538: Source supplies distance fog, not Quake's orange water tint.
+	//Only plain water: damage/powerups and lava/slime retain their own blends.
+	if (r_sourcewater.ival && cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) &&
+		(contents & FTECONTENTS_WATER) && !(contents & (FTECONTENTS_LAVA|FTECONTENTS_SLIME)))
+	{
+		pv->cshifts[CSHIFT_CONTENTS].percent = 0;
+		return;
+	}
 
 	if (contents & FTECONTENTS_LAVA)
 		v = &v_cshift_lava;
@@ -894,6 +964,13 @@ void V_UpdatePalette (qboolean force)
 	float	ftime;
 	qboolean applied;
 	static double oldtime;
+	static qboolean oldscenegamma;
+	qboolean scenegamma = V_UseSceneGamma();
+	if (scenegamma != oldscenegamma)
+	{
+		force = true;
+		oldscenegamma = scenegamma;
+	}
 	RSpeedMark();
 
 	ftime = cl.time - oldtime;
@@ -962,7 +1039,7 @@ void V_UpdatePalette (qboolean force)
 
 		if (qrenderer)
 		{
-			applied = rf->VID_ApplyGammaRamps (rampsize, allramps);
+			applied = V_UseSceneGamma() ? false : rf->VID_ApplyGammaRamps (rampsize, allramps);
 			if (!applied && r2d_canhwgamma)
 				rf->VID_ApplyGammaRamps (0, NULL);
 			r2d_canhwgamma = applied;
@@ -1320,8 +1397,31 @@ restart:
 		break;
 	}
 }
+static cvar_t v_csgo_viewmodel_fov = CVARFD("r_viewmodel_fov_csgo", "70", CVAR_ARCHIVE,
+	"Viewmodel-only FOV for mounted Legacy knives/arms/pistols; 0 inherits r_viewmodel_fov. Does not change aim/world FOV.");
+static qboolean V_HasLegacyViewmodel(void)
+{
+	int i;
+	const char *name;
+	for (i = 0; i < cl_numvisedicts; i++)
+	{
+		if (!(cl_visedicts[i].flags & RF_WEAPONMODEL) || !cl_visedicts[i].model)
+			continue;
+		name = cl_visedicts[i].model->name;
+		if (!Q_strncasecmp(name, "models/ftesurf/legacy/", sizeof("models/ftesurf/legacy/")-1) ||
+			(!Q_strncasecmp(name, "models/weapons/v_knife_", 23) &&
+			 Q_strcasecmp(name, "models/weapons/v_knife_t.mdl")) ||
+			!Q_strcasecmp(name, "models/weapons/v_knife.mdl") ||
+			!Q_strncasecmp(name, "models/weapons/v_models/arms/", 28) ||
+			!Q_strcasecmp(name, "models/weapons/ct_arms.mdl") ||
+			!Q_strcasecmp(name, "models/weapons/t_arms.mdl"))
+			return true;
+	}
+	return false;
+}
 void V_ApplyAFov(playerview_t *pv)
 {
+	qboolean legacy = V_HasLegacyViewmodel() && isfinite(v_csgo_viewmodel_fov.value) && v_csgo_viewmodel_fov.value > 0;
 	//explicit fov overrides aproximate fov.
 	//aproximate fov is our regular fov value. explicit is settable by gamecode for weird aspect ratios
 	if (!r_refdef.fov_x || !r_refdef.fov_y)
@@ -1343,9 +1443,16 @@ void V_ApplyAFov(playerview_t *pv)
 		V_CalcAFov(afov, &r_refdef.fov_x, &r_refdef.fov_y, (r_refdef.vrect.width*r_refdef.pxrect.width)/vid.fbvwidth, (r_refdef.vrect.height*r_refdef.pxrect.height)/vid.fbvheight);
 	}
 
-	if (!r_refdef.fovv_x || !r_refdef.fovv_y)
+	if (r_refdef.viewmodel_afov < 0)
 	{
-		float afov = scr_fov_viewmodel.value;
+		r_refdef.fovv_x = r_refdef.fov_x;
+		r_refdef.fovv_y = r_refdef.fov_y;
+	}
+	else if (r_refdef.viewmodel_afov > 0)
+		V_CalcAFov(r_refdef.viewmodel_afov, &r_refdef.fovv_x, &r_refdef.fovv_y, (r_refdef.vrect.width*r_refdef.pxrect.width)/vid.fbvwidth, (r_refdef.vrect.height*r_refdef.pxrect.height)/vid.fbvheight);
+	else if (legacy || !r_refdef.fovv_x || !r_refdef.fovv_y)
+	{
+		float afov = legacy ? v_csgo_viewmodel_fov.value : scr_fov_viewmodel.value;
 		if (afov)
 			V_CalcAFov(afov, &r_refdef.fovv_x, &r_refdef.fovv_y, (r_refdef.vrect.width*r_refdef.pxrect.width)/vid.fbvwidth, (r_refdef.vrect.height*r_refdef.pxrect.height)/vid.fbvheight);
 		else
@@ -1357,8 +1464,10 @@ void V_ApplyAFov(playerview_t *pv)
 
 	if (r_refdef.useperspective)
 	{
+		// An explicit CSQC scene (e.g. a close portal) may need a subunit
+		// near plane. Keep the normal camera's historical 1-unit floor.
 		if (r_refdef.mindist < 1)
-			r_refdef.mindist = 1;
+			r_refdef.mindist = (r_refdef.flags & RDF_EXPLICITMINDIST) && r_refdef.mindist > 0 ? max(1.0f/64, r_refdef.mindist) : 1;
 		if (r_refdef.maxdist && r_refdef.maxdist < 100)
 			r_refdef.maxdist = 0;	//small values should just use infinite.
 	}
@@ -1575,12 +1684,17 @@ void V_ClearRefdef(playerview_t *pv)
 	r_refdef.fov_y = 0;
 	r_refdef.fovv_x = 0;
 	r_refdef.fovv_y = 0;
+	r_refdef.viewmodel_afov = 0;
+	r_refdef.motionvel_known = false;	//FTESurf Patch 2276
+	VectorClear(r_refdef.motionvel);
 	r_refdef.projectionoffset[0] = r_refdef.projectionoffset[1] = 0;
 
 	r_refdef.drawsbar = (cl.intermissionmode == IM_NONE);
 	r_refdef.flags = 0;
+	r_refdef.externalview = false;
 
 	r_refdef.skyroom_enabled = false;
+	r_refdef.skyroom_scale = 0;	//FTESurf Patch 758: only CSQC's call this frame sets it
 	r_refdef.firstvisedict = 0;	//just in case.
 
 	r_refdef.areabitsknown = false;
@@ -1607,6 +1721,7 @@ static void V_CalcFixedRefDef (playerview_t *pv)
 // refresh position from fixed origin
 	VectorCopy(r_refdef.fixedvieworg, r_refdef.vieworg);
 
+	r_refdef.flags &= ~RDF_EXPLICITMINDIST;
 	r_refdef.useperspective = true;
 	r_refdef.mindist = bound(0.1, gl_mindist.value, 4);
 	r_refdef.maxdist = gl_maxdist.value;
@@ -1628,10 +1743,32 @@ V_CalcRefdef
 
 ==================
 */
+static float V_SourcePracticeEye(const vec3_t feet, const vec3_t gravity, float height)
+{
+	vec3_t start, end, hit;
+	float limit;
+	if (height <= 0)
+		return height;
+	/* Query the existing collision world at the PRESENTED position, not the
+	   ahead-of-camera body's roof. Start inside the body, below the eye. */
+	VectorMA(feet, -height * 0.5f, gravity, start);
+	VectorMA(feet, -(height + 12), gravity, end);
+	if (CL_TraceLineProps(start, end, hit, NULL, NULL) < 1)
+	{
+		/* Same Source head clearance and existing scalar bound as P916/917.
+		   No movement state, command globals or captured fields are written. */
+		limit = -DotProduct(hit, gravity) - 12;
+		return PMPlayer_DrawnEye(height, limit, -DotProduct(feet, gravity));
+	}
+	return height;
+}
+
 void V_CalcRefdef (playerview_t *pv)
 {
 	float		bob;
-	float		viewheight;
+	float		viewheight, practiceheight;
+	vec3_t		practiceoffset;
+	qboolean	practiceview;
 
 	if (r_refdef.fixedview)
 	{
@@ -1664,7 +1801,13 @@ void V_CalcRefdef (playerview_t *pv)
 
 // refresh position from simulated origin
 	VectorCopy (pv->simorg, r_refdef.vieworg);
+	/* P1138: interpolate the camera, not the shared body/input/HUD state.
+	   Apply before the gun, portal, chase-camera and skyroom calculations. */
+	practiceview = CL_GetSourcePracticeViewOffset(pv, practiceoffset, &practiceheight);
+	if (practiceview)
+		VectorAdd(r_refdef.vieworg, practiceoffset, r_refdef.vieworg);
 
+	r_refdef.flags &= ~RDF_EXPLICITMINDIST;
 	r_refdef.useperspective = true;
 	r_refdef.mindist = bound(0.1, gl_mindist.value, 4);
 	r_refdef.maxdist = gl_maxdist.value;
@@ -1681,7 +1824,9 @@ void V_CalcRefdef (playerview_t *pv)
 	V_CalcViewRoll (pv);
 	V_AddIdle (pv);
 
-	viewheight = pv->viewheight;
+	/* Historical feet and eye height are one presentation sample. Mixing in
+	   the newest duck/roof eye height repeatedly kicks a delayed camera. */
+	viewheight = practiceview ? practiceheight : pv->viewheight;
 	if (viewheight == DEFAULT_VIEWHEIGHT && cls.protocol == CP_QUAKEWORLD && !(cls.z_ext & Z_EXT_VIEWHEIGHT))
 	{
 		if (view_message && view_message->flags & PF_GIB)
@@ -1702,9 +1847,17 @@ void V_CalcRefdef (playerview_t *pv)
 		// v_viewheight only affects the view if the player is alive
 		viewheight += bob;
 	}
-	viewheight += pv->crouch;
+	/* The historical feet already blend a stair rise. Applying the current
+	   body's correction to them produces a downward kick before the step. */
+	viewheight += practiceview ? 0 : pv->crouch;
+	if (practiceview)
+		viewheight = V_SourcePracticeEye(r_refdef.vieworg, pv->gravitydir, viewheight);
 
 	VectorMA(r_refdef.vieworg, -viewheight, pv->gravitydir, r_refdef.vieworg);
+	if (!pv->spectator && (pv->portalpmtype == PM_NORMAL || pv->portalpmtype == PM_DEAD))
+		VectorAdd(r_refdef.vieworg, pv->portaloffset, r_refdef.vieworg);
+	if (!practiceview && !(chase_active.ival && cls.allow_cheats))
+		CL_ApplyRotatingBrushView(pv, r_refdef.vieworg);
 
 // set up gun position
 	V_CalcGunPositionAngle (pv, bob);
@@ -1716,6 +1869,8 @@ void V_CalcRefdef (playerview_t *pv)
 		VectorMA(r_refdef.viewangles, v_gunkick.value, pv->punchangle_sv, r_refdef.viewangles);
 		VectorMA(r_refdef.vieworg, v_gunkick.value, pv->punchorigin, r_refdef.vieworg);
 	}
+
+	CSQC_PortalView(pv);
 
 	if (v_skyroom_set)
 	{
@@ -2066,6 +2221,1065 @@ char *Shader_GetShaderBody(shader_t *s, char *fname, size_t fnamesize);
 extern vec3_t nametagorg[MAX_CLIENTS];
 extern qboolean nametagseen[MAX_CLIENTS];
 extern cvar_t r_showshaders, r_showfields, r_projection;
+
+/*
+FTESurf Patch 264: shader_here names ONE surface, and on a Source map the one
+that matters is often the one behind it.
+
+This started as a fix for a bug that turned out not to exist.  Patch 263 recorded
+that shader_here had named a coplanar neighbour of the face the trace hit -- that
+it said `sky/tools/toolsskybox` where the crosshair was really on
+`fakeskies/mpa45` -- and reserved a patch to correct it.  Reproducing that on the
+map first (cfg/testrun/shaderhere01.cfg, six probes across three columns of
+surf_monolith bonus 4) says otherwise: every probe stopped at z=16296 on
+`surf_minigolf/grid`, shader_here named exactly that, and solid_here agreed on
+both the endpoint and the contents.  The endpoint and the 0x410 surface flags
+match Patch 263's own probe table for the grid face to the unit.  The arithmetic
+says the same thing: Mod_GetSurfaceNearPoint ranks by squared distance from the
+endpoint, BIH_Trace puts that endpoint DIST_EPSILON = 0.03125 in front of the
+plane it stopped on, and 0.03 vs 4.03 is a factor of 128 -- it cannot prefer the
+far face, in either scan order.  The record was wrong; it has been corrected.
+
+What is actually wrong is smaller and more useful.  Bonus 4's ceiling is FOUR
+surfaces inside eight units --
+
+    z 16296  surf_minigolf/grid    the additive lattice you look through
+    z 16300  fakeskies/mpa45       the imposter slab, bottom
+    z 16302  fakeskies/mpa45       the imposter slab, top
+    z 16304  tools/toolsskybox     the real sky brush
+
+-- and a command that prints one name can only ever describe one of them.  The
+report that started all this ("missing sky texture") named the sky because the
+ray reached the sky, which was a true answer to the question asked and a useless
+one, because the thing doing the damage was two units below it.  No instrument in
+the tree could say "there is something else here".
+
+So: print every face at the hit point, not the best one.  The pick is NOT
+changed, Mod_GetSurfaceNearPoint is NOT changed -- it is a published contract, QC
+builtin #438 getsurfacenearpoint returns the index it chooses (pr_bgcmd.c:1239)
+-- and texture= reports exactly what it reported before.  This is additive: a few
+more lines of console output and nothing else.
+
+The walk covers 0..numsurfaces rather than the model's own range, because a
+brush entity's faces live in the world's surfaces allocation and only the
+firstmodelsurface/nummodelsurfaces window is narrowed (mod_vbsp.c).  So a
+func_brush face is at least LISTED and labelled with its submodel, even where the
+ray could not stop on it -- which is the blind spot CL_LightHere_f's comment
+below already records from the other side.  Submodel faces are in model space and
+this applies no entity transform: Source brush entities are normally authored at
+origin 0 0 0, but a mover will be listed in the wrong place.  Known, and named in
+the output rather than silent.
+*/
+#define SH_MAXCAND	8
+/*
+The two tolerances are separate on purpose, and the first run is why.
+
+With a single 8-unit figure the monolith stack printed grid / mpa45 / mpa45 and
+stopped: tools/toolsskybox sits at off=-8.031, a thirty-second of a unit outside.
+Cutting the last layer off a four-layer shell is precisely the failure this
+command exists to prevent, so the DEPTH slab is 16 -- deep enough for a Source
+fake-sky shell twice over.
+
+The IN-PLANE tolerance stays tight.  Widening that one does not find more layers,
+it finds the neighbouring floor tiles of the face you are already on, and a
+listing that pads itself with the rest of the room is worse than no listing.  2
+units is enough to survive a seam without dragging in the next brush.
+*/
+#define SH_SLAB		16.0f	//how far off the hit plane a face may be and still be listed
+#define SH_EDGE		2.0f	//how far outside the face outline the crosshair may be
+
+typedef struct
+{
+	msurface_t	*surf;
+	int			index;		//into mod->surfaces
+	float		planeoff;	//signed distance of the hit point in front of the face
+	float		edgedist;	//0 == the hit point is inside the face outline
+	qboolean	planematch;	//parallel to the plane the trace actually stopped on
+	qboolean	faces;		//its front side points back along the ray
+} shcand_t;
+
+//The outward-facing plane of a bsp face.  surf->plane is the raw planes-lump
+//entry shared by both sides; SURF_PLANEBACK (gl_model.h:401) means this face is
+//the far side of it.
+static void CL_SH_FacePlane(const msurface_t *surf, vec3_t normal, float *dist)
+{
+	if (surf->flags & SURF_PLANEBACK)
+	{
+		VectorNegate(surf->plane->normal, normal);
+		*dist = -surf->plane->dist;
+	}
+	else
+	{
+		VectorCopy(surf->plane->normal, normal);
+		*dist = surf->plane->dist;
+	}
+}
+
+/*
+How far OUTSIDE the face outline the point is, measured in the face's own plane.
+0 means the crosshair is on this face rather than merely near its plane.
+
+This is the containment half of getsurface_clippointtri (pr_bgcmd.c:1132) done
+separately, for two reasons: that function is static, and it folds the
+out-of-plane distance into its answer -- which is exactly what makes a stack of
+coplanar faces indistinguishable.  Keeping the two distances apart is the whole
+point of the listing.
+*/
+static float CL_SH_EdgeDist(const msurface_t *surf, const vec3_t p)
+{
+	mesh_t *mesh = surf->mesh;
+	int j, e;
+	float best = 1e30f;
+
+	//numindexes is set at load but the arrays are filled later, on a main-thread
+	//work item.  Do not trust one without the others.
+	if (!mesh || !mesh->indexes || !mesh->xyz_array || mesh->numindexes < 3)
+		return 1e30f;
+
+	for (j = 0; j+2 < mesh->numindexes; j += 3)
+	{
+		const float *v[3];
+		vec3_t n, e1, e2, edge, side, cr;
+		float d, out = 0;
+
+		v[0] = mesh->xyz_array[mesh->indexes[j+0]];
+		v[1] = mesh->xyz_array[mesh->indexes[j+1]];
+		v[2] = mesh->xyz_array[mesh->indexes[j+2]];
+
+		VectorSubtract(v[1], v[0], e1);
+		VectorSubtract(v[2], v[0], e2);
+		CrossProduct(e1, e2, n);
+		if (!VectorNormalize(n))
+			continue;	//degenerate triangle
+
+		for (e = 0; e < 3; e++)
+		{
+			VectorSubtract(v[(e+1)%3], v[e], edge);
+			VectorSubtract(p, v[e], side);
+			CrossProduct(edge, side, cr);
+			d = DotProduct(cr, n);		//>= 0 == inside this edge
+			if (d < 0)
+			{
+				float len = VectorLength(edge);
+				d = len ? -d/len : -d;	//perpendicular distance outside the edge
+				if (d > out)
+					out = d;
+			}
+		}
+		if (out < best)
+			best = out;
+		if (best <= 0)
+			break;		//inside a triangle; nothing can beat that
+	}
+	return best;
+}
+
+//Which brush entity owns a surface index, or the world.  Submodels share the
+//world's surfaces array and differ only in their window into it.
+static model_t *CL_SH_OwnerModel(model_t *world, int surfindex)
+{
+	int i;
+	if (surfindex >= world->firstmodelsurface && surfindex < world->firstmodelsurface + world->nummodelsurfaces)
+		return world;
+	for (i = 1; i < MAX_PRECACHE_MODELS; i++)
+	{
+		model_t *m = cl.model_precache[i];
+		if (!m || m == world || m->submodelof != world || m->surfaces != world->surfaces)
+			continue;
+		if (surfindex >= m->firstmodelsurface && surfindex < m->firstmodelsurface + m->nummodelsurfaces)
+			return m;
+	}
+	return NULL;
+}
+
+//Ordering for the LISTING, which is not the same as picking a winner: faces the
+//crosshair is actually on first, then by depth along the ray, so a layered shell
+//prints in the order you would meet it.
+static qboolean CL_SH_Better(const shcand_t *a, const shcand_t *b)
+{
+	if ((a->edgedist<=0) != (b->edgedist<=0))	return (a->edgedist<=0)?true:false;
+	if (fabs(a->planeoff) != fabs(b->planeoff))	return fabs(a->planeoff) < fabs(b->planeoff);
+	return a->edgedist < b->edgedist;
+}
+
+static void CL_SH_PrintCandidates(model_t *mod, trace_t *tr, const vec3_t raydir, const char *prefix)
+{
+	shcand_t cand[SH_MAXCAND];
+	msurface_t *surf, *np;
+	int i, j, k, count = 0;
+	qboolean haveplane;
+
+	if (!mod || !mod->surfaces)
+		return;
+
+	haveplane = (tr->plane.normal[0] || tr->plane.normal[1] || tr->plane.normal[2]);
+	np = Mod_GetSurfaceNearPoint(mod, tr->endpos);
+
+	//The trace's OWN identity, which does not come from a point lookup at all:
+	//the plane it stopped on, and (Patch 264, mod_vbsp.c VBSP_LoadTexInfo) the
+	//name of the brush side that owns that plane -- previously the literal
+	//"FIXME" on every Source map.  When this name and the picked surface
+	//disagree, that disagreement is the finding.
+	Con_Printf("%s   hitplane=%.3f %.3f %.3f d=%.2f side=%s nearpoint=%s\n", prefix,
+		tr->plane.normal[0], tr->plane.normal[1], tr->plane.normal[2], tr->plane.dist,
+		(tr->surface && *tr->surface->name) ? tr->surface->name : "-",
+		(np && np->texinfo && np->texinfo->texture) ? np->texinfo->texture->name : "-");
+
+	for (i = 0, surf = mod->surfaces; i < mod->numsurfaces; i++, surf++)
+	{
+		shcand_t c;
+		vec3_t n;
+		float d, off;
+
+		if (!surf->plane || !surf->texinfo || !surf->texinfo->texture)
+			continue;
+
+		CL_SH_FacePlane(surf, n, &d);
+		off = DotProduct(tr->endpos, n) - d;
+		if (off < -SH_SLAB || off > SH_SLAB)
+			continue;			//wrong depth -- one dot product rejects nearly everything
+
+		c.edgedist = CL_SH_EdgeDist(surf, tr->endpos);
+		if (c.edgedist > SH_EDGE)
+			continue;			//not under the crosshair
+
+		c.surf = surf;
+		c.index = i;
+		c.planeoff = off;
+		c.faces = (DotProduct(n, raydir) < 0);
+		c.planematch = haveplane && (fabs(DotProduct(n, tr->plane.normal)) > 0.999);
+
+		for (j = 0; j < count; j++)
+			if (CL_SH_Better(&c, &cand[j]))
+				break;
+		if (j >= SH_MAXCAND)
+			continue;
+		if (count < SH_MAXCAND)
+			count++;
+		for (k = count-1; k > j; k--)
+			cand[k] = cand[k-1];
+		cand[j] = c;
+	}
+
+	if (!count)
+	{
+		Con_Printf("%s   cand none within %g units of the hit plane and %g of the outline"
+			" -- a displacement (whose msurface_t plane is the flat base face, not the"
+			" displaced triangle the ray hit), terrain, or a face whose mesh is not built yet\n",
+			prefix, SH_SLAB, SH_EDGE);
+		return;
+	}
+	for (i = 0; i < count; i++)
+	{
+		model_t *own = CL_SH_OwnerModel(mod, cand[i].index);
+		Con_Printf("%s   cand%i surf=%i tex=%s sub=%s off=%+.3f edge=%.2f %s match=%s%s\n",
+			prefix, i, cand[i].index,
+			cand[i].surf->texinfo->texture->name,
+			!own ? "?" : (own == mod) ? "world" : (*own->publicname ? own->publicname : own->name),
+			cand[i].planeoff, cand[i].edgedist,
+			cand[i].faces ? "front" : "back",
+			cand[i].planematch ? "yes" : "no",
+			(np == cand[i].surf) ? "  <-- REPORTED" : "");
+	}
+}
+
+/*
+ftesurf (P173): "what am I looking at", asked once rather than drawn forever.
+
+This is the trace r_showshaders has always done, lifted out of the drawing code
+so that a console command can ask the same question.  r_showshaders answers it on
+the screen, which is the right answer while you are hunting; it is the wrong one
+when you have found twenty of them and want a list, because reading a name off a
+screenshot does not survive being sorted, counted, or pasted into a bug report.
+
+The trace goes through csqc_world when the CSQC module is up, so it hits brush
+entities and models as well as the world -- which matters, because "is this
+surface part of the world or a func_brush" is usually the first question.
+*/
+static qboolean CL_TraceShaderUnderCrosshair(trace_t *trace, const char **shadername, shader_t **outshader)
+{
+#ifdef CSQC_DAT
+	extern world_t csqc_world;
+#endif
+	vec3_t targ;
+	msurface_t *surf;
+
+	*shadername = NULL;
+	*outshader = NULL;
+
+	if (!cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED)
+		return false;
+
+	VectorMA(r_refdef.vieworg, 8192, vpn, targ);
+#ifdef CSQC_DAT
+	if (csqc_world.progs)
+	{
+		int oldhit = csqc_world.edicts->xv->hitcontentsmaski;
+		csqc_world.edicts->xv->hitcontentsmaski = ~0;
+		*trace = World_Move(&csqc_world, r_refdef.vieworg, vec3_origin, vec3_origin, targ, MOVE_EVERYTHING, csqc_world.edicts);
+		csqc_world.edicts->xv->hitcontentsmaski = oldhit;
+	}
+	else
+#endif
+		cl.worldmodel->funcs.NativeTrace(cl.worldmodel, 0, PE_FRAMESTATE, NULL, r_refdef.vieworg, targ, vec3_origin, vec3_origin, false, ~0, trace);
+
+	if (trace->fraction >= 1)
+		return false;
+
+#ifdef TERRAIN
+	if (cl.worldmodel->terrain && trace->brush_id && (*outshader = Terr_GetShader(cl.worldmodel, trace)))
+	{
+		*shadername = (*outshader)->name;
+		return true;
+	}
+#endif
+	if ((surf = Mod_GetSurfaceNearPoint(cl.worldmodel, trace->endpos)))
+	{
+		*shadername = surf->texinfo->texture->name;
+		*outshader = surf->texinfo->texture->shader;
+	}
+	else if (trace->surface && *trace->surface->name)
+		*shadername = trace->surface->name;
+	else
+		*shadername = "the unknown";
+	return true;
+}
+
+/*
+shader_here [tag] -- print what the crosshair is on, in one greppable line.
+
+Written for "I will look at all of the broken textures and tag them for you".
+Bind it with a label and every press appends a line that `-condebug` records:
+
+    bind f "shader_here noise"
+    bind g "shader_here black"
+
+so the log can be reduced with
+
+    grep shaderhere qconsole.log | sort | uniq -c
+
+The tag is free text and is echoed verbatim, so it can be anything that tells
+the two of us apart later.  Every field is key=value on one line for exactly that
+reason: a diagnostic you cannot sort is a diagnostic you read once.
+
+The shader BODY follows on continuation lines, also prefixed, because the name
+alone rarely settles it -- the program permutation and the diffusemap path are
+what say whether the material resolved to what the map asked for.
+*/
+/*
+FTESurf Patch: how a texid reads in the census below.
+
+The permutation gate tests TEXLOADED, so "present but still loading" and "not
+there" are different states that would otherwise print identically -- and one of
+them is a race and the other is the thing being diagnosed.
+*/
+//Declared here rather than in render.h so the whole patch stays a -Engine build
+//of a tree that is shared with another game; see gl_backend.c.
+extern cvar_t r_reflectcube;
+extern int r_reflectcube_used, r_reflectcube_gated;
+extern int r_envcubemap_used, r_envcubemap_gated;	//FTESurf Patch 268 B
+extern int r_cubelight_used, r_cubelight_gated;		//FTESurf Patch 268 C
+
+static const char *CL_ShaderHereTex(texid_t t)
+{
+	if (!t)
+		return "-";
+	if (!t->ident || !*t->ident)
+		return TEXLOADED(t) ? "?" : "~?";
+	if (!TEXLOADED(t))
+		return va("~%s", t->ident);
+	return t->ident;
+}
+
+/*
+FTESurf Patch 291: shader_here on a MODEL.
+
+"It's an entity, so I can't tell you the texture and the ent_here is broken" -- Lex,
+aiming at surf_fantasy's island rocks.  They are static props, and nothing could name
+one:
+
+  - the trace goes through csqc_world, which holds brush entities and CSQC entities
+    but not the hl2 plugin's static props -- those are scene entities it submits every
+    frame, not edicts -- so a non-solid prop is invisible to it, and a solid one is hit
+    only as its .phy HULL, which has no material;
+  - the name then came from Mod_GetSurfaceNearPoint, which searches the WORLD, so the
+    line named whichever brush face lay nearest the impact (on fantasy, the grass
+    displacement under the rock) or "the unknown";
+  - and ent_here reads the entity lump, where a static prop does not appear at all.
+
+So the frame's model entities are traced too, along the same ray, against their actual
+TRIANGLES (Mod_Trace, the mesh trace hitmodel uses) -- never by origin or bounding box,
+because a ramp prop's origin can sit 2000 units off the crosshair while its geometry
+fills the screen.  cl_visedicts still holds the last frame's scene when a console
+command runs: FTESurf's CSQC clears and renders the scene once per frame, and the
+plugin adds its props into that same list.
+*/
+typedef struct
+{
+	entity_t *ent;
+	int mesh;			//index into the model's galiasinfo_t chain
+	float frac;			//along the same ray as the world trace
+	vec3_t endpos;
+	shader_t *shader;
+	int considered;		//model entities actually traced -- 0 says the list was empty, not that nothing was hit
+} shmodelhit_t;
+
+static qboolean CL_SH_TraceModels(const vec3_t start, const vec3_t end, shmodelhit_t *out)
+{
+	int i, k, m;
+
+	memset(out, 0, sizeof(*out));
+	out->frac = 1;
+	for (i = 0; i < cl_numvisedicts; i++)
+	{
+		entity_t *e = &cl_visedicts[i];
+		model_t *mod = e->model;
+		galiasinfo_t *inf;
+		vec3_t d0, d1, ls, le;
+		trace_t tr;
+		float sc = 1, s2;
+
+		if (!mod || mod->loadstate != MLS_LOADED || mod->type != mod_alias || !mod->meshinfo)
+			continue;
+		out->considered++;
+		if (e->flags & (RF_WEAPONMODEL|RF_EXTERNALMODEL|RF_DEPTHHACK))
+			continue;	//the view's own models, which nobody is pointing at
+
+		//Into the model's own space, dividing out both kinds of scale the renderer
+		//applies -- a scaled axis and e->scale -- so the triangles are where they draw.
+#ifdef PEXT_SCALE
+		if (e->scale > 0)
+			sc = e->scale;
+#endif
+		VectorSubtract(start, e->origin, d0);
+		VectorSubtract(end, e->origin, d1);
+		for (k = 0; k < 3; k++)
+		{
+			s2 = DotProduct(e->axis[k], e->axis[k]);
+			if (s2 <= 0)
+				break;
+			ls[k] = DotProduct(d0, e->axis[k]) / (s2*sc);
+			le[k] = DotProduct(d1, e->axis[k]) / (s2*sc);
+		}
+		if (k < 3)
+			continue;
+
+		memset(&tr, 0, sizeof(tr));
+		//The RENDER triangles, not funcs.NativeTrace: an hl2 prop's NativeTrace is a BIH over its
+		//.phy hull (mod_hl2.c), or over nothing for a non-solid one, and the first build of this
+		//asked that and went straight through surf_fantasy's island rocks.
+		Mod_TraceRenderMesh(mod, &e->framestate, ls, le, &tr);
+		if (tr.fraction >= out->frac)
+			continue;
+
+		//The local segment is an affine image of the world one, so the fraction carries over.
+		for (m = 0, inf = Mod_Extradata(mod); inf; inf = inf->nextsurf, m++)
+			if (tr.surface == &inf->csurface)
+				break;
+		out->ent = e;
+		out->mesh = inf ? m : 0;
+		out->frac = tr.fraction;
+		for (k = 0; k < 3; k++)
+			out->endpos[k] = start[k] + tr.fraction*(end[k] - start[k]);
+		out->shader = Mod_ShaderForSkin(mod, out->mesh, e->skinnum, r_refdef.time, NULL);
+	}
+	return out->ent != NULL;
+}
+
+static void CL_ShaderHere_f(void)
+{
+	trace_t trace;
+	const char *shadername;
+	shader_t *shader;
+	msurface_t *surf;
+	texnums_t *tn;
+	char fname[MAX_QPATH];
+	char *body, *line, *nl;
+	const char *tag = (Cmd_Argc() > 1) ? Cmd_Args() : "-";
+	int width = 0, height = 0;
+	qboolean worldhit, modelhit;	//FTESurf Patch 291
+	shmodelhit_t mh;
+	vec3_t targ;
+
+	worldhit = CL_TraceShaderUnderCrosshair(&trace, &shadername, &shader);
+
+	//FTESurf Patch 291: the same ray against the frame's models.  A model wins when its
+	//triangle is in front of the world hit, or up to 32 units behind it: a solid prop's
+	//.phy hull encloses its mesh, so the world trace stops on the hull a few units short
+	//of the triangles it stands in for.  Both hits are printed, so the slack can never
+	//hide which one it was.
+	VectorMA(r_refdef.vieworg, 8192, vpn, targ);
+	modelhit = CL_SH_TraceModels(r_refdef.vieworg, targ, &mh) &&
+	           (!worldhit || mh.frac <= trace.fraction + 32.0f/8192);
+
+	if (!worldhit && !modelhit)
+	{
+		Con_Printf("[shaderhere] tag=%s hit=nothing\n", tag);
+		return;
+	}
+
+	if (modelhit)
+	{
+		const entity_t *e = mh.ent;
+		const char *base = COM_SkipPath(e->model->name);
+		const char *worldname = worldhit ? shadername : "nothing";	//kept before the model's name replaces it
+
+		shader = mh.shader;
+		shadername = shader ? shader->name : "the unknown";
+		if (shader)
+			R_GetShaderSizes(shader, &width, &height, false);
+
+		Con_Printf("[shaderhere] tag=%s texture=%s size=%ix%i usage=%s model=%s mesh=%i skin=%i dist=%.0f at=%.0f %.0f %.0f\n",
+			tag, shadername, width, height,
+			!shader ? "noshader" :
+				(shader->usageflags & SUF_LIGHTMAP) ? "lightmapped" :
+				(shader->usageflags & SUF_2D) ? "2d" : "auto",
+			e->model->name, mh.mesh, e->skinnum, mh.frac*8192,
+			mh.endpos[0], mh.endpos[1], mh.endpos[2]);
+		//The program lives on the PASS for most VMT materials (vertexlit emits `{ program ... }`),
+		//so shader->prog -- all the refl line below and the load-time [shader] census look at --
+		//reads empty for exactly the materials this is asked about.  Name every pass's.
+		{
+			int p;
+			for (p = 0; shader && p < shader->numpasses; p++)
+				if (shader->passes[p].prog)
+					Con_Printf("[shaderhere]   pass%i program=%s\n", p,
+						shader->passes[p].prog->name ? shader->passes[p].prog->name : "?");
+			Con_Printf("[shaderhere]   models traced: %i\n", mh.considered);
+		}
+		Con_Printf("[shaderhere]   entity origin=%.0f %.0f %.0f  behind it: %s at dist=%.0f  (a static prop? try: prop_census %s)\n",
+			e->origin[0], e->origin[1], e->origin[2],
+			worldname, worldhit ? trace.fraction*8192 : 0.0f,
+			base);
+		//What the entity's lighting holds -- the numbers Patch 268 C's ratio reads.
+		Con_Printf("[shaderhere]   light avg=%.3f %.3f %.3f mul=%.3f %.3f %.3f dir=%.2f %.2f %.2f cube +x=%.4f %.4f %.4f -x=%.4f %.4f %.4f +y=%.4f %.4f %.4f -y=%.4f %.4f %.4f +z=%.4f %.4f %.4f -z=%.4f %.4f %.4f\n",
+			e->light_avg[0], e->light_avg[1], e->light_avg[2],
+			e->light_range[0], e->light_range[1], e->light_range[2],
+			e->light_dir[0], e->light_dir[1], e->light_dir[2],
+			e->light_cube[0][0], e->light_cube[0][1], e->light_cube[0][2],
+			e->light_cube[1][0], e->light_cube[1][1], e->light_cube[1][2],
+			e->light_cube[2][0], e->light_cube[2][1], e->light_cube[2][2],
+			e->light_cube[3][0], e->light_cube[3][1], e->light_cube[3][2],
+			e->light_cube[4][0], e->light_cube[4][1], e->light_cube[4][2],
+			e->light_cube[5][0], e->light_cube[5][1], e->light_cube[5][2]);
+	}
+	else
+	{
+		if (shader)
+			R_GetShaderSizes(shader, &width, &height, false);
+
+		Con_Printf("[shaderhere] tag=%s texture=%s size=%ix%i usage=%s world=%s at=%.0f %.0f %.0f\n",
+			tag, shadername, width, height,
+			!shader ? "noshader" :
+				(shader->usageflags & SUF_LIGHTMAP) ? "lightmapped" :
+				(shader->usageflags & SUF_2D) ? "2d" : "auto",
+			cl.worldmodel->name,
+			trace.endpos[0], trace.endpos[1], trace.endpos[2]);
+
+		//FTESurf Patch 264: and everything ELSE at that point.  The line above names
+		//one surface; on a Source fake-sky shell there are four inside eight units
+		//and the interesting one is usually not the one the ray stopped on.
+		CL_SH_PrintCandidates(cl.worldmodel, &trace, vpn, "[shaderhere]");
+		//FTESurf Patch 291: say whether any model was even in the running, so "the world won"
+		//and "the entity list was empty when this ran" stop reading the same.
+		Con_Printf("[shaderhere]   models traced: %i, none in front of this surface\n", mh.considered);
+	}
+
+	body = shader ? Shader_GetShaderBody(shader, fname, countof(fname)) : NULL;
+
+	/*
+	FTESurf Patch: the reflection census, and it is printed HERE on purpose.
+
+	Shader_GetShaderBody calls Shader_Regenerate, so by this line the material
+	has just been rebuilt at the CURRENT cvars.  That ordering is the whole
+	diagnostic: if the body printed below carries no `reflectcube` line and
+	`cube=` still names a texture, the texnums block has outlived the script that
+	put it there -- which is Shader_Reset preserving shader->defaulttextures
+	across a regenerate, and is why r_reflectcube had to be a runtime gate rather
+	than another generation-time cvar.
+
+	Each field kills exactly one candidate route, so one line settles it:
+
+	  gen       0 = a literal .shader/.mtr on disk won over the plugin's
+	                generator, in which case no hl2_* cvar was ever consulted
+	  cube/mask THE DECISIVE PAIR -- what BE_RenderMeshProgram actually tests
+	  haspass   a literal `map $reflectcube` pass, which the permutation does
+	            not gate and which reaches the backend by a different door
+	  prog      which #ENVFROM* permutation the plugin chose, if any
+	  surfenv   surf->envmap, the per-surface baked cubemap: the ONLY way to see
+	            whether hl2_cubemaps really emptied mod->envmaps for this map,
+	            which it cannot do for a BSP that was already resident
+	  defenv    R_GetDefaultEnvmap(), i.e. whether the fallback is the skybox
+
+	FTESurf Patch 268 B: cube=$envcubemap is the sentinel -- the material named no
+	cubemap of its own and takes the batch's baked one; those batches are counted
+	separately as "envcube used/gated" on the next line and gated by r_envcubemap.
+	*/
+	tn = shader ? shader->defaulttextures : NULL;
+	//FTESurf Patch 291: a model has no msurface_t.  Its batch takes the baked cubemap nearest the
+	//ENTITY's origin (gl_alias.c, R_GAlias_GenerateBatches), so that is what surfenv shows for one.
+	surf = modelhit ? NULL : Mod_GetSurfaceNearPoint(cl.worldmodel, trace.endpos);
+
+	/*
+	FTESurf Patch 268 C: the ambient-cube census, the same shape as the reflection one
+	below -- uploads of a non-empty cube since the last ask, and how many of those
+	r_cubelight 0 replaced with zeros.  used=0 gated=0 means nothing drawn in that span
+	carried a cube (no bumped prop compiled with #BUMPCUBE, or none the plugin lit), which
+	is a finding rather than a failed measurement.
+	*/
+	{
+		extern cvar_t r_cubelight;
+		Con_Printf("[shaderhere]   cube uploads since last: used=%i gated=%i cvar=%i\n",
+			r_cubelight_used, r_cubelight_gated, r_cubelight.ival);
+		r_cubelight_used = r_cubelight_gated = 0;
+	}
+
+	Con_Printf("[shaderhere]   refl gen=%i cube=%s mask=%s haspass=%i prog=%s surfenv=%s defenv=%s cvar=%i\n",
+		shader && shader->generator ? 1 : 0,
+		tn ? CL_ShaderHereTex(tn->reflectcube) : "-",
+		tn ? CL_ShaderHereTex(tn->reflectmask) : "-",
+		shader && (shader->flags & SHADER_HASREFLECTCUBE) ? 1 : 0,
+		(shader && shader->prog && shader->prog->name) ? shader->prog->name : "-",
+		modelhit ? CL_ShaderHereTex(Mod_CubemapForOrigin(cl.worldmodel, mh.ent->origin)) :
+			surf ? CL_ShaderHereTex(surf->envmap) : "-",
+		CL_ShaderHereTex(R_GetDefaultEnvmap()),
+		r_reflectcube.ival);
+
+	/*
+	The whole-frame answer, which the per-surface fields above cannot give: how
+	many batches ANYWHERE took a cubemap reflection since the last time this was
+	asked.  used=0 gated=0 means the cvar has nothing to act on here, whatever
+	the crosshair happens to be on -- and that is a finding, not a failure to
+	measure.  Zeroed on read so two presses a second apart bracket a known span.
+	*/
+	/*
+	FTESurf Patch 268 B: `envcube used` is a SUBSET of `used` -- a sentinel batch
+	increments both.  `envcube gated` is DISJOINT from `gated`: r_reflectcube 0 is
+	tested first and takes the whole population, so a batch stopped by r_envcubemap
+	counts only in the envcube column.  The four therefore do not sum, on purpose.
+
+	Read it as a 0-versus-not-0 falsifier rather than an exact tally: both used
+	counters are incremented before `perm &= p->supportedpermutations`, so a batch
+	whose program has no REFLECTCUBEMASK block still counts.  That makes them an
+	upper bound on what is actually drawn (pre-existing for the r_reflectcube pair;
+	Part B is just the first thing to lean on the number).
+	*/
+	Con_Printf("[shaderhere]   refl batches since last: used=%i gated=%i envcube used=%i gated=%i\n",
+		r_reflectcube_used, r_reflectcube_gated, r_envcubemap_used, r_envcubemap_gated);
+	r_reflectcube_used = r_reflectcube_gated = 0;
+	r_envcubemap_used = r_envcubemap_gated = 0;	//FTESurf Patch 268 B
+
+	if (!body)
+		return;
+
+	//fname is empty for a GENERATED shader, which is every VMT-derived one --
+	//there is no .shader file it came from.  Fall back to the shader's own name
+	//so the line never reads "shader=" with nothing after it.
+	Con_Printf("[shaderhere]   shader=%s\n", *fname ? fname : shader->name);
+	for (line = body; line && *line; line = nl ? nl + 1 : NULL)
+	{
+		nl = strchr(line, '\n');
+		if (nl)
+			*nl = 0;
+		while (*line == '\r' || *line == '\t' || *line == ' ')
+			line++;
+		if (*line)
+			Con_Printf("[shaderhere]   %s\n", line);
+	}
+	Z_Free(body);
+}
+
+/*
+FTESurf Patch 250: solid_here [tag] -- WHY is the thing under the crosshair solid.
+
+shader_here answers "what material is this".  The commonest follow-up on an
+imported Source map is "why does that stop me", and until now the only way to
+answer it was to guess a cvar and reload.  The two questions have different
+answers because they read different data: rendering reads the surface, collision
+reads CONTENTS, and nothing in the VMT participates in the second one at all.
+
+Two traces along the same ray:
+  - one with ~0, which stops at the first geometry of ANY kind;
+  - one with MASK_PLAYERSOLID, which stops where a player would.
+Print both.  When they disagree, the gap IS the diagnosis: geometry is there,
+and it is deliberately not blocking you.  That is what a displacement carrying
+the mark for moving boxes (TERRAIN_NOBOX) looks like from the inside, and it is how Patch 250 was checked
+rather than assumed -- the smoke on surf_demise reports geom at ~0 and
+playersolid=no, and hl2_dispflags 0 flips it back to yes.
+
+Contents are printed raw AND decoded, because the raw word is what you grep for
+and the names are what you read.
+*/
+static const char *CL_SolidHereContents(unsigned int c)
+{
+	static char buf[256];
+	*buf = 0;
+	if (!c)
+		return "empty";
+	#define CBIT(bit,name) if (c & (bit)) { if (*buf) Q_strncatz(buf, "|", sizeof(buf)); Q_strncatz(buf, name, sizeof(buf)); }
+	CBIT(FTECONTENTS_SOLID,			"solid")
+	CBIT(FTECONTENTS_WINDOW,		"window")
+	CBIT(FTECONTENTS_LAVA,			"lava")
+	CBIT(FTECONTENTS_SLIME,			"slime")
+	CBIT(FTECONTENTS_WATER,			"water")
+	CBIT(FTECONTENTS_LADDER,		"ladder")
+	CBIT(FTECONTENTS_PLAYERCLIP,	"playerclip")
+	CBIT(FTECONTENTS_MONSTERCLIP,	"monsterclip")
+	CBIT(FTECONTENTS_BODY,			"body")
+	CBIT(FTECONTENTS_CORPSE,		"corpse")
+	CBIT(FTECONTENTS_SKY,			"sky")
+	CBIT(Q2CONTENTS_TRANSLUCENT,	"translucent")
+	CBIT(Q2CONTENTS_AREAPORTAL,		"areaportal")
+	#undef CBIT
+	if (!*buf)
+		Q_strncpyz(buf, "other", sizeof(buf));
+	return buf;
+}
+
+static void CL_SolidHere_f(void)
+{
+	trace_t any, solid;
+	vec3_t targ;
+	msurface_t *surf;
+	const char *tag = (Cmd_Argc() > 1) ? Cmd_Args() : "-";
+	const char *name = "-";
+
+	if (!cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED)
+	{
+		Con_Printf("[solidhere] tag=%s hit=noworld\n", tag);
+		return;
+	}
+
+	VectorMA(r_refdef.vieworg, 8192, vpn, targ);
+	//World model only, and deliberately: this is the BIH that carries the world
+	//brushes, the displacement triangles and the static props, which is every
+	//candidate for "an invisible wall".  Entities are a different question and a
+	//different fix (sv_entities.qc's classname list), so they are not conflated here.
+	cl.worldmodel->funcs.NativeTrace(cl.worldmodel, 0, PE_FRAMESTATE, NULL, r_refdef.vieworg, targ, vec3_origin, vec3_origin, false, ~0u, &any);
+	cl.worldmodel->funcs.NativeTrace(cl.worldmodel, 0, PE_FRAMESTATE, NULL, r_refdef.vieworg, targ, vec3_origin, vec3_origin, false, MASK_PLAYERSOLID, &solid);
+
+	if (any.fraction >= 1)
+	{
+		Con_Printf("[solidhere] tag=%s hit=nothing (nothing within 8192)\n", tag);
+		return;
+	}
+
+	if ((surf = Mod_GetSurfaceNearPoint(cl.worldmodel, any.endpos)))
+		name = surf->texinfo->texture->name;
+	else if (any.surface && *any.surface->name)
+		name = any.surface->name;
+
+	Con_Printf("[solidhere] tag=%s texture=%s at=%.0f %.0f %.0f dist=%.0f\n",
+		tag, name, any.endpos[0], any.endpos[1], any.endpos[2],
+		any.fraction * 8192);
+	Con_Printf("[solidhere]   geom contents=%#x [%s] surfaceflags=%#x\n",
+		any.contents, CL_SolidHereContents(any.contents),
+		any.surface ? any.surface->flags : 0);
+
+	if (solid.fraction >= 1)
+		Con_Printf("[solidhere]   playersolid=NO -- nothing blocks a player along this ray\n");
+	else if (solid.fraction > any.fraction + 0.0001)
+		Con_Printf("[solidhere]   playersolid=no here -- the first blocker is %.0f units further, at %.0f %.0f %.0f contents=%#x [%s]\n",
+			(solid.fraction - any.fraction) * 8192,
+			solid.endpos[0], solid.endpos[1], solid.endpos[2],
+			solid.contents, CL_SolidHereContents(solid.contents));
+	else
+		Con_Printf("[solidhere]   playersolid=YES contents=%#x [%s]\n",
+			solid.contents, CL_SolidHereContents(solid.contents));
+
+	//FTESurf Patch 264: the same listing shader_here gets.  It belongs here too --
+	//"why does that stop me" and "what else is stacked there" are the same
+	//question when a slab you cannot see is the thing doing the stopping.
+	CL_SH_PrintCandidates(cl.worldmodel, &any, vpn, "[solidhere]");
+}
+
+/*
+FTESurf Patch 251: light_here [tag] -- WHY is the thing under the crosshair the
+brightness it is.
+
+The report was "these textures appear fullbright" on surf_666, and every
+instrument already in the tree gave an answer that turned out to be about
+something else:
+
+  shader_here    prints shader->usageflags & SUF_LIGHTMAP -- what the material was
+                 REGISTERED as, which is set at the R_RegisterBasicShader call site
+                 and is true of every world material whether or not the compiled
+                 shader kept a lightmap.
+  r_texdiag      names surfaces DENIED a lightmap, which these were not.
+  r_lightmap 1   substitutes a lightmap-only builtin, but only inside the engine's
+                 own Shader_DefaultBSP* generators -- a plugin-generated VMT shader
+                 never reaches that code, so the cvar silently does nothing on a
+                 Source map and the screenshot looks like a null result.
+  r_fullbright   works, but only tells you the RATIO, and a surface can be bright
+                 because its lightmap is bright or because nothing multiplied it.
+
+So this prints the surface's actual lighting state, and the lightmap block's own
+decoded value, which is the one number none of the above could give.  The BSP is
+readable offline; what is not is which of those bytes this surface ended up
+pointing at, and whether it got a lightmap ATLAS PAGE to sample them from.
+
+lightmaptexturenums[0] is the decisive field: -1 means the surface samples the
+default white image and draws at full texture brightness times the overbright,
+which is exactly what "fullbright" looks like from the outside.
+
+The block mean is decoded with the same E5BGR9 packing mod_vbsp.c:2907-2911
+writes (R at bit 0, G at 9, B at 18, exponent+15 at 27, scale 2^(e-9)), and is
+gated on the model actually being in that format so a Q1 map prints nothing
+rather than nonsense.
+*/
+//FTESurf Patch 2881: one light sample as the level a white wall would have on screen, 0 to 1 and over.
+static float CL_LuxelLevel(const model_t *mod, const qbyte *samples, int i)
+{
+	float r, g, b;
+	if (mod->lightmaps.fmt == LM_E5BGR9)
+	{
+		unsigned int w = ((const unsigned int*)samples)[i];
+		float scale = pow(2, (float)((int)((w>>27)&0x1f) - 15) - 9);
+		r = ((w>>0)&0x1ff)*scale, g = ((w>>9)&0x1ff)*scale, b = ((w>>18)&0x1ff)*scale;
+	}
+	else if (mod->lightmaps.fmt == LM_RGB8)
+		r = samples[i*3+0]/255.0f, g = samples[i*3+1]/255.0f, b = samples[i*3+2]/255.0f;
+	else
+		r = g = b = samples[i]/255.0f;
+	return 0.2126f*r + 0.7152f*g + 0.0722f*b;
+}
+static int CL_SurfLuxels(const msurface_t *surf, int *smax, int *tmax)
+{
+	*smax = (surf->extents[0]>>surf->lmshift)+1;
+	*tmax = (surf->extents[1]>>surf->lmshift)+1;
+	return (surf->samples && !(surf->flags & (SURF_DRAWSKY|SURF_NODRAW))) ? *smax * *tmax : 0;
+}
+static float CL_SurfLevel(const model_t *mod, const msurface_t *surf, float *peak)
+{
+	int i, smax, tmax, n = CL_SurfLuxels(surf, &smax, &tmax);
+	double tot = 0;
+	*peak = 0;
+	for (i = 0; i < n; i++)
+	{
+		float l = CL_LuxelLevel(mod, surf->samples, i);
+		tot += l;
+		*peak = max(*peak, l);
+	}
+	return (n > 0) ? tot/n : 0;
+}
+//The sample at a point: the drawn mesh says where on the lightmap it is, for walls and terrain alike.
+static float CL_PointLevel(const model_t *mod, const msurface_t *surf, const vec3_t point)
+{
+	const mesh_t *m = surf->mesh;
+	int i, j, smax, tmax, s = 0, t = 0;
+	float best = FLT_MAX;
+	if (CL_SurfLuxels(surf, &smax, &tmax) <= 0)
+		return 0;
+	for (i = 0; m && m->xyz_array && m->lmst_array[0] && surf->lightmaptexturenums[0] >= 0 && i+2 < m->numindexes; i += 3)
+	{
+		const index_t *x = m->indexes + i;
+		vec3_t e1, e2, n, d, c;
+		float w[3], len, out;
+		VectorSubtract(m->xyz_array[x[1]], m->xyz_array[x[0]], e1);
+		VectorSubtract(m->xyz_array[x[2]], m->xyz_array[x[0]], e2);
+		VectorSubtract(point, m->xyz_array[x[0]], d);
+		CrossProduct(e1, e2, n);
+		len = DotProduct(n, n);
+		if (len <= 0)
+			continue;
+		CrossProduct(d, e2, c);
+		w[1] = DotProduct(c, n) / len;
+		CrossProduct(e1, d, c);
+		w[2] = DotProduct(c, n) / len;
+		w[0] = 1 - w[1] - w[2];
+		out = max(0, -min(w[0], min(w[1], w[2]))) * sqrt(sqrt(len)) + fabs(DotProduct(d, n)) / sqrt(len);
+		if (out < best)
+		{
+			vec2_t lm = {0, 0};
+			best = out;
+			for (j = 0; j < 3; j++)
+			{
+				w[j] = bound(0, w[j], 1);
+				lm[0] += w[j] * m->lmst_array[0][x[j]][0];
+				lm[1] += w[j] * m->lmst_array[0][x[j]][1];
+			}
+			s = (int)floor(lm[0] * mod->lightmaps.width) - surf->light_s[0];
+			t = (int)floor(lm[1] * mod->lightmaps.height) - surf->light_t[0];
+		}
+	}
+	s = bound(0, s, smax-1);
+	t = bound(0, t, tmax-1);
+	return CL_LuxelLevel(mod, surf->samples, t*smax + s);
+}
+typedef struct {float level, area;} facelevel_t;
+static int QDECL CL_FaceLevelCmp(const void *a, const void *b)
+{
+	const facelevel_t *x = a, *y = b;
+	return (x->level > y->level) - (x->level < y->level);
+}
+//The map's lit faces by area: the level half of it is under, and where its brightest tenth starts. As tools/maplight.py.
+static qboolean CL_MapLevel(const model_t *mod, float *typical, float *top)
+{
+	facelevel_t *f = Z_Malloc(sizeof(*f) * max(1, mod->nummodelsurfaces));
+	const msurface_t *surf = mod->surfaces + mod->firstmodelsurface;
+	double area = 0, sum = 0;
+	int i, j, n = 0;
+	float peak;
+	*typical = *top = 0;
+	for (i = 0; i < mod->nummodelsurfaces; i++, surf++)
+	{
+		const mesh_t *m = surf->mesh;
+		if (!m || !m->xyz_array || surf->styles[0] != 0)
+			continue;
+		f[n].level = CL_SurfLevel(mod, surf, &peak);
+		if (f[n].level <= 2/255.0f)	//all but black: mostly what nobody can see
+			continue;
+		f[n].area = 0;
+		for (j = 0; j+2 < m->numindexes; j += 3)
+		{
+			vec3_t e1, e2, c;
+			VectorSubtract(m->xyz_array[m->indexes[j+1]], m->xyz_array[m->indexes[j]], e1);
+			VectorSubtract(m->xyz_array[m->indexes[j+2]], m->xyz_array[m->indexes[j]], e2);
+			CrossProduct(e1, e2, c);
+			f[n].area += Length(c);
+		}
+		area += f[n++].area;
+	}
+	qsort(f, n, sizeof(*f), CL_FaceLevelCmp);
+	for (i = 0; i < n; i++)
+	{
+		sum += f[i].area;
+		if (!*typical && sum >= area*0.5)
+			*typical = f[i].level;
+		if (sum >= area*0.9)
+		{
+			*top = f[i].level;
+			break;
+		}
+	}
+	Z_Free(f);
+	return n > 0;
+}
+static void CL_LightHere_Plain(const msurface_t *surf, const vec3_t point, const char *texture)
+{
+	extern float r_autoexposure_value;
+	const model_t *mod = cl.worldmodel;
+	float here, mean, peak, typical, top, scale = R_FixedExposure() * r_autoexposure_value;
+	int smax, tmax;
+	if (!CL_MapLevel(mod, &typical, &top))
+		Con_Printf("This map has no baked light.\n");
+	else if (!surf || CL_SurfLuxels(surf, &smax, &tmax) <= 0)
+		Con_Printf("No baked light on this surface (%s): it draws at full brightness.\n", texture);
+	else
+	{
+		here = CL_PointLevel(mod, surf, point);
+		mean = CL_SurfLevel(mod, surf, &peak);
+		Con_Printf("Light here: %.0f of 255. This surface: %.0f on average, %.0f at its brightest (%s).\n",
+			min(1, here)*255, min(1, mean)*255, min(1, peak)*255, texture);
+		if (scale != 1)
+			Con_Printf("On your screen: %.0f, with brightness %g and automatic exposure %.2f.\n",
+				min(1, here*pow(scale, 1/2.2))*255, R_MapBrightness(), r_autoexposure_value);
+	}
+	if (typical > 0)
+		Con_Printf("This map: %.0f is typical, its brightest tenth starts at %.0f.\n", min(1, typical)*255, min(1, top)*255);
+}
+
+static void CL_LightHere_f(void)
+{
+	trace_t trace;
+	const char *shadername;
+	shader_t *shader;
+	msurface_t *surf;
+	model_t *mod;
+	const char *tag = (Cmd_Argc() > 1) ? Cmd_Args() : "-";
+	cvar_t *overbright;
+	int i, smax, tmax, n;
+
+	if (!CL_TraceShaderUnderCrosshair(&trace, &shadername, &shader))
+	{
+		Con_Printf((Cmd_Argc() < 2) ? "No surface under the crosshair.\n" : "[lighthere] tag=%s hit=nothing\n", tag);
+		return;
+	}
+
+	mod = cl.worldmodel;
+	//Mod_GetSurfaceNearPoint searches the WORLD only, and CL_TraceShaderUnderCrosshair
+	//traces cl.worldmodel only, so the two agree -- but a brush entity (func_brush,
+	//func_illusionary, every rotating thing) is neither, and is reported as no surface
+	//rather than as the world surface behind it.  Say so, instead of printing a
+	//confident line about the wrong face.
+	surf = Mod_GetSurfaceNearPoint(mod, trace.endpos);
+
+	CL_LightHere_Plain(surf, trace.endpos, shadername);	//FTESurf Patch 2881: in plain words; the rest is for a tag
+	if (Cmd_Argc() < 2)
+		return;
+
+	Con_Printf("[lighthere] tag=%s texture=%s at=%.0f %.0f %.0f world=%s\n",
+		tag, shadername, trace.endpos[0], trace.endpos[1], trace.endpos[2], mod->name);
+	Con_Printf("[lighthere]   shader=%s haslightmap=%i usage=%s prog=%s\n",
+		shader ? shader->name : "-",
+		(shader && (shader->flags & SHADER_HASLIGHTMAP)) ? 1 : 0,
+		!shader ? "noshader" :
+			(shader->usageflags & SUF_LIGHTMAP) ? "lightmapped" :
+			(shader->usageflags & SUF_2D) ? "2d" : "auto",
+		(shader && shader->prog && shader->prog->name) ? shader->prog->name : "-");
+
+	overbright = Cvar_FindVar("gl_overbright");
+	Con_Printf("[lighthere]   r_fullbright=%g gl_overbright=%s r_lightmap=%i lmfmt=%s\n",
+		r_fullbright.value, overbright?overbright->string:"?", r_lightmap.ival,
+		mod->lightmaps.fmt == LM_E5BGR9 ? "e5bgr9" :
+		mod->lightmaps.fmt == LM_RGB8 ? "rgb8" : "l8");
+
+	if (!surf)
+	{
+		Con_Printf("[lighthere]   no world surface here -- this is a brush ENTITY or a"
+			" displacement the point lookup cannot name. Nothing more to say.\n");
+		return;
+	}
+
+	Con_Printf("[lighthere]   lmpage=%i,%i,%i,%i styles=%i,%i,%i,%i samples=%s\n",
+		surf->lightmaptexturenums[0],
+#if MAXRLIGHTMAPS > 1
+		surf->lightmaptexturenums[1], surf->lightmaptexturenums[2], surf->lightmaptexturenums[3],
+#else
+		-1, -1, -1,
+#endif
+		(surf->styles[0]==INVALID_LIGHTSTYLE)?-1:surf->styles[0],
+		(MAXCPULIGHTMAPS>1 && surf->styles[1]!=INVALID_LIGHTSTYLE)?surf->styles[1]:-1,
+		(MAXCPULIGHTMAPS>2 && surf->styles[2]!=INVALID_LIGHTSTYLE)?surf->styles[2]:-1,
+		(MAXCPULIGHTMAPS>3 && surf->styles[3]!=INVALID_LIGHTSTYLE)?surf->styles[3]:-1,
+		surf->samples?"yes":"NULL");
+
+	smax = (surf->extents[0]>>surf->lmshift)+1;
+	tmax = (surf->extents[1]>>surf->lmshift)+1;
+	Con_Printf("[lighthere]   lmshift=%i extents=%ix%i luxels=%ix%i mins=%i,%i atlas=%ix%i\n",
+		surf->lmshift, surf->extents[0], surf->extents[1], smax, tmax,
+		surf->texturemins[0], surf->texturemins[1],
+		mod->lightmaps.width, mod->lightmaps.height);
+
+	for (i = 0; i < MAXCPULIGHTMAPS && i < 4; i++)
+		if (surf->styles[i] != INVALID_LIGHTSTYLE && surf->styles[i] < MAX_NET_LIGHTSTYLES)
+			Con_Printf("[lighthere]   style %i -> d_lightstylevalue %i (1.0 == 256)\n",
+				surf->styles[i], d_lightstylevalue[surf->styles[i]]);
+
+	n = smax*tmax;
+	if (surf->samples && n > 0 && mod->lightmaps.fmt == LM_E5BGR9)
+	{
+		const unsigned int *l = (const unsigned int*)surf->samples;
+		double tot = 0; float peak = 0;
+		for (i = 0; i < n; i++)
+		{
+			unsigned int w = l[i];
+			float scale = pow(2, (float)((int)((w>>27)&0x1f) - 15) - 9);
+			float r = ((w>>0)&0x1ff)*scale, g = ((w>>9)&0x1ff)*scale, b = ((w>>18)&0x1ff)*scale;
+			float lum = 0.2126f*r + 0.7152f*g + 0.0722f*b;
+			tot += lum;
+			if (lum > peak) peak = lum;
+		}
+		Con_Printf("[lighthere]   lightmap block: mean %.4f peak %.4f over %i luxels\n",
+			tot/n, peak, n);
+		Con_Printf("[lighthere]   ^-- this is what the shader samples. 1.0 is white;"
+			" a mean near 1 IS a fullbright surface and the map is at fault, a mean near 0"
+			" with a bright picture means the lightmap is not reaching the shader.\n");
+	}
+	else if (surf->samples)
+		Con_Printf("[lighthere]   lightmap block not decoded (format is not e5bgr9)\n");
+}
+
 void R_DrawNameTags(void)
 {
 	int i;
@@ -2082,56 +3296,18 @@ void R_DrawNameTags(void)
 #if defined(CSQC_DAT) || !defined(CLIENTONLY)
 	if (r_showshaders.ival && cl.worldmodel && cl.worldmodel->loadstate == MLS_LOADED)
 	{
-#ifdef CSQC_DAT
-		extern world_t csqc_world;
-#endif
 		trace_t trace;
 		char *str;
-		vec3_t targ;
-		vec2_t scale = {12,12};
-		msurface_t *surf;
 		shader_t *shader;
 		const char *shadername;
 		char *body;
+		vec2_t scale = {12,12};
 		char fname[MAX_QPATH];
-		VectorMA(r_refdef.vieworg, 8192, vpn, targ);
-#ifdef CSQC_DAT
-		if (csqc_world.progs)
-		{
-			int oldhit = csqc_world.edicts->xv->hitcontentsmaski;
-			csqc_world.edicts->xv->hitcontentsmaski = ~0;
-			trace = World_Move(&csqc_world, r_refdef.vieworg, vec3_origin, vec3_origin, targ, MOVE_EVERYTHING, csqc_world.edicts);
-			csqc_world.edicts->xv->hitcontentsmaski = oldhit;
-		}
-		else
-#endif
-			cl.worldmodel->funcs.NativeTrace(cl.worldmodel, 0, PE_FRAMESTATE, NULL, r_refdef.vieworg, targ, vec3_origin, vec3_origin, false, ~0, &trace);
 
-		if (trace.fraction >= 1)
+		if (!CL_TraceShaderUnderCrosshair(&trace, &shadername, &shader))
 			str = "hit nothing";
 		else
 		{
-			shader = NULL;
-#ifdef TERRAIN
-			if (cl.worldmodel->terrain && trace.brush_id && (shader = Terr_GetShader(cl.worldmodel, &trace)))
-				shadername = shader->name;
-			else
-#endif
-				 if ((surf = (trace.fraction == 1)?NULL:Mod_GetSurfaceNearPoint(cl.worldmodel, trace.endpos)))
-			{
-				shadername = surf->texinfo->texture->name;
-				shader = surf->texinfo->texture->shader;
-			}
-			else if (trace.surface && *trace.surface->name)
-			{
-				shadername = trace.surface->name;
-				shader = NULL;
-			}
-			else
-			{
-				shadername = "the unknown";
-				shader = NULL;
-			}
 
 			body = shader?Shader_GetShaderBody(shader, fname, countof(fname)):NULL;
 			if (body)
@@ -2170,15 +3346,7 @@ void R_DrawNameTags(void)
 		vec3_t screenspace;
 		vec3_t diff;
 		int scale=1;
-		if (!cls.allow_cheats)
-		{
-			vec2_t scale = {8,8};
-			float x = 0.5*r_refdef.vrect.width+r_refdef.vrect.x;
-			float y = (1-0.5)*r_refdef.vrect.height+r_refdef.vrect.y;
-			R_DrawTextField(x, y, vid.width - x, vid.height - y, "r_showfields requires sv_cheats 1", CON_WHITEMASK, CPRINT_TALIGN|CPRINT_LALIGN, font_console, scale);
-			w = NULL;
-		}
-		else if ((r_showfields.ival & 3) == 1)
+		if ((r_showfields.ival & 3) == 1)	//FTESurf Patch 2297: no sv_cheats gate (visual debugging)
 		{
 #ifndef CLIENTONLY
 			w = &sv.world;
@@ -2730,6 +3898,15 @@ void V_Init (void)
 	Cmd_AddCommand ("df", V_DarkFlash_f);
 	Cmd_AddCommand ("wf", V_WhiteFlash_f);
 	Cmd_AddCommand ("centerview", V_CenterView_f);
+	Cmd_AddCommandD ("thirdperson", V_SurfThirdPerson_f, "Use Surf's wall-clipped third-person camera.");
+	Cmd_AddCommandD ("firstperson", V_SurfFirstPerson_f, "Return to first person with automatic crash views. Set cl_surf_camera 2 to skip crash views.");
+	Cvar_Register (&cl_surf_camera, VIEWVARS);
+#if defined(CSQC_DAT) || !defined(CLIENTONLY)
+	//ftesurf P173: r_showshaders, but printed once per press so it can be logged.
+	Cmd_AddCommandD ("shader_here", CL_ShaderHere_f, "shader_here [tag]\nPrints the material under the crosshair as one greppable line, plus its shader body. Bind it with a label -- bind f \"shader_here noise\" -- run with -condebug, and every press lands in qconsole.log.");
+	Cmd_AddCommandD ("solid_here", CL_SolidHere_f, "solid_here [tag]\nPrints whether the world geometry under the crosshair blocks a player, and its collision contents. Traces twice -- once hitting anything, once with the player's mask -- so \"there is geometry here but it does not stop you\" is distinguishable from \"there is nothing here\". Answers \"why is this solid\" the way shader_here answers \"what material is this\".");
+	Cmd_AddCommandD ("light_here", CL_LightHere_f, "light_here [tag]\nPrints how much baked light the map puts where you look, 0 to 255, and how bright the whole map is. With a tag it also prints the details: lightmap page, lightstyles and the decoded block.");
+#endif
 
 	Cvar_Register (&v_centermove, VIEWVARS);
 	Cvar_Register (&v_centerspeed, VIEWVARS);
@@ -2785,6 +3962,7 @@ void V_Init (void)
 	Cvar_Register (&cl_bobmodel_up, VIEWVARS);
 	Cvar_Register (&cl_bobmodel_speed, VIEWVARS);
 	Cvar_Register (&v_viewmodel_quake, VIEWVARS);
+	Cvar_Register (&v_csgo_viewmodel_fov, VIEWVARS);
 
 	Cvar_Register (&v_kicktime, VIEWVARS);
 	Cvar_Register (&v_kickroll, VIEWVARS);
@@ -2826,6 +4004,7 @@ void V_Init (void)
 	Cvar_Register (&v_contrast, VIEWVARS);
 	Cvar_Register (&v_contrastboost, VIEWVARS);
 	Cvar_Register (&v_brightness, VIEWVARS);
+	Cvar_Register (&v_shadows, VIEWVARS);
 
 	Cvar_Register (&chase_active, VIEWVARS);
 	Cvar_Register (&chase_back, VIEWVARS);

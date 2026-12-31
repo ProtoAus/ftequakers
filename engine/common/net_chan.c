@@ -232,6 +232,56 @@ unsigned int Net_PextMask(unsigned int protover, qboolean fornq)
 				mask |= PEXT2_LERPTIME;
 
 			mask |= PEXT2_NEWSIZEENCODING;	//use if we can
+
+			//nettest Patch 125: Half-Life bone controllers.  MUST live inside the
+			//replacementdeltas block - the payload rides in UF_BONEDATA, which only
+			//exists in the replacement delta stream, so advertising it without
+			//deltas would negotiate a capability with nowhere to put its bytes.
+			//
+			//THIS LINE WAS THE WHOLE BUG.  Patch 125 defined the bit, wrote it,
+			//read it and listed it in PEXT2_CLIENTSUPPORT - but PEXT2_CLIENTSUPPORT
+			//is only the "warn about unknown bits" set, not the advertised one.
+			//Nothing ever put the bit in a mask, so neither side offered it,
+			//negotiation always came back 0, the server's `pext2 &
+			//PEXT2_BONECONTROLS` gate was never true, and not one byte of bone
+			//controller data was ever sent.  Every part of the feature worked
+			//except being switched on.
+			mask |= PEXT2_BONECONTROLS;
+
+			//nettest Patch 141: AND THE BODYGROUP MADE EXACTLY THE SAME MISTAKE.
+			//Patch 131 defined PEXT2_BODYGROUP, wrote it (sv_ents.c:1067, :1390),
+			//read it (cl_ents.c:934-943), handed it to the renderer
+			//(cl_ents.c:5406 -> gl_hlmdl.c:1791, :1927) and listed it in
+			//PEXT2_CLIENTSUPPORT - and, exactly like Patch 125 above, never put it
+			//in a mask.  So it was never offered by either side, negotiation always
+			//returned 0, every `pext2 & PEXT2_BODYGROUP` gate was false, and not
+			//one bodygroup byte has ever left the server.
+			//
+			//The symptom is the one Patch 131 was written to cure and did not:
+			//every studiomodel still drew submodel 0.  On desertcircle that is an
+			//M4 for a hgrunt whose loadout says MP5, and an MP5 for a male
+			//assassin whose loadout says M40A1 - "there is a grunt who is sniping
+			//me but in the hands is an assault rifle".
+			//
+			//Same block as BONECONTROLS, and for the same reason: the payload
+			//rides in UF_BONEDATA, which only exists in the replacement delta
+			//stream.
+			mask |= PEXT2_BODYGROUP;
+
+			//nettest Patch 155: the animation playback rate.  Third feature in
+			//this block, and the first one written already knowing why the two
+			//above it are here - the note is kept short because the two long
+			//post-mortems immediately preceding it say everything.
+			//
+			//Same block, same reason: UF_BONEDATA exists only in the replacement
+			//delta stream, so advertising this without deltas would negotiate a
+			//capability with nowhere to put its bytes.
+			mask |= PEXT2_FRAMERATE;
+
+			//FTESurf Patch 812: the same omission as 125 and 141. Unoffered, the
+			//UFP_VELOCITY fields stayed 16-bit, SV_EncodeVelocity saturated every
+			//axis at 4095.9 u/s, and the client predicted slower than the server.
+			mask |= PEXT2_BIGVELOCITY|PEXT2_EXACTVELOCITY;	//P2970
 		}
 
 		if (pext_infoblobs.ival)
@@ -276,11 +326,18 @@ void Netchan_Init (void)
 	int		port;
 
 	// pick a port value that should be nice and random
+	{	//FTESurf P2071: from the OS's random source, so the qport cannot be predicted from the clock or
+		//process id (the client takes a fresh one at each connect too).
+		qbyte r[2];
+		if (Sys_RandomBytes(r, sizeof(r)))
+			port = (r[0] | (r[1]<<8)) & 0xffff;
+		else
 #ifdef _WIN32
-	port = (time(NULL)) & 0xffff;
+		port = (time(NULL)) & 0xffff;
 #else
-	port = ((int)(getpid()+getuid()*1000) * time(NULL)) & 0xffff;
+		port = ((int)(getpid()+getuid()*1000) * time(NULL)) & 0xffff;
 #endif
+	}
 	Q_snprintfz(qportstr, sizeof(qportstr), "%i", port);
 	qport.enginevalue = qportstr;
 
@@ -388,7 +445,7 @@ size_t Netchan_GetMaxUnreliable(netchan_t *chan)
 		&& chan->incoming_reliable_acknowledged != chan->reliable_sequence)
 	{	//we want to send a reliable...
 		if (chan->reliable_length)	//one will be resent
-			return chan->mtu_cur - chan->reliable_length;
+			return chan->mtu_cur - (chan->reliable_sent?chan->reliable_sent:chan->reliable_length);
 		if (chan->message.cursize)	//a new one will go out
 			return chan->mtu_cur - chan->message.cursize;
 	}
@@ -724,6 +781,25 @@ enum nqnc_packettype_e NQNetChan_Process(netchan_t *chan)
 }
 #endif
 
+/*FTESurf Patch 2788: a command of up to next bytes begins at the end of the message: one packet's worth from the last such
+  place at the latest is where it may be cut. A split packet arrives only if every part of it does, in the order sent:
+  on a path that swaps packets ten parts never do. The messages of the sign-on are that long (Patch 2786).*/
+void Netchan_MessageCut (netchan_t *chan, int next)
+{
+	int last = chan->message_cuts?chan->message_cut[chan->message_cuts-1]:0;
+	if (last > chan->message.cursize)
+		last = chan->message_cuts = 0;	//it was cleared
+	if (chan->message.cursize > last && chan->message.cursize-last + next > chan->mtu_cur-200 && chan->message_cuts < countof(chan->message_cut))
+		chan->message_cut[chan->message_cuts++] = chan->message.cursize;
+}
+//how much of reliable_buf goes in the next packet
+static int Netchan_ReliablePart (netchan_t *chan)
+{
+	if (!chan->reliable_window || chan->reliable_window > chan->reliable_cuts || NET_AddrIsReliable(&chan->remote_address))
+		return chan->reliable_length;
+	return chan->reliable_cut[chan->reliable_window-1];
+}
+
 /*
 ===============
 Netchan_Transmit
@@ -875,7 +951,17 @@ int Netchan_Transmit (netchan_t *chan, int length, qbyte *data, int rate)
 
 	if (chan->incoming_acknowledged > chan->last_reliable_sequence
 	&& chan->incoming_reliable_acknowledged != chan->reliable_sequence)
+	{
 		send_reliable = true;	//they acked a later packet without acking the reliable...
+		if (chan->reliable_cuts && chan->reliable_window != 1)
+		{	//FTESurf Patch 2788: ...and can never take it any more, so what goes under this number now may be less.
+			i = chan->reliable_cuts+1;
+			if (chan->reliable_window)
+				i = min(i, chan->reliable_window);
+			chan->reliable_window = max(1, i/2);
+			chan->reliable_sent = Netchan_ReliablePart(chan);
+		}
+	}
 
 // if the reliable transmit buffer is empty, copy the current message out
 	if (!chan->reliable_length && chan->message.cursize)
@@ -883,6 +969,14 @@ int Netchan_Transmit (netchan_t *chan, int length, qbyte *data, int rate)
 		memcpy (chan->reliable_buf, chan->message_buf, chan->message.cursize);
 		chan->reliable_length = chan->message.cursize;
 		chan->message.cursize = 0;
+		memcpy (chan->reliable_cut, chan->message_cut, sizeof(chan->reliable_cut));
+		chan->reliable_cuts = chan->message_cuts;
+		chan->message_cuts = 0;
+		chan->reliable_sent = 0;
+	}
+	if (chan->reliable_length && !chan->reliable_sent)
+	{	//a new one, or the rest of one that went in parts
+		chan->reliable_sent = Netchan_ReliablePart(chan);
 		chan->reliable_sequence ^= 1;
 		send_reliable = true;
 
@@ -959,18 +1053,18 @@ int Netchan_Transmit (netchan_t *chan, int length, qbyte *data, int rate)
 // copy the reliable message to the packet first
 	if (send_reliable)
 	{
-		if (send.maxsize - send.cursize < chan->reliable_length)
+		if (send.maxsize - send.cursize < chan->reliable_sent)
 		{
 			if (!chan->fatal_error)
 			{
 				chan->fatal_error = true;
 				Con_TPrintf ("%s: Path MTU is lower than %u\n"
-					, NET_AdrToString (remote_adr, sizeof(remote_adr), &chan->remote_address), chan->reliable_length);
+					, NET_AdrToString (remote_adr, sizeof(remote_adr), &chan->remote_address), chan->reliable_sent);
 			}
 			chan->outgoing_sequence--;
 			return 0;
 		}
-		SZ_Write (&send, chan->reliable_buf, chan->reliable_length);
+		SZ_Write (&send, chan->reliable_buf, chan->reliable_sent);
 		chan->last_reliable_sequence = chan->outgoing_sequence;
 
 		if (chan->mtu_resends > 5)
@@ -1011,7 +1105,7 @@ int Netchan_Transmit (netchan_t *chan, int length, qbyte *data, int rate)
 	{
 		int targsize = min(chan->mtu_max, chan->mtu_cur+16);
 		int padsize = (hsz+targsize)-send.cursize;
-		if (padsize > 0 && targsize <= send.maxsize)
+		if (padsize > 0 && targsize <= send.maxsize && padsize <= send.maxsize - send.cursize)	//FTESurf P2026: the header counts too (send can't overflow)
 		{
 			if (chan->flags&NCF_CLIENT)
 				Q_memset (SZ_GetSpace(&send,padsize),clc_nop,padsize);
@@ -1279,9 +1373,10 @@ qboolean Netchan_Process (netchan_t *chan)
 			;	//mostly for NP_KEXLAN.
 		else
 		{
-			Con_TPrintf ("%s:Unexpected out-of-band reliable at %i\n"
-				, NET_AdrToString (adr, sizeof(adr), &chan->remote_address)
-				, chan->incoming_sequence);
+			if (showdrop.value)	//FTESurf: any peer can send these, one log line per packet otherwise
+				Con_TPrintf ("%s:Unexpected out-of-band reliable at %i\n"
+					, NET_AdrToString (adr, sizeof(adr), &chan->remote_address)
+					, chan->incoming_sequence);
 			return false;
 		}
 	}
@@ -1296,6 +1391,20 @@ qboolean Netchan_Process (netchan_t *chan)
 					, NET_AdrToString (adr, sizeof(adr), &chan->remote_address)
 					,  sequence
 					, chan->incoming_sequence);
+			return false;
+		}
+
+		//FTESurf P2071 (server end only): a real client acknowledges only packets we sent, never one older than its last
+		//accepted ack (accepted packets arrive in sequence order, and our outgoing sequence never goes back). Refuse
+		//anything else before it changes any state, so a packet from anyone but the real client cannot
+		//change the channel or reach the message reader.
+		if (!(chan->flags&NCF_CLIENT) && chan->remote_address.prot != NP_KEXLAN &&
+			(sequence_ack >= (unsigned)chan->outgoing_sequence || sequence_ack < (unsigned)chan->incoming_acknowledged))
+		{
+			if (showdrop.value)
+				Con_Printf ("%s:Packet %i acknowledges %i, outside %i..%i\n"
+					, NET_AdrToString (adr, sizeof(adr), &chan->remote_address)
+					, sequence, sequence_ack, chan->incoming_acknowledged, chan->outgoing_sequence-1);
 			return false;
 		}
 
@@ -1391,8 +1500,24 @@ qboolean Netchan_Process (netchan_t *chan)
 // if the current outgoing reliable message has been acknowledged
 // clear the buffer to make way for the next
 //
-	if (reliable_ack == (unsigned)chan->reliable_sequence)
-		chan->reliable_length = 0;	// it has been received
+	if (reliable_ack == (unsigned)chan->reliable_sequence && (chan->reliable_sent || !chan->reliable_length))
+	{	// it has been received
+		if (chan->reliable_window && chan->reliable_cuts >= chan->reliable_window)
+			chan->reliable_window++;
+		if (chan->reliable_sent < chan->reliable_length)
+		{	//FTESurf Patch 2788: a part of it has. What is left is the next one.
+			int i, cuts = 0;
+			for (i = 0; i < chan->reliable_cuts; i++)
+				if (chan->reliable_cut[i] > chan->reliable_sent)
+					chan->reliable_cut[cuts++] = chan->reliable_cut[i] - chan->reliable_sent;
+			chan->reliable_cuts = cuts;
+			chan->reliable_length -= chan->reliable_sent;
+			memmove(chan->reliable_buf, chan->reliable_buf + chan->reliable_sent, chan->reliable_length);
+		}
+		else
+			chan->reliable_length = chan->reliable_cuts = 0;
+		chan->reliable_sent = 0;
+	}
 
 //
 // if this message contains a reliable message, bump incoming_reliable_sequence 

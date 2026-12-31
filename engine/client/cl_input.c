@@ -20,6 +20,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 // cl.input.c  -- builds an intended movement command to send to the server
 
 #include "quakedef.h"
+#include "pm_ag.h"
 
 #ifdef _WIN32
 #include "winquake.h"	//fps indep stuff.
@@ -38,6 +39,11 @@ cvar_t	cl_c2spps = CVARD("cl_c2spps", "0", "Reduces outgoing packet rates by dro
 cvar_t	cl_c2sImpulseBackup = CVARD("cl_c2sImpulseBackup","3", "Prevents the cl_c2spps setting from dropping redundant packets that contain impulses, in an attempt to keep impulses more reliable.");
 static cvar_t	cl_c2sMaxRedundancy = CVARD("cl_c2sMaxRedundancy","5", "This is the maximum number of input frames to send in each input packet. Values greater than 1 provide redundancy and avoid prediction misses, though you might find cl_c2sdupe provides equivelent result and at lower latency. It is locked at 3 for vanilla quakeworld, and locked at 1 for vanilla netquake.");
 cvar_t	cl_netfps = CVARFD("cl_netfps", "150", CVAR_ARCHIVE, "Send up to this many packets to the server per second. The rate used is also limited by the server which usually forces a cap to this setting of 77. Low packet rates can result in extra extrapolation to try to hide the resulting latencies.");
+//FTESurf Patch 252: see the essay at the snap itself, in CL_SendCmd.
+cvar_t	cl_netfps_snap = CVARFD("cl_netfps_snap", "1", CVAR_ARCHIVE, "When the Source movement module is active (pm_physicsmode 1), round the usercmd interval to a whole number of physics ticks. The mover runs whole pm_ticrate ticks and carries the remainder, so a command interval that is not a multiple of the tick makes some commands move the player two ticks and others none at all -- a periodic stall you can see and feel. 0 sends at exactly cl_netfps and restores the old behaviour.");
+//FTESurf Patch 2275: see CL_TickSlotCmd.
+static cvar_t	cl_tickinput = CVARD("cl_tickinput", "1", "On a server that allows it (it sets the player's STAT_FS_TICKINPUT: serverinfo fs_tickinput2 1, or sv_cheats 1), while cl_netfps_snap paces commands to the movement tick, a frame that takes longer than one command slot (a frame rate under 66.67 on surf, 100 on bhop) sends one command per slot, each aimed along the frame's turn, instead of one command whose ticks share one input; cl_maxfps may then go down to 10. 0 restores the old behaviour and the tick-rate frame floor.");
+static cvar_t	cl_tickinput_trace = CVARFD("cl_tickinput_trace", "0", CVAR_NOTFROMSERVER, "Print the next N usercmds as they are sent (sequence, msec, slot of the frame's, angles, servertime), counting down to 0.");
 cvar_t  cl_queueimpulses = CVARD("cl_queueimpulses", "0", "Queues unsent impulses instead of replacing them. This avoids the need for extra wait commands (and the timing issues of such commands), but potentially increases latency and can cause scripts to be desynced with regard to buttons and impulses.");
 cvar_t	cl_smartjump = CVARD("cl_smartjump", "1", "Makes the jump button act as +moveup when in water. This is typically quieter and faster.");
 cvar_t	cl_iDrive = CVARFD("cl_iDrive", "1", CVAR_SEMICHEAT, "Effectively releases movement keys when the opposing key is pressed. This avoids dead-time when both keys are pressed. This can be emulated with various scripts, but that's messy.");
@@ -77,7 +83,7 @@ int CL_TargettedSplit(qboolean nowrap)
 	if (con_splitmodifier > 0)
 		return (con_splitmodifier - 1) % mod;
 	else if (cl_forceseat.ival > 0)
-		return (cl_forceseat.ival-1) % cl.splitclients;
+		return (cl_forceseat.ival-1) % mod;
 	else
 		return 0;
 }
@@ -143,10 +149,11 @@ state bit 2 is edge triggered on the down to up transition
 
 kbutton_t	in_mlook, in_strafe, in_speed;
 static kbutton_t	in_klook;
-static kbutton_t	in_left, in_right, in_forward, in_back;
+static kbutton_t	in_left, in_right, in_left2, in_right2, in_forward, in_back;
 static kbutton_t	in_lookup, in_lookdown, in_moveleft, in_moveright;
 static kbutton_t	in_use, in_jump, in_attack;
 static kbutton_t	in_rollleft, in_rollright, in_up, in_down;
+static kbutton_t	in_duck;	//FTESurf: +duck, Source's IN_DUCK. ORs into bit 3 alongside +button4.
 
 static kbutton_t	in_button[19+1];
 
@@ -180,6 +187,138 @@ qboolean	cursor_active;
 
 
 
+
+/*FTESurf Patch 1646: "1 button per key, no waits" (Lex, 20 Nov 2026).
+  A button press is the player's when Key_Event dispatched it for a real device's key whose bind is that one
+  command (CL_DirectPress); KeyDown takes the note back.  A press with no note -- an alias, a bind of several
+  commands, the console, a cfg, menu QC, a forged key argument -- is a script lapse, and so are wait/waitms/in
+  and plugin input (CL_ScriptLapse).  Releases are not judged: the game's own QC releases keys.  The count is
+  the read-only in_script_lapses; csprogs steps the ranked report on a change.  A note is matched by command and
+  key, not by keydown[] at execution: a wheel bind queues its +jump and -jump in one frame.
+  Patch 2290: a bind's trailing ';' and blanks are ignored ("+jump;" is +jump), and a single +command typed at
+  the console is noted as the player's own press (Con_ExecuteLine, key -1).*/
+static cvar_t in_script_lapses = CVARFD("in_script_lapses", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER|CVAR_NORESET, "Set by the engine: counts button presses that did not come from their own key's single-command bind or a single command typed at the console, wait/waitms/in commands and plugin input. The ranked check reads a change during a run as `changed`.");
+#define DIRECTPRESS_MAX	1024	//review 1: a free-spinning wheel in a hitch fills a frame; overwritten oldest-first (P2290: was 128)
+//review 3: a note lives for its own frame and the next, not for a time.  Its own line runs in this frame's
+//Cbuf_Execute (or the next, for a wheel read inside CL_SendCmd), and every frame that advances host_framecount runs
+//Cbuf_Execute first -- so an honest note is always taken in time, and one its own line never took (a refused or
+//swallowed line) cannot be banked for a script to spend later.
+#define DIRECTPRESS_FRAMES	1
+static struct
+{
+	char cmd[32];
+	int key;
+	int frame;
+} directpress[DIRECTPRESS_MAX];
+static unsigned int directpress_next;
+static volatile unsigned int in_scriptinputs;	//counted on any thread (plugin input may arrive off the main one)
+static unsigned int in_scriptinputs_shown;
+static qboolean keydown_unjudged;	//review 1: a second button one press drives (smartjump) is not judged again
+static qboolean keydown_judged;		//review 2: ...only when the first call was judged (not a repeat); set by KeyDown
+
+//main thread only: the cvar is what csprogs reads.  Host_Frame calls it every frame.
+void CL_ScriptLapseSync(void)
+{
+	char s[16];
+	unsigned int n = in_scriptinputs;
+	if (n == in_scriptinputs_shown || !in_script_lapses.string)
+		return;
+	in_scriptinputs_shown = n;
+	Q_snprintfz(s, sizeof(s), "%u", n);
+	Cvar_ForceSet(&in_script_lapses, s);
+}
+void CL_ScriptLapse(void)
+{
+	in_scriptinputs++;
+	if (Sys_IsMainThread())
+		CL_ScriptLapseSync();
+}
+/*FTESurf Patch 1694: gamepads are allowed and their runs tagged (Lex, 20 Nov 2026).  Frames a controller moved
+  the view or the player (IN_MoveJoystick) and controller-button presses that ran a bind in game (Key_Event).
+  Every usercmd carries the count in-band (CL_SendCounts), so the server credits the command it came in; the
+  read-only cvar is for people.  Any thread counts, Host_Frame publishes.*/
+static cvar_t in_pad_frames = CVARFD("in_pad_frames", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER|CVAR_NORESET, "Set by the engine: counts (modulo 2^24) frames in which a controller moved the view or the player, and controller-button presses that ran a bind. Sent with every move; a run that used a controller is tagged.");
+static volatile unsigned int in_padinputs;
+static unsigned int in_padinputs_shown;
+void CL_PadInputSync(void)
+{
+	char s[16];
+	unsigned int n = in_padinputs;
+	if (n == in_padinputs_shown || !in_pad_frames.string)
+		return;
+	in_padinputs_shown = n;
+	Q_snprintfz(s, sizeof(s), "%u", n & 0xffffff);	//review 1: wraps where a QC float stops being exact
+	Cvar_ForceSet(&in_pad_frames, s);
+}
+void CL_PadInput(void)
+{
+	in_padinputs++;
+}
+
+//bind is the key's whole bind string, level its bind level: only a single bare +command is noted.
+void CL_DirectPress(const char *bind, int key, int level)
+{
+	int l, n, oldest;
+	const char *a;
+	//FTESurf Patch 2290: trailing ';' and blanks ("+jump;") leave one command, which Key_Event runs as "+jump <key>"
+	for (n = strlen(bind); n > 0 && (bind[n-1] == ';' || bind[n-1] == ' ' || bind[n-1] == '\t'); n--)
+		;
+	if (bind[0] != '+' || memchr(bind, ';', n) || memchr(bind, '\n', n) || memchr(bind, '\r', n) || memchr(bind, '"', n) || memchr(bind, '$', n))
+		return;
+	if (level < rcon_level.ival)
+		return;	//review 3: its own line is refused before KeyDown and could never take the note
+	for (l = 0; l < n && bind[l] != ' ' && bind[l] != '\t'; l++)
+		;
+	if (l >= (int)sizeof(directpress[0].cmd))
+		return;
+	//review 3: bare, so its own line reads "+cmd <key>" and KeyDown sees the key (an argument reading as 0 made the
+	//press a "repeat" that left the note behind); +fire alone may carry its weapon numbers (IN_FireDown).
+	for (a = bind + l; a < bind + n && (*a == ' ' || *a == '\t'); a++)
+		;
+	if (a < bind + n)
+	{
+		if (l != 5 || Q_strncasecmp(bind, "+fire", 5))
+			return;
+		for (; a < bind + n; a++)
+			if (!((*a >= '0' && *a <= '9') || *a == ' ' || *a == '\t'))
+				return;
+	}
+	//review 1: insertion order -- every note in one frame shares realtime, so a time test always picked slot 0
+	oldest = (directpress_next++) % DIRECTPRESS_MAX;
+	memcpy(directpress[oldest].cmd, bind, l);
+	directpress[oldest].cmd[l] = 0;
+	directpress[oldest].key = key;
+	directpress[oldest].frame = host_framecount;
+}
+static qboolean CL_TakeDirectPress(const char *cmd, int key)
+{
+	int i;
+	for (i = 0; i < DIRECTPRESS_MAX; i++)
+	{
+		if (directpress[i].cmd[0] && directpress[i].key == key
+			&& (unsigned int)(host_framecount - directpress[i].frame) <= DIRECTPRESS_FRAMES
+			&& !Q_strcasecmp(directpress[i].cmd, cmd))
+		{
+			directpress[i].cmd[0] = 0;
+			return true;
+		}
+	}
+	return false;
+}
+
+/*FTESurf Patch 2390: the turn buttons held on seat 0, as the journal's 'kb' mask (KTURN_SLOT_* bits, then
+  KTURN_HELD_*).  Every change to a button's held bit goes through KeyDown_Scan/KeyUp_Scan, whose two callers
+  below journal it.*/
+unsigned CL_TurnButtonsHeld(void)
+{
+	kbutton_t *b[] = {&in_left, &in_right, &in_left2, &in_right2, &in_lookup, &in_lookdown, &in_forward, &in_back,
+		&in_klook, &in_speed, &in_strafe};
+	unsigned i, held = 0;
+	for (i = 0; i < countof(b); i++)
+		if (b[i]->state[0] & 1)
+			held |= 1u << i;
+	return held;
+}
 
 static qboolean KeyDown_Scan (kbutton_t *b, kbutton_t *anti, int k)
 {
@@ -222,7 +361,28 @@ static void KeyDown (kbutton_t *b, kbutton_t *anti)
 	else
 		k = -1;		// typed manually at the console for continuous down
 
-	KeyDown_Scan(b, anti, k);
+	//FTESurf Patch 1646: a new press (not the held key's repeat) that its own key did not dispatch
+	keydown_judged = false;
+	if (!keydown_unjudged)
+	{
+		int pnum = CL_TargettedSplit(false);
+		if (k < 0 || (k != b->down[pnum][0] && k != b->down[pnum][1]))
+		{
+			keydown_judged = true;
+			if (!CL_TakeDirectPress(Cmd_Argv(0), k))
+				CL_ScriptLapse();
+		}
+	}
+	keydown_unjudged = false;	//review 2: consumed by this one call, so it can never outlive it
+
+	{	/*FTESurf Patch 2390: under cl_threadedphysics the input thread must not read the change before its 'kb'
+		  (commands run on the main thread; never take the input thread's own lock from it)*/
+		qboolean mainthread = Sys_IsMainThread(), allowed = mainthread ? CL_AllowIndependantSendCmd(false) : false;
+		KeyDown_Scan(b, anti, k);
+		IN_Journal_TurnButtons(CL_TurnButtonsHeld(), k < 0 ? -1 : k);
+		if (mainthread)
+			CL_AllowIndependantSendCmd(allowed);
+	}
 }
 
 static qboolean KeyUp_Scan (kbutton_t *b, int k)
@@ -274,7 +434,15 @@ static qboolean KeyUp (kbutton_t *b)
 	else
 		k = -1;
 
-	return KeyUp_Scan(b, k);
+	{	/*FTESurf Patch 2390: as KeyDown*/
+		qboolean mainthread = Sys_IsMainThread(), allowed = mainthread ? CL_AllowIndependantSendCmd(false) : false;
+		qboolean changed = KeyUp_Scan(b, k);
+		if (changed)
+			IN_Journal_TurnButtons(CL_TurnButtonsHeld(), k < 0 ? -1 : k);
+		if (mainthread)
+			CL_AllowIndependantSendCmd(allowed);
+		return changed;
+	}
 }
 
 
@@ -714,6 +882,14 @@ void IN_FireDown(void)
 	else
 		IN_DoPostSelect();
 
+	//FTESurf Patch 1646 review 2: judged as KeyDown judges (+fire went straight to KeyDown_Scan). A key below 32
+	//(Tab, Enter) reads as k = -1 above, so its note is looked up by the raw last argument too.
+	if (k < 0 || (k != in_attack.down[pnum][0] && k != in_attack.down[pnum][1]))
+	{
+		int kraw = atoi(Cmd_Argv(Cmd_Argc()-1));
+		if (!CL_TakeDirectPress(Cmd_Argv(0), k) && !(k < 0 && kraw > 0 && CL_TakeDirectPress(Cmd_Argv(0), kraw)))
+			CL_ScriptLapse();
+	}
 	KeyDown_Scan(&in_attack, NULL, k);
 }
 static void IN_DoWeaponHide(void)
@@ -930,6 +1106,10 @@ static void IN_LeftDown(void) {KeyDown(&in_left, &in_right);}
 static void IN_LeftUp(void) {KeyUp(&in_left);}
 static void IN_RightDown(void) {KeyDown(&in_right, &in_left);}
 static void IN_RightUp(void) {KeyUp(&in_right);}
+static void IN_Left2Down(void) {KeyDown(&in_left2, &in_right2);}
+static void IN_Left2Up(void) {KeyUp(&in_left2);}
+static void IN_Right2Down(void) {KeyDown(&in_right2, &in_left2);}
+static void IN_Right2Up(void) {KeyUp(&in_right2);}
 static void IN_ForwardDown(void) {KeyDown(&in_forward, &in_back);}
 static void IN_ForwardUp(void) {KeyUp(&in_forward);}
 static void IN_BackDown(void) {KeyDown(&in_back, &in_forward);}
@@ -957,9 +1137,26 @@ static void IN_AttackUp(void) {if (KeyUp(&in_attack)) IN_DoWeaponHide();}
 
 static void IN_UseDown (void) {KeyDown(&in_use, NULL);}
 static void IN_UseUp (void) {KeyUp(&in_use);}
+
+//FTESurf: +duck. Its own kbutton rather than an alias to +button4, because
+//Cmd_ExecuteString refuses to forward the keynum into an alias whose body
+//starts with '+' (cmd.c:3125). Without the keynum KeyDown takes its k=-1
+//"typed at the console" path (cl_input.c:219), and then with duck bound to two
+//keys the second press is swallowed as a repeat and releasing EITHER key
+//stands you up. Both commands still fold into bit 3, so +button4 is unaffected.
+static void IN_DuckDown (void) {KeyDown(&in_duck, NULL);}
+static void IN_DuckUp (void) {KeyUp(&in_duck);}
+static kbutton_t	in_walk;	//Patch 3045: +walk, only for a kind of play with a walk key (the new ahop)
+static void IN_WalkDown (void) {KeyDown(&in_walk, NULL);}
+static void IN_WalkUp (void) {KeyUp(&in_walk);}
+//FTESurf Patch 1646 review 2: +attack2 was `alias +attack2 +button3` (cl_main.c), which reaches KeyDown without the
+//key number for the reason +duck gives -- every honest press would count as a script. A real command on button 3.
+static void IN_Attack2Down (void) {KeyDown(&in_button[3], NULL);}
+static void IN_Attack2Up (void) {KeyUp(&in_button[3]);}
 static void IN_JumpDown (void)
 {
 	qboolean up;
+	qboolean flying = false;	//FTESurf Patch 162: smartjump diverted for noclip/fly, not for swimming
 	int pnum = CL_TargettedSplit(false);
 	playerview_t *pv = &cl.playerview[pnum];
 
@@ -977,7 +1174,7 @@ static void IN_JumpDown (void)
 	else if (!pv->spectator && pv->stats[STAT_HEALTH] <= 0)
 		up = false;	//don't ever 'swim' when dead.
 	else if (pv->pmovetype == PM_FLY || pv->pmovetype == PM_6DOF || pv->pmovetype == PM_SPECTATOR || pv->pmovetype == PM_OLD_SPECTATOR)
-		up = true;	//fling/spectating
+		up = flying = true;	//fling/spectating
 	else if ((pv->pmovetype == PM_NORMAL || pv->pmovetype == PM_WALLWALK) && pv->waterlevel >= 2 && (!cl.teamfortress || !(in_forward.state[pnum] & 1)))
 		up = true;	//swimming. TF only (silently) smartjumps when NOT moving.
 #endif
@@ -985,12 +1182,57 @@ static void IN_JumpDown (void)
 		up = false;
 
 	KeyDown((up?&in_up:&in_jump), &in_down);
+
+	/*
+	FTESurf Patch 162 -- smartjump was EATING the jump button in noclip, and
+	that is why Patch 156 appeared to do nothing.
+
+	Reported twice as "+jump still moves the player up during noclip".  The
+	branch above is the whole reason: in noclip pmovetype is PM_SPECTATOR, so
+	`up` is true and the key presses in_up instead of in_jump.  in_up becomes a
+	positive upmove -- which the movement's noclip was asked to ignore -- and
+	BUTTON_JUMP (GATHERBIT(in_jump, 1), cl_input.c:1282) is never set at all.
+	So Patch 156's `buttons & BUTTON_JUMP` could not fire, and neither could
+	SV_TeleportBypassed's `.button2` on the server: two halves of one feature,
+	both dead, for one missing bit.
+
+	Press in_jump AS WELL, so the button reports the key honestly and the MOVER
+	decides what jump means rather than the input layer guessing.  in_up stays
+	pressed, so nothing else changes: quakers runs QuakeWorld physics
+	(PHYSMODE_SOURCE is off, pmove.c:1437) and its PM_SpectatorMove still flies
+	upward on space exactly as before.
+
+	Scoped to the fling/spectate branch only.  Doing it for the swimming branch
+	as well would newly set button2 while underwater, where stock QuakeC's
+	PlayerJump gives velocity_z = 100 -- a real behaviour change to a game this
+	engine is shared with, for no benefit here.
+	*/
+	if (flying)
+	{
+		qboolean judged = keydown_judged;
+		keydown_unjudged = judged;	//Patch 1646: the same press, if it was judged for in_up (review 2)
+		KeyDown(&in_jump, NULL);
+		keydown_judged = keydown_judged || judged;	//Patch 1796: still this press's, for +jumpduck's duck
+	}
 }
 static void IN_JumpUp (void)
 {
 	if (cl_smartjump.ival)
 		KeyUp(&in_up);
 	KeyUp(&in_jump);
+}
+//FTESurf Patch 1796: one key jumps and holds duck (Lex, 24 Nov 2026: players crouch-jump at a run's first jump). A
+//command the game offers, so one key press judged once (Patch 1646), not an alias chain; both buttons track the key.
+static void IN_JumpDuckDown (void)
+{
+	IN_JumpDown();
+	keydown_unjudged = keydown_judged;
+	KeyDown(&in_duck, NULL);
+}
+static void IN_JumpDuckUp (void)
+{
+	IN_JumpUp();
+	KeyUp(&in_duck);
 }
 
 static void IN_ButtonNDown(void) {KeyDown(&in_button[atoi(Cmd_Argv(0)+7)], NULL);}
@@ -1013,6 +1255,8 @@ void IN_WriteButtons(vfsfile_t *f, qboolean all)
 		{&in_klook,		"klook"},
 		{&in_left,		"left"},
 		{&in_right,		"right"},
+		{&in_left2,		"left2"},
+		{&in_right2,		"right2"},
 		{&in_forward,	"forward"},
 		{&in_back,		"back"},
 		{&in_lookup,	"lookup"},
@@ -1158,6 +1402,7 @@ void CL_ProxyMenuHook(char *command, kbutton_t *key)
 	if ((key->state[0] & 3) == 3)	//2 is impulse down, 1 is held down
 	{
 		key->state[0] = 0;		// clear impulses
+		IN_Journal_TurnButtons(CL_TurnButtonsHeld(), -1);	/*FTESurf Patch 2390: a turn button the proxy menu took*/
 
 		Cbuf_AddText(command, RESTRICT_DEFAULT);
 	}
@@ -1173,6 +1418,8 @@ void CL_ProxyMenuHooks(void)
 
 	CL_ProxyMenuHook("say proxy:menu left\n", &in_left);
 	CL_ProxyMenuHook("say proxy:menu right\n", &in_right);
+	CL_ProxyMenuHook("say proxy:menu left\n", &in_left2);
+	CL_ProxyMenuHook("say proxy:menu right\n", &in_right2);
 
 	CL_ProxyMenuHook("say proxy:menu left\n", &in_moveleft);
 	CL_ProxyMenuHook("say proxy:menu right\n", &in_moveright);
@@ -1189,8 +1436,37 @@ cvar_t	cl_backspeed = CVARFD("cl_backspeed","", CVAR_ARCHIVE, "The base speed th
 cvar_t	cl_sidespeed = CVARF("cl_sidespeed","400", CVAR_ARCHIVE);
 
 cvar_t	cl_movespeedkey = CVAR("cl_movespeedkey","2.0");
+//FTESurf: +speed is normally a purely clientside scale on the move values, so
+//the server cannot tell it apart from "walked slower".  noclip of the
+//Source movement wants to know, and there is no room left in the QuakeWorld usercmd's single
+//BUTTON BYTE to add a bit unconditionally.  Bit 7 (+button8 / QC .button8) is
+//the last free one, so this is opt-in: default 0 means every other game on
+//this engine sees exactly the byte it saw before.
+cvar_t	in_speedbutton	= CVARFD("in_speedbutton", "0", CVAR_ARCHIVE, "Make +speed also set usercmd button bit 7 (QC's .button8), so server-side movement code can see the run/walk key. Off by default because it collides with +button8 for mods that use it.");
+cvar_t	cl_noclipsmooth = CVARFD("cl_noclipsmooth", "1", CVAR_ARCHIVE, "Smooth noclip: speeds up, slows down and turns gradually instead of instantly. 0 classic snappy noclip, 1 smooth.");
+//FTESurf Patch 2301: how heavy smooth noclip feels, sent as userinfo ncsmooth (the server moves you with it).
+static void QDECL CL_NoclipSmoothTime_Changed(cvar_t *var, char *oldvalue)
+{
+	char val[32];
+	float v = var->value;
+	if (!(v > 0))
+		v = 250;
+	Q_snprintfz(val, sizeof(val), "%g", bound(50, v, 1500));
+	CL_SetInfo(0, "ncsmooth", val);
+}
+cvar_t	cl_noclipsmooth_time = CVARFCD("cl_noclipsmooth_time", "250", CVAR_ARCHIVE, CL_NoclipSmoothTime_Changed, "How heavy smooth noclip feels: milliseconds to reach full speed or to stop. From 50 (snappy) to 1500 (very floaty).");
+// The constant this client predicts with: its own ncsmooth where the server advertises *ncsmooth, else 0 (0.055 s).
+float CL_NoclipSmoothTau(void)
+{
+	if (!*InfoBuf_ValueForKey(&cl.serverinfo, "*ncsmooth"))
+		return 0;
+	return PM_NoclipSmoothTau(InfoBuf_ValueForKey(&cls.userinfo[0], "ncsmooth"));
+}
 
 cvar_t	cl_yawspeed = CVAR("cl_yawspeed","140");
+static cvar_t cl_yawspeed2 = CVARFD("cl_yawspeed2", "140", CVAR_ARCHIVE, "Turn speed in degrees per second for +left2 and +right2. The second pair takes priority while in use; the two speeds do not add.");
+//FTESurf Patch 2803
+static cvar_t cl_yawspeed_ground = CVARFD("cl_yawspeed_ground", "0", CVAR_ARCHIVE, "Turn speed in degrees per second for +left and +right while you stand on the ground, for a prestrafe. 0: cl_yawspeed everywhere. +left2 and +right2 always turn at cl_yawspeed2.");
 cvar_t	cl_pitchspeed = CVAR("cl_pitchspeed","150");
 
 cvar_t	cl_anglespeedkey = CVAR("cl_anglespeedkey","1.5");
@@ -1264,11 +1540,19 @@ void CL_GatherButtons (usercmd_t *cmd, int pnum)
 	UNUSEDBUTTON(1);				//officially, qc's button1 field is unusable (although qw folds button3 over to it)
 	GATHERBIT(in_button[2],		1);	GATHERBIT(in_jump,			1);
 	GATHERBIT(in_button[3],		2);
-	GATHERBIT(in_button[4],		3);
+	GATHERBIT(in_button[4],		3);	GATHERBIT(in_duck,			3);	//FTESurf: bit 3 == pmove.h's BUTTON_DUCK
 	GATHERBIT(in_button[5],		4);
 	GATHERBIT(in_button[6],		5);
 	GATHERBIT(in_button[7],		6);
 	GATHERBIT(in_button[8],		7);
+	if (cl_noclipsmooth.ival && movevars.noclipsmooth && cls.protocol == CP_QUAKEWORLD &&
+		(movevars.physicsmode == PHYSMODE_SOURCE || movevars.physicsmode == PHYSMODE_AG) &&
+		(cl.playerview[pnum].pmovetype == PM_SPECTATOR || cl.playerview[pnum].pmovetype == PM_OLD_SPECTATOR))
+		bits |= BUTTON_NOCLIP_SMOOTH;
+	if (in_speedbutton.ival)	//FTESurf: bit 7 == pmove.h's BUTTON_SPEED. Opt-in; see the cvar.
+		GATHERBIT(in_speed,		7);
+	if (PMMover_WalkKey())	//nobody else is sent it
+		GATHERBIT(in_walk,		6);
 
 	//more inconsistencies, as required for dpcompat.
 	GATHERBIT(in_use,			(cls.protocol==CP_QUAKEWORLD)?4:8);
@@ -1294,16 +1578,36 @@ void CL_GatherButtons (usercmd_t *cmd, int pnum)
 	cmd->buttons |= bits;
 }
 
+void CL_ClearAngleHistory(void);		/*FTESurf P136, defined below*/
+
 void CL_ClearPendingCommands(void)
 {
 	size_t seat, i;
 	memset(&cl_pendingcmd, 0, sizeof(cl_pendingcmd));
+	CL_ClearAngleHistory();	//FTESurf P136: samples from before a map change or a
+							//reconnect describe a different world; a resample that
+							//reached across one would aim the first command of the
+							//new map at the last angle of the old.
 	for (seat = 0; seat < countof(cl_pendingcmd); seat++)
 	{
 		for (i=0 ; i<3 ; i++)
 			cl_pendingcmd[seat].angles[i] = ((int)(cl.playerview[seat].viewangles[i]*65536.0/360)&65535);
 	}
 }
+// Sample both pairs so a masked tap does not replay when the second pair is released.
+static qboolean CL_TurnKeys(int pnum, qboolean strafe, float *left, float *right)
+{
+	float left2 = CL_KeyState(&in_left2, pnum, strafe);
+	float right2 = CL_KeyState(&in_right2, pnum, strafe);
+	*right = CL_KeyState(&in_right, pnum, strafe);
+	*left = CL_KeyState(&in_left, pnum, strafe);
+	if (!left2 && !right2)
+		return false;
+	*left = left2;
+	*right = right2;
+	return true;
+}
+
 /*
 ================
 CL_AdjustAngles
@@ -1311,13 +1615,59 @@ CL_AdjustAngles
 Moves the local angle positions
 ================
 */
+/*FTESurf Patch 2390: what the last CL_AdjustAngles call used (seat 0), for the journal's 'kt' record: its frame
+  time, the turn buttons' state bits as CL_KeyState read them (KTURN_* slots, input.h) and the rotate share.*/
+static double	cl_kturn_ft;
+static unsigned	cl_kturn_keys;
+static float	cl_kturn_rot;
+static double	cl_kturn_end;		/*the frame's end: oldrealtime, or Sys_DoubleTime() under threaded physics*/
+static qboolean	cl_kturn_endsys;
+#define KTURN_SAMPLE(b, slot) (cl_kturn_keys |= (unsigned)((b).state[pnum] & 7) << (3 * (slot)))
+
+/*FTESurf Patch 2520: the turn keys follow host_timescale (Lex, 21 Dec: at 0.5 the turn speed halves too). The game's
+  slow practice (STAT_FS_TIMESCALE, 0.1..1) only shortens the usercmds, so +left/+right turned at full speed in a world
+  moving at half. CL_AdjustAngles gets the scaled frame time, and its 'kt' record carries it, so hidcheck recomputes the
+  same turn; a held key's scaled frames no longer tile and read as unmeasured, never as a fault. A slowed attempt is
+  practice (SV_TASFlags), and the clean attempt after it opens a new journal. The mouse and +rotate scale too.
+  Not while a run records without TF_PRACTICE (STAT_FS_TIMERFLAGS 57, bits 2 and 1): a lost stat 181 back at 1 must
+  not slow a clean run's first frames.*/
+static double CL_TurnTimeScale(int pnum)
+{
+	playerview_t *pv = &cl.playerview[pnum];
+	float scale = pv->statsf[STAT_FS_TIMESCALE];
+	int flags = (int)pv->statsf[57];
+	if (cls.state != ca_active || cls.demoplayback || pv->spectator || pv->viewentity != pv->playernum + 1)
+		return 1;
+	if ((flags & 2) && !(flags & 1))
+		return 1;
+	return (scale >= 0.1f && scale < 1) ? scale : 1;
+}
+
+/*FTESurf Patch 2803: whether +left/+right turn at cl_yawspeed_ground this frame. Standing for 30 ms first: a bhop's
+  one landing tick keeps the air speed. The 'kt' record carries the answer (KTURN_GROUND) for hidcheck.*/
+static qboolean CL_TurnGround(int pnum, double frametime)
+{
+	static double stood[MAX_SPLITS];
+	playerview_t *pv = &cl.playerview[pnum];
+	if (cls.state != ca_active || cls.demoplayback || pv->spectator || !cl_predground[pnum])
+		stood[pnum] = 0;
+	else
+		stood[pnum] += frametime;
+	return cl_yawspeed_ground.value > 0 && stood[pnum] >= 0.03;
+}
+
 void CL_AdjustAngles (int pnum, double frametime)
 {
 	float	speed, quant;
 	float	up, down;
-	
+	qboolean ground = CL_TurnGround(pnum, frametime);
+
+	cl_kturn_ft = frametime;
+	cl_kturn_keys = 0;
+	cl_kturn_rot = 0;
 	if (in_speed.state[pnum] & 1)
 	{
+		cl_kturn_keys |= KTURN_SPEED;
 		if (ruleset_allow_frj.ival)
 			speed = cl_anglespeedkey.value;
 		else
@@ -1335,29 +1685,57 @@ void CL_AdjustAngles (int pnum, double frametime)
 		if (r_xflip.ival)
 			quant *= -1;
 		if (ruleset_allow_frj.ival)
+		{
 			cl.playerview[pnum].viewanglechange[YAW] += quant;
+			cl_kturn_rot += quant;
+		}
 	}
 
-	if (!(in_strafe.state[pnum] & 1))
+	if (in_strafe.state[pnum] & 1)
+		cl_kturn_keys |= KTURN_STRAFE;
+	else
 	{
-		quant = cl_yawspeed.value*speed;
+		float left, right;
+		qboolean secondary;
+		KTURN_SAMPLE(in_left, KTURN_SLOT_LEFT);
+		KTURN_SAMPLE(in_right, KTURN_SLOT_RIGHT);
+		KTURN_SAMPLE(in_left2, KTURN_SLOT_LEFT2);
+		KTURN_SAMPLE(in_right2, KTURN_SLOT_RIGHT2);
+		secondary = CL_TurnKeys(pnum, false, &left, &right);
+		if (secondary)
+			quant = cl_yawspeed2.value;
+		else if (ground)
+		{
+			quant = cl_yawspeed_ground.value;
+			if (left || right)
+				cl_kturn_keys |= KTURN_GROUND;
+		}
+		else
+			quant = cl_yawspeed.value;
+		quant *= speed;
 		if ((cl.fpd & FPD_LIMIT_YAW) || !ruleset_allow_frj.ival)
 			quant = bound(-900, quant, 900);
 		quant *= frametime;
 		if (r_xflip.ival)
 			quant *= -1;
-		cl.playerview[pnum].viewanglechange[YAW] -= quant * CL_KeyState (&in_right, pnum, false);
-		cl.playerview[pnum].viewanglechange[YAW] += quant * CL_KeyState (&in_left, pnum, false);
+		cl.playerview[pnum].viewanglechange[YAW] -= quant * right;
+		cl.playerview[pnum].viewanglechange[YAW] += quant * left;
 	}
 	if (in_klook.state[pnum] & 1)
 	{
+		float fwd, back;
 		V_StopPitchDrift (&cl.playerview[pnum]);
 		quant = cl_pitchspeed.value*speed;
 		if ((cl.fpd & FPD_LIMIT_PITCH) || !ruleset_allow_frj.ival)
 			quant = bound(-700, quant, 700);
 		quant *= frametime;
-		cl.playerview[pnum].viewanglechange[PITCH] -= quant * CL_KeyState (&in_forward, pnum, false);
-		cl.playerview[pnum].viewanglechange[PITCH] += quant * CL_KeyState (&in_back, pnum, false);
+		cl_kturn_keys |= KTURN_KLOOK;
+		KTURN_SAMPLE(in_forward, KTURN_SLOT_FORWARD);
+		fwd = CL_KeyState (&in_forward, pnum, false);
+		KTURN_SAMPLE(in_back, KTURN_SLOT_BACK);
+		back = CL_KeyState (&in_back, pnum, false);
+		cl.playerview[pnum].viewanglechange[PITCH] -= quant * fwd;
+		cl.playerview[pnum].viewanglechange[PITCH] += quant * back;
 	}
 
 	quant = cl_rollspeed.value*speed;
@@ -1365,7 +1743,9 @@ void CL_AdjustAngles (int pnum, double frametime)
 	cl.playerview[pnum].viewanglechange[ROLL] -= quant * CL_KeyState (&in_rollleft, pnum, false);
 	cl.playerview[pnum].viewanglechange[ROLL] += quant * CL_KeyState (&in_rollright, pnum, false);
 	
+	KTURN_SAMPLE(in_lookup, KTURN_SLOT_LOOKUP);
 	up = CL_KeyState (&in_lookup, pnum, false);
+	KTURN_SAMPLE(in_lookdown, KTURN_SLOT_LOOKDOWN);
 	down = CL_KeyState(&in_lookdown, pnum, false);
 
 	quant = cl_pitchspeed.value*speed;
@@ -1425,12 +1805,31 @@ static void CL_BaseMove (vec3_t moves, int pnum)
 	}
 	moves[1] = sidespeed * (CL_KeyState (&in_moveright, pnum, true) - CL_KeyState (&in_moveleft, pnum, true)) * (in_xflip.ival?-1:1);
 	if (in_strafe.state[pnum] & 1)
-		moves[1] += sidespeed * (CL_KeyState (&in_right, pnum, true) - CL_KeyState (&in_left, pnum, true)) * (in_xflip.ival?-1:1);
+	{
+		float left, right;
+		CL_TurnKeys(pnum, true, &left, &right);
+		moves[1] += sidespeed * (right - left) * (in_xflip.ival?-1:1);
+	}
 	moves[2] = upspeed * (CL_KeyState (&in_up, pnum, true) - CL_KeyState (&in_down, pnum, true));
 
 	moves[0] *= scale;
 	moves[1] *= scale;
 	moves[2] *= scale;
+}
+
+/*FTESurf Patch 2420: VectorAngles may report up 60 as 300. Keep already
+  signed angles bit-for-bit, including the choice of side at a half turn.*/
+float CL_SignedAngle (float angle)
+{
+	if ((angle > 180 || angle < -180) && !IS_NAN(angle))
+	{
+		angle = fmod(angle, 360);
+		if (angle > 180)
+			angle -= 360;
+		else if (angle < -180)
+			angle += 360;
+	}
+	return angle;
 }
 
 void CL_ClampPitch (int pnum, float frametime)
@@ -1495,6 +1894,7 @@ void CL_ClampPitch (int pnum, float frametime)
 		vec3_t view[4];
 		vec3_t surf[3];
 		vec3_t vang;
+		float turn;
 		void PerpendicularVector( vec3_t dst, const vec3_t src );
 
 		/*calc current view matrix relative to the surface*/
@@ -1526,13 +1926,12 @@ void CL_ClampPitch (int pnum, float frametime)
 		Matrix3x4_RM_ToVectors(mat, view[0], view[1], view[2], view[3]);
 		VectorAngles(view[0], view[2], vang, false);
 
-		/*edit it*/
+		/*Decide which turn the stored pitch belongs to BEFORE adding input.
+		  Keep the operation order for ordinary looks; don't wrap a fast look.*/
+		turn = vang[PITCH] > 180 ? 360 : 0;
 		vang[PITCH] += pv->viewanglechange[PITCH];
 		vang[YAW] += pv->viewanglechange[YAW];
-		if (vang[PITCH] <= -180)
-			vang[PITCH] += 360;
-		if (vang[PITCH] > 180)
-			vang[PITCH] -= 360;
+		vang[PITCH] -= turn;
 		if (vang[ROLL] >= 180)
 			vang[ROLL] -= 360;
 		if (vang[ROLL] < -180)
@@ -1591,6 +1990,9 @@ void CL_ClampPitch (int pnum, float frametime)
 		return;
 	}
 #endif
+	/*Only the starting pitch wraps. Q2/Q3 have their own conventions.*/
+	if (cls.protocol != CP_QUAKE2 && cls.protocol != CP_QUAKE3)
+		pv->viewangles[PITCH] = CL_SignedAngle(pv->viewangles[PITCH]);
 	pv->viewangles[PITCH] += pv->viewanglechange[PITCH];
 	pv->viewangles[YAW] += pv->viewanglechange[YAW];
 	pv->viewangles[ROLL] += pv->viewanglechange[ROLL];
@@ -1716,27 +2118,244 @@ static void CL_FinishMove (usercmd_t *cmd, int pnum)
 }
 
 
-static void CL_AccumlateInput(int plnum, float frametime/*extra contribution*/, float framemsecs/*total accumulated*/)
+/*
+==============
+FTESurf Patch 136: resample a usercmd's angles to the command's NOMINAL end time.
+
+THE BUG.  FTE paces usercmds to a nominal slot: CL_FilterTime consumes exactly
+1000/cl_netfps ms per command and carries the surplus in msecsround, so over the
+long run the msec the physics is handed equals real elapsed time.  But the
+command's ANGLE is a point sample taken at whatever video frame happened to
+trigger the send.  So the angular velocity the physics actually integrates is
+
+	cl_yawspeed * (real time between the two sampling frames) / 15 ms
+
+which is 1.0 only when the video frame grid happens to divide the command
+exactly.  At cl_yawspeed 120.6 the ideal is 1.8090 deg per tick; simulated
+against this file's own arithmetic plus the movement's tick loop:
+
+	 100 fps   -33.5% .. +33.6%
+	 120 fps   -44.7% .. +11.1%
+	 128 fps   -48.1% ..  +4.5%   (~96% of ticks +4.5%, a -48% spike every ~0.4s)
+	 500 fps          +-7%
+	 200/400/600/1000 fps        +-0.2%   (the grid divides 15 ms exactly)
+
+That is why a keyboard turn -- no mouse anywhere in the loop -- felt clean at
+1000 fps and jittered at 128.
+
+THE FIX.  Keep a short history of (realtime, aimangles) and report the angle at
+the command's nominal end time, realtime - cmdlag, instead of the angle at the
+video frame.  Simulated, this takes per-tick yaw from 0.94-1.89 deg at 128 fps to
+1.8073-1.8127 deg at EVERY frame rate from 30 to 1234.  The residual +-0.2% is
+the 16-bit angle step on the wire and needs a protocol change to remove.
+
+WHAT IT COSTS.  The physics angle currently LEADS its command's nominal time by
+up to one video frame; removing that lead raises the physics' effective input
+latency by about half a frame -- 0.5 ms at 1000 fps, 3.9 ms at 128.  The rendered
+view is untouched: nothing here writes viewangles or aimangles, and the only path
+from cmd->angles back to the view (cl_pred.c) is gated on QuakeWorld demo
+playback.
+
+Deliberately NOT done: changing CL_AdjustAngles, which integrates against
+host_frametime and is already correct, and making msec "truthful", which
+simulates strictly worse.
+==============
+*/
+float LerpAngles360(float to, float from, float frac);	/*cl_pred.c; no header declares it*/
+
+#define CL_ANGHIST 16			/*one video frame of lag at most, while fps >= cl_netfps*/
+static struct
+{
+	double time;
+	vec3_t ang;
+} cl_anghist[MAX_SPLITS][CL_ANGHIST];
+static int cl_anghist_head[MAX_SPLITS];
+static int cl_anghist_len[MAX_SPLITS];
+
+void CL_ClearAngleHistory(void)
+{
+	memset(cl_anghist_head, 0, sizeof(cl_anghist_head));
+	memset(cl_anghist_len, 0, sizeof(cl_anghist_len));
+}
+
+static void CL_PushAngleSample(int plnum, const vec3_t ang)
+{
+	int h = cl_anghist_head[plnum];
+	cl_anghist[plnum][h].time = realtime;
+	VectorCopy(ang, cl_anghist[plnum][h].ang);
+	cl_anghist_head[plnum] = (h + 1) % CL_ANGHIST;
+	if (cl_anghist_len[plnum] < CL_ANGHIST)
+		cl_anghist_len[plnum]++;
+}
+
+/*A forced turn between CL_FinishMove and the next sample can put two
+  equivalent headings two turns apart. LerpAngles360 accounts for one.
+  Preserve its arithmetic and tie handling wherever that is enough.*/
+static float CL_HistoryAngle(float older, float newer, float frac)
+{
+	float delta = newer - older;
+	if (fabs(delta) > 540)
+		return older + frac * CL_SignedAngle(delta);
+	return LerpAngles360(older, newer, frac);
+}
+
+/*Angle at `when`, lerped between the two bracketing samples.*/
+static void CL_AngleAt(int plnum, double when, vec3_t out)
+{
+	int i, newer, older;
+	double span, f;
+	int n = cl_anghist_len[plnum];
+	int h = cl_anghist_head[plnum];
+
+	if (!n)
+	{
+		VectorClear(out);
+		return;
+	}
+
+	newer = (h - 1 + CL_ANGHIST) % CL_ANGHIST;
+	if (when >= cl_anghist[plnum][newer].time || n < 2)
+	{	/*asking for now, or for the future: the newest sample is the answer*/
+		VectorCopy(cl_anghist[plnum][newer].ang, out);
+		return;
+	}
+
+	for (i = 1; i < n; i++)
+	{
+		older = (h - 1 - i + 2*CL_ANGHIST) % CL_ANGHIST;
+		if (cl_anghist[plnum][older].time <= when)
+		{
+			span = cl_anghist[plnum][newer].time - cl_anghist[plnum][older].time;
+			f = (span > 0) ? (when - cl_anghist[plnum][older].time) / span : 1;
+			out[PITCH] = CL_HistoryAngle(cl_anghist[plnum][older].ang[PITCH], cl_anghist[plnum][newer].ang[PITCH], f);
+			out[YAW] = CL_HistoryAngle(cl_anghist[plnum][older].ang[YAW], cl_anghist[plnum][newer].ang[YAW], f);
+			out[2] = LerpAngles360(cl_anghist[plnum][older].ang[2], cl_anghist[plnum][newer].ang[2], f);
+			return;
+		}
+		newer = older;
+	}
+
+	/*older than anything we kept -- a hitch.  The oldest is the best answer.*/
+	VectorCopy(cl_anghist[plnum][newer].ang, out);
+}
+
+/*FTESurf Patch 2275: the previous frame's sent-angle basis (aimangles) per seat, which a frame covering several
+  command slots aims its commands from (CL_TickSlotCmd). Separate from cl_anghist: CLQW_SendCmd clears that at
+  every send, so it never reaches back past the frame that sent the last command.*/
+typedef struct
+{
+	vec3_t ang;
+	unsigned int frame;	//cl_tickframe when stored
+	qboolean valid;
+	qboolean snapped;	//Patch 2280: a forced rotation since: the next batch is not aimed
+} cl_tickframe_t;
+static cl_tickframe_t cl_tickprev[MAX_SPLITS];	//the last frame's
+static cl_tickframe_t cl_tickfrom[MAX_SPLITS];	//the frame before the one sending the current batch
+static unsigned int cl_tickframe;				//CL_SendCmd calls that built input
+static qboolean cl_ticksent;					//Patch 2280: the last CL_SendCmd sent a command, tick input on
+static qboolean cl_tickopening;					//...and this one opens the journal's tick window
+qboolean cl_tickclean = true;					//Host_Frame paced this frame with no carry (cl_main.c)
+float cl_tickslotms;							//the last snapped command slot, ms (CL_MaxFPSFloor)
+static double cl_tickfmsum;						//Patch 2280: msecs' time since the last `tk` line (0 while inactive)
+
+extern cvar_t cl_predict_angleexact;	/*cl_pred.c*/
+/*FTESurf Patch 396: a forced rotation (either setangle, or a predicted snap) rotates the
+  history with it, or the command whose window straddles it is sent lerped across the jump.*/
+void CL_AngleHistoryFollow(int plnum, const vec3_t before)
+{
+	vec3_t rot;
+	int i;
+	if ((unsigned int)plnum >= MAX_SPLITS)
+		return;
+	VectorSubtract(cl.playerview[plnum].viewangles, before, rot);
+	if (!rot[0] && !rot[1] && !rot[2])
+		return;
+	cl_tickprev[plnum].snapped = true;	//Patch 2275/2280: never aim a tick across the snap (all take the new angle)
+	if (!cl_predict_angleexact.ival)
+		return;
+	for (i = 0; i < CL_ANGHIST; i++)
+		VectorAdd(cl_anghist[plnum][i].ang, rot, cl_anghist[plnum][i].ang);
+}
+
+static void CL_AccumlateInput(int plnum, float frametime/*extra contribution*/, float framemsecs/*total accumulated*/, float cmdlag/*ms this cmd's nominal end is behind now*/)
 {
 	usercmd_t *cmd = &cl_pendingcmd[plnum];
 	int i;
 	static vec3_t mousemovements[MAX_SPLITS];
 	vec3_t newmoves;
+	vec3_t resampled;
 
 	float nscale = framemsecs?framemsecs / (framemsecs+cmd->msec):0;
 	float oscale = 1 - nscale;
 	unsigned int st;
 
 	CL_BaseMove (newmoves, plnum);
+	if (plnum == 0)
+		IN_Journal_AngleBegin(cl.playerview[plnum].viewangles);
+	{	/*FTESurf Patch 1694 review 2: a held controller button keeps counting -- review 5: with the console or menu
+		  open too, as its action still moves the player*/
+		qboolean Key_PadHeld(void), IN_SynthPadActive(void);
+		if (plnum == 0 && Key_PadHeld())
+			CL_PadInput();
+		if (plnum == 0 && IN_SynthPadActive())
+			CL_ScriptLapse();	/*review 3: the test hook's input stays a script while it is held*/
+	}
 
-	CL_AdjustAngles (plnum, frametime);
+	/*FTESurf Patch 305: capture what CL_AdjustAngles adds to the angle, by
+	  DIFFING the accumulator across the call rather than by re-deriving it.
+	  CL_AdjustAngles writes the keyboard turn (+left/+right, in_rotate) into
+	  viewanglechange -- the SAME accumulator IN_Move is about to add the mouse
+	  to -- so by the time Patch 293's 'v' record reads the resulting angle the
+	  two are already summed and nothing said so.  Measured on the first real
+	  run: 57.67% of frames failed the identity, all of them keyboard turn or
+	  float32 print noise.  See the essay on IN_Journal_ViewKeyboard.
+
+	  The diff is deliberate.  Everything CL_AdjustAngles can do -- cl_yawspeed,
+	  cl_anglespeedkey, CL_KeyState's sub-frame fractions, in_strafe, in_rotate,
+	  r_xflip, the FPD_LIMIT_YAW clamp -- lands in this vector, so taking the
+	  difference records all of it and cannot drift when any of them changes.
+	  Seat 0 only, matching the 'v' record below: the journal has no seat column.*/
+	{
+		vec3_t kbefore;
+		VectorCopy(cl.playerview[plnum].viewanglechange, kbefore);
+		CL_AdjustAngles (plnum, frametime * CL_TurnTimeScale(plnum));	//FTESurf Patch 2520
+		if (plnum == 0)
+			IN_Journal_ViewKeyboard(
+				cl.playerview[plnum].viewanglechange[PITCH] - kbefore[PITCH],
+				cl.playerview[plnum].viewanglechange[YAW]   - kbefore[YAW],
+				cl_kturn_ft, cl_kturn_keys, cl_kturn_rot, cl_kturn_end, cl_kturn_endsys);	/*Patch 2390*/
+	}
 	if (!cmd->msec)
 		VectorClear(mousemovements[plnum]);
 	IN_Move (mousemovements[plnum], newmoves, plnum, frametime);
 	CL_ClampPitch(plnum, frametime);
 
+	/*FTESurf Patch 293: the 'v' record.  AFTER CL_ClampPitch, because until it runs
+	  the frame's motion is still sitting in viewanglechange and viewangles holds the
+	  PREVIOUS frame's value -- logging there would pair this frame's counts with
+	  last frame's angle and make the invariant fail by one frame everywhere.
+	  viewangles rather than aimangles: aimangles is what goes on the wire after
+	  Patch 136's resampling, and the resampled angle is deliberately NOT the one the
+	  mouse produced this frame, which is the quantity under test here.
+	  Seat 0 only -- the journal has no seat column and splitscreen is not a ranked
+	  configuration.*/
+	if (plnum == 0)
+	{
+		IN_Journal_View(cl.playerview[plnum].viewangles);
+		IN_Journal_AngleEnd(cl.playerview[plnum].viewangles);
+	}
+
+	/*Patch 136.  aimangles, not viewangles: CL_FinishMove:1722 writes aimangles
+	  on the first frame of a window and this used to write viewangles on frames
+	  2..N, so cmd->angles' provenance depended on how many accumulate frames the
+	  command happened to get.  aimangles is what client.h calls "angles actually
+	  being sent to the server", is derived from viewangles by CL_ClampPitch just
+	  above, and is identical to it with in_vraim 0.*/
+	CL_PushAngleSample(plnum, cl.playerview[plnum].aimangles);
+	CL_AngleAt(plnum, realtime - cmdlag*0.001, resampled);
+
 	for (i=0 ; i<3 ; i++)
-		cmd->angles[i] = ((int)(cl.playerview[plnum].viewangles[i]*65536.0/360)&65535);
+		cmd->angles[i] = (int)(ANGLE2SHORT(resampled[i]))&65535;
 
 	cmd->fservertime = cl.servertime;
 	cmd->servertime = cl.time*1000;
@@ -1755,6 +2374,33 @@ static void CL_AccumlateInput(int plnum, float frametime/*extra contribution*/, 
 		CL_FinishMove(cmd, plnum);
 		Cbuf_Waited();	//its okay to stop waiting now
 	}
+	else if (framemsecs && cl.movesequence > 2)
+	{
+		/*FTESurf Patch 136c: keep gathering buttons for the whole accumulation
+		  window instead of only its first video frame.
+
+		  The gate above samples buttons ONCE, on the first frame of a command --
+		  so button latency GROWS with frame rate: at 1000 fps a 15 ms command
+		  spans about fifteen frames and its jump bit is up to 15 ms stale, while
+		  a press-and-release inside the window is dropped entirely.  That is
+		  precisely the wrong direction for a bhop trainer, where the whole point
+		  of a high frame rate is to hit a tighter window.
+
+		  CL_GatherButtons ORs (cl_input.c:1313), so calling it again accumulates
+		  rather than replaces: a button that goes down at ANY point in the window
+		  is in the command.  A release inside the window is deferred to the next
+		  one, which is the right trade -- a jump that never registers is a lost
+		  input, a jump held 15 ms too long is not.
+
+		  It cannot leak past the send: cl_pendingcmd is memset by
+		  CL_ClearPendingCommands after every one.  The movesequence > 2 test
+		  mirrors CL_FinishMove, which deliberately zeroes buttons for the first
+		  two moves to dump stale input from the previous level; re-gathering
+		  here would undo that.
+
+		  Impulses and Cbuf_Waited() stay one-shot in the branch above.*/
+		CL_GatherButtons(cmd, plnum);
+	}
 	cmd->msec = framemsecs;
 
 	if (cl.movesequence >= 1)
@@ -1771,6 +2417,141 @@ static void CL_AccumlateInput(int plnum, float frametime/*extra contribution*/, 
 //	if (cl.spectator)
 	Cam_Track(&cl.playerview[plnum], &cl_pendingcmd[plnum]);
 	Cam_FinishMove(&cl.playerview[plnum], &cl_pendingcmd[plnum]);
+}
+
+/*FTESurf Patch 2275: remember this frame's sent-angle basis for the next frame's slots.*/
+static void CL_TickFrameStore(int plnum)
+{
+	VectorCopy(cl.playerview[plnum].aimangles, cl_tickprev[plnum].ang);
+	cl_tickprev[plnum].frame = cl_tickframe;
+	cl_tickprev[plnum].valid = cls.state == ca_active;
+	cl_tickprev[plnum].snapped = false;
+}
+
+/*FTESurf Patch 2275: command `slot` of a frame that covers several command slots (essay in ENGINE_PATCHES.md).
+  Slot 0 is the one CL_AccumlateInput just built; later slots copy it, minus its impulse and any button that is
+  no longer held (a tap already went out in slot 0). Each is aimed where the drawn turn from the previous frame
+  to this one was at the slot's nominal end, cmdlag ms before now, on the clock msecs counts (framems a frame:
+  realtime drifts from it under frame pacing, and a slot placed by realtime fell before the previous frame and
+  repeated its angle). Each is timed one slot after the command before it. Returns whether it aimed (Patch 2280:
+  CL_SendCmd journals the frame's `tk` line from it).*/
+static usercmd_t cl_tickslot0[MAX_SPLITS];
+static float cl_ticklag0[MAX_SPLITS], cl_tickslotms0[MAX_SPLITS];	//Patch 2280: slot 0's lag and slot, as journalled
+static qboolean CL_TickSlotCmd(int plnum, int slot, float slotms, float cmdlag, double framems, qboolean lone)
+{
+	usercmd_t *cmd = &cl_pendingcmd[plnum];
+	const cl_tickframe_t *from = &cl_tickfrom[plnum];
+	const float *to = cl.playerview[plnum].aimangles;
+	double when = realtime - cmdlag*0.001, f;
+	vec3_t ang;
+	unsigned int st, base;
+	int i;
+	qboolean aimed;
+
+	if (!slot)
+	{
+		cl_tickfrom[plnum] = cl_tickprev[plnum];
+		// Store the equivalent starting angle next to the endpoint when one
+		// wrap would not suffice. The journal and every slot use this same
+		// pair, so the existing single-wrap replay rule stays exact.
+		for (i = PITCH; i <= YAW; i++)
+		{
+			float delta = to[i] - from->ang[i];
+			if (fabs(delta) > 540)
+				cl_tickfrom[plnum].ang[i] = to[i] - CL_SignedAngle(delta);
+		}
+		cl_tickslot0[plnum] = *cmd;
+		cl_ticklag0[plnum] = cmdlag;
+		cl_tickslotms0[plnum] = slotms;
+	}
+	else
+	{
+		*cmd = cl_tickslot0[plnum];
+		cmd->impulse = 0;
+		cmd->buttons = 0;
+		if (cl.movesequence > 2)	//as CL_FinishMove: the first two commands of a map carry no buttons
+			CL_GatherButtons(cmd, plnum);
+		cmd->sequence = cl.movesequence;
+	}
+	cmd->msec = slotms;
+
+	aimed = from->valid && !from->snapped && from->frame + 1 == cl_tickframe && framems > 0;
+	if (aimed)
+	{	//Patch 2280: slot k from slot 0's lag (the tk line's): cmdlag drifts by msecsround's float steps
+		f = bound(0, (framems - (cl_ticklag0[plnum] - slot*cl_tickslotms0[plnum])) / framems, 1);
+		if (lone)	//eased in over half a slot past a slot: at a frame one slot long it is where the old command was
+			f = 1 - bound(0, (framems - slotms) / (0.5*slotms), 1) * (1 - f);
+		for (i = 0; i < 3; i++)
+			ang[i] = LerpAngles360(from->ang[i], to[i], f);
+	}
+	else
+		VectorCopy(to, ang);
+	for (i = 0; i < 3; i++)
+		cmd->angles[i] = (int)(ANGLE2SHORT(ang[i]))&65535;
+
+	//CL_AccumlateInput's servertime chain, from this slot's own end rather than now
+	base = (cl.time*1000 > cmdlag) ? cl.time*1000 - cmdlag : 0;
+	st = cl.outframes[(cl.movesequence-1)&UPDATE_MASK].cmd[plnum].servertime + slotms;
+	cmd->servertime = (cl.movesequence >= 1 && abs((int)st-(int)base) < 50) ? st : base;
+	cmd->fservertime = (double)cmd->servertime/1000.0;
+#ifdef CSQC_DAT
+	cmd->fclienttime = when - cl.mapstarttime;
+	if (cl.movesequence >= 1 && cmd->fclienttime < cl.outframes[(cl.movesequence-1)&UPDATE_MASK].cmd[plnum].fclienttime)
+		cmd->fclienttime = cl.outframes[(cl.movesequence-1)&UPDATE_MASK].cmd[plnum].fclienttime;	//cl.gamespeed != 1
+#endif
+	return aimed;
+}
+
+/*FTESurf Patch 2280: while tick input is active, every frame that sends writes one `tk` line -- one CL_TickSlotCmd
+  did not build says aimed 2 -- so each line chains onto the last (essay in ENGINE_PATCHES.md); `tkon` says when it
+  is active. Seat 0 (the journal has no seat column).*/
+qboolean CL_TickInputActive(void);
+/*Patch 2280: per-tick commands, now: never while an open journal's tick window waits to open (a frame after one
+  that sent, so the rows it draws pin the window's first line); the commands until then are built as before*/
+static qboolean CL_TickLive(void)
+{
+	return CL_TickInputActive() && (cl_tickopening || !IN_Journal_TickShut());
+}
+static void CL_TickJournal(int aimed, int slots, float slotms, float cmdlag, double framems, qboolean sends)
+{
+	qboolean active = CL_TickLive();
+	IN_Journal_TickState(active, cl.movesequence, cl_tickframe);
+	cl_tickopening = false;
+	cl_ticksent = sends && CL_TickInputActive() && cl_tickclean;	//a carry would lengthen the next frame's time
+	if (!active)
+	{
+		cl_tickfmsum = 0;
+		return;
+	}
+	if (!sends)
+		return;
+	IN_Journal_TickSlots(cl_tickframe, cl.movesequence, (aimed >= 0 && slots) ? slots : 1, slotms, framems,
+		cl_tickfmsum, cmdlag, aimed >= 0 ? aimed : 2, aimed >= 0 ? cl_tickfrom[0].ang : cl.playerview[0].aimangles,
+		cl.playerview[0].aimangles);
+	cl_tickfmsum = 0;
+}
+
+/*FTESurf Patch 2275: a frame that takes longer than a command slot sends one command per slot. While it can,
+  cl_maxfps may go under the tick rate (CL_MaxFPSFloor). Mirrors the snapped-slot tests in CL_SendCmd. Only while
+  the server's STAT_FS_TICKINPUT allows it: 0.1.90's reccheck reads slot angles as a sidecar mismatch and FAULTs
+  honest runs, and P2280's reads them only on recordings that declare them (essay in ENGINE_PATCHES.md).*/
+qboolean CL_TickInputActive(void)
+{
+	if (!cl_tickinput.ival || runningindepphys || cls.state != ca_active || cls.demoplayback ||
+		cls.protocol != CP_QUAKEWORLD || cl_netfps.value <= 0 || cl_c2spps.ival > 0)
+		return false;	//netfps 0 never reaches the snapped send; c2spps would drop slots mid-frame
+	/*Patch 2280: the server says so per player (its QC sets the stat while the open run recording declares
+	  `tickinput 1`, or none is open and fs_tickinput2 1 or sv_cheats holds): a run whose recording does not declare
+	  it never gets per-tick commands, so its readers never meet them*/
+	if (cl.playerview[0].statsf[STAT_FS_TICKINPUT] < 1)
+		return false;
+	if (movevars.physicsmode == PHYSMODE_AG || movevars.agprofile)
+		return true;
+	return cl_netfps_snap.ival && movevars.physicsmode == PHYSMODE_SOURCE && movevars.ticrate > 0;
+}
+qboolean CL_TickInputAllowed(void)	//Patch 2280: the server's say alone (the journal's size cap follows it)
+{
+	return cls.state == ca_active && cl.playerview[0].statsf[STAT_FS_TICKINPUT] >= 1;
 }
 
 
@@ -1850,6 +2631,42 @@ static qboolean CLFTE_SendVRCmd (sizebuf_t *buf, unsigned int seats)
 	return dontdrop;
 }
 
+
+/*FTESurf Patch 376: the mouse counts, in-band, to a server that asks (serverinfo
+  fs_counts 1, which FTESurf's progs set).  The prydon cursor block carries six
+  float32s every packet, and the server hands them to QC for the command being
+  run, which is where the recorder writes its `in` row.  Cumulative, so a lost
+  packet loses nothing; wrapped at 2^20 so a float32 holds them to 1/8 count.
+    cursor_start   ring x, ring y, 1 (the payload version; never all zero)
+    cursor_impact  read x, read y, reports raw input rejected (Patch 306); since
+                   Patch 2289 only handle-less (injected) ones, never a real device's
+  ring == read on an honest client (in_generic.c IN_CountsGet).*/
+void IN_CountsGet(int pnum, double *ring, double *read, int *rejected);
+static float CL_CountWrap(double v)
+{
+	v = fmod(v, 1048576.0);
+	if (v < 0)
+		v += 1048576.0;
+	return (float)v;
+}
+static void CL_SendCounts(usercmd_t *cmd, int pnum)
+{
+	double ring[2], read[2];
+	int rejected;
+	IN_CountsGet(pnum, ring, read, &rejected);
+	/*FTESurf Patch 1694: cursor_screen (two shorts, x32767 truncated on the wire) carries in_pad_frames:
+	  [0] the count mod 32767 (+0.5 so the truncation lands on it), [1] 1 = this engine counts.  Patch 376 left
+	  both 0, which an older client still sends.*/
+	cmd->cursor_screen[0] = ((in_padinputs % 32767u) + 0.5f) / 32767.0f;
+	cmd->cursor_screen[1] = 1;
+	cmd->cursor_start[0] = CL_CountWrap(ring[0]);
+	cmd->cursor_start[1] = CL_CountWrap(ring[1]);
+	cmd->cursor_start[2] = 1;
+	cmd->cursor_impact[0] = CL_CountWrap(read[0]);
+	cmd->cursor_impact[1] = CL_CountWrap(read[1]);
+	cmd->cursor_impact[2] = CL_CountWrap(rejected);
+	cmd->cursor_entitynumber = 0;
+}
 
 void CL_UpdatePrydonCursor(usercmd_t *from, int pnum)
 {
@@ -2062,6 +2879,26 @@ void Name_Callback(struct cvar_s *var, char *oldvalue)
 
 }
 #endif
+
+/*FTESurf Patch 252: CL_FilterTime with the interval STATED, in milliseconds,
+  instead of derived from a rate.  Same contract and same return value -- the
+  surplus left for the next slot -- but the threshold and the amount consumed
+  are the same number by construction, which is the whole point: CL_FilterTime
+  below tests ceil(1000/fps) and then eats 1000/fps, and any gap between those
+  two is banked every command until it becomes a short command that runs no
+  physics tick at all.  See the essay in CL_SendCmd.*/
+static float CL_FilterTimeMS (double time, double intervalms, float limit)
+{
+	if (cls.timedemo)
+		return -1;
+	if (intervalms <= 0)
+		return -1;
+	if (time < intervalms)
+		return 0;
+	if (limit && time - intervalms > intervalms*limit)
+		return intervalms*limit;
+	return time - intervalms;
+}
 
 float CL_FilterTime (double time, float wantfps, float limit, qboolean ignoreserver)	//now returns the extra time not taken in this slot. Note that negative 1 means uncapped.
 {
@@ -2754,6 +3591,25 @@ static void CL_SendUserinfoUpdate(void)
 		cls.userinfosync.keys[0].syncpos += sendsize;
 }
 
+static cvar_t cl_fastsignon = CVARFD("cl_fastsignon", "1", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "Acknowledge map sign-on packets at up to 50 Hz on World of Surf servers. 0 keeps the legacy 12.5 Hz keepalive.");
+
+static float CL_SignonRate(void)
+{
+#ifdef IRCCONNECT
+	if (cls.netchan.remote_address.type == NA_IRC)
+		return 0.5f;
+#endif
+	// QW prespawn sends a batch per client packet. Only speed up after the
+	// world has loaded on FTE Source servers; mvdsv needs the slow keepalive.
+	if (cl_fastsignon.ival && !runningindepphys && cls.state == ca_onserver &&
+		cls.protocol == CP_QUAKEWORLD && !cl.sendprespawn &&
+		cl.worldmodel && cl.worldmodel->loadstate == MLS_LOADED &&
+		movevars.physicsmode == PHYSMODE_SOURCE && cl_netfps.value > 12.5f &&
+		!strncmp(InfoBuf_ValueForKey(&cl.serverinfo, "*version"), "FTE ", 4))
+		return min(50.0f, cl_netfps.value);
+	return 12.5f;
+}
+
 void CL_SendCmd (double frametime, qboolean mainloop)
 {
 	sizebuf_t	buf;
@@ -2769,9 +3625,13 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 	static double msecsround;
 	qboolean	dontdrop=false;
 	float usetime;		//how many msecs we can use for the new frame
+	float spare = 0;	//time deliberately left for the next command (FTESurf P136)
+	float cmdlag = 0;	//how far this command's nominal end is behind now, ms (FTESurf P136)
 	int msecstouse;		//usetime truncated to network precision (how much we'll actually eat)
+	double snapms = 0;	//FTESurf P252: whole-tick usercmd interval, ms. 0 = not snapping.
 	float framemsecs;	//how long we're saying the input frame should be (differs from realtime with nq as we want to send frames reguarly, but note this might end up with funny-duration frames).
 	qboolean xonoticworkaround;
+	int slot = 0, slots = 0;	//FTESurf Patch 2275: this command's slot of the frame's, and how many it covers (0: one)
 
 	clcmdbuf_t *next;
 
@@ -2782,6 +3642,14 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 		curtime = Sys_DoubleTime();
 		frametime = curtime - lasttime;
 		lasttime = curtime;
+		cl_kturn_end = curtime;	/*FTESurf Patch 2390: these frames tile on the Sys clock...*/
+		cl_kturn_endsys = true;
+	}
+	else
+	{
+		extern double oldrealtime;
+		cl_kturn_end = oldrealtime;	/*...and these on realtime: Host_Frame's frametime is oldrealtime's step*/
+		cl_kturn_endsys = false;
 	}
 
 	CL_ProxyMenuHooks();
@@ -2811,7 +3679,7 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 				playerview_t *pv = &cl.playerview[plnum];
 				cmd = &cl.outframes[i].cmd[plnum];
 
-				CL_AccumlateInput(plnum, frametime, frametime*1000);
+				CL_AccumlateInput(plnum, frametime, frametime*1000, 0);
 				*cmd = cl_pendingcmd[plnum];
 				memset(&cl_pendingcmd[plnum], 0, sizeof(*cmd));	//reset the pending for the next frame.
 
@@ -2879,11 +3747,141 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 	}
 	else
 	{
+		/*Patch 2280: as a journal opens or tick input turns on, in a frame after one that sent, drop the carried msecs
+		  (under two slots) and the sub-ms remainder: the window's first `tk` line's lag is then its time less one slot,
+		  that time is drawn from the sending frame's row, and every later lag chains from it*/
+		qboolean sentlast = cl_ticksent;
+		cl_ticksent = false;
+		if (CL_TickInputActive() && IN_Journal_TickStatePending(true) && sentlast)
+		{
+			msecs = msecsround = cl_tickfmsum = 0;
+			cl_tickopening = true;
+		}
 		msecs += frametime*1000;
+		cl_tickfmsum += frametime*1000;	//Patch 2280: what a `tk` line's chain adds, zeroed at each line and while inactive
 
 	//	Con_Printf("%f\n", msecs);
 
 		wantfps = cl_netfps.value;
+
+		/*
+		==================================================================
+		FTESurf Patch 252: pace usercmds to a WHOLE number of physics ticks.
+
+		THE BUG.  PMPlayer_Command (pm_player.c) does
+
+			avail = msec_carry + cmd.msec;
+			while (avail + EPSILON >= tick) { one tick; avail -= tick; }
+			pmove.msec_carry = avail;
+
+		i.e. it runs WHOLE ticks and carries the remainder.  A usercmd
+		therefore moves the player an integer number of ticks or not at all.
+		When the command interval is not a multiple of the tick, the carry
+		makes that integer cycle.  10 ms commands into a 15 ms mover is the
+		worst case in the shipped configs and it is strictly periodic:
+
+			avail 0.010 -> 0 ticks, carry 0.010   <- the player does not move
+			avail 0.020 -> 1 tick,  carry 0.005
+			avail 0.015 -> 1 tick,  carry 0.000   -> repeats forever
+
+		Measured on surf_rise from the .rec's own origin+velocity columns,
+		same map, same walk, same build, cl_netfps the only difference:
+
+			cl_netfps 100      10.00 ms packets   101101101101...
+							   117 of 351 usercmds moved ZERO units
+			cl_netfps 66.6667  15.00 ms packets   111111111111...
+							   0 of 234, motion stddev 0.470 -> 0.013
+
+		A 33 Hz stop-go in POSITION ONLY.  View angles are resampled per
+		command by Patch 136 above and never pass through the tick, which is
+		why the reporter was certain the mouse was smooth while movement was
+		not -- and they were right.
+
+		HOW IT GOT SHIPPED.  cfg/mode_bhop.cfg is correct to set cl_netfps
+		100: it also sets pm_ticrate/sv_mintic/sv_maxtic to 0.01, so on a
+		bhop map all four match.  But cl_netfps is a CLIENT cvar with
+		CVAR_ARCHIVE while the gamemode overlay is applied server-side
+		(SV_ApplyModeFile, sv_phys.c:3399), and there is no mode_surf.cfg to
+		put it back (default.cfg:116, deliberate).  So one bhop map archives
+		100 into the saved config, which loads AFTER default.fmf's forced
+		66.6667 -- and every surf map from then on runs 10 ms commands into a
+		15 ms mover.  mode_bhop.cfg's own header already names the hole:
+		"KNOWN LIMIT: this is a client cvar, and the ruleset is applied
+		server-side."
+
+		THE FIX, AND WHY IT IS HERE RATHER THAN IN A CONFIG.  A config can
+		only restate the coupling and can be overridden by a later one --
+		which is the whole shape of the bug.  The tick is authoritative and
+		the client already has it: movevars.ticrate arrives through
+		serverinfo with the rest of the extended movevars, precisely so
+		prediction and the server agree.  So derive the interval from it.
+
+		cl_netfps keeps its meaning as "how often I want to send": we round
+		its interval to the NEAREST whole number of ticks, so asking for
+		fewer packets still gets you fewer packets (2 ticks per command, or
+		3), just uniformly.  Only the non-integer relationship is removed,
+		because only the non-integer relationship stalls.
+
+		WHY THE INTERVAL IS PASSED IN MILLISECONDS AND NOT AS A RATE, WHICH
+		COST A MEASUREMENT TO LEARN.  CL_FilterTime tests the threshold with
+		ceil(1000/fps) but CONSUMES the raw 1000/fps, and those are not the
+		same number.  Handing it exactly 1000/slot leaves 1000/fps sitting on
+		an integer where a float hair decides between 15 and 16 -- and 16 ms
+		into a 15 ms mover is this same bug, slower.  The first version of
+		this patch dodged that by aiming half a millisecond under the slot,
+		which fixed the threshold and then banked 0.5 ms of unconsumed time
+		every single command: reg252 arm A measured 14.50 ms commands and a
+		zero-tick command every ~30th, 8 of 242.  33% of commands stalling
+		became 3.3%, which is not a fix, it is a smaller bug.
+
+		So the snapped path states the interval directly, in whole
+		milliseconds, and threshold == consumed by construction.  pm_ticrate
+		0.015 and 0.01 are both a whole number of ms by design
+		(default.cfg:144-147 chose 0.015 over 64-tick's 15.625 precisely so
+		usercmd_t.msec survives the round trip), so the slot is always an
+		integer and there is no rounding left to get wrong.
+		==================================================================
+		*/
+		if ((movevars.physicsmode == PHYSMODE_AG || movevars.agprofile) && cls.state == ca_active)
+		{
+			if (!PMAg_ContextValid(&movevars))
+				Host_EndGame("Refusing AG commands: profile/model/version/rate mismatch (model=%i version=%i profile=%i tick=%.9g identity=%s)", movevars.physicsmode, movevars.sourceversion, movevars.agprofile, movevars.ticrate, InfoBuf_ValueForKey(&cl.serverinfo, "*movementprofile"));
+			snapms = PMAg_CommandSlot(movevars.ticrate, wantfps, cls.maxfps);
+			if (!snapms)
+				Host_EndGame("Refusing AG commands: server packet ceiling exceeds the profile's tick budget");
+		}
+		else if (cl_netfps_snap.ival && wantfps > 0 &&
+			movevars.physicsmode == PHYSMODE_SOURCE && movevars.ticrate > 0)
+		{
+			double tickms = movevars.ticrate * 1000.0;
+			int    n      = (int)floor((1000.0 / wantfps) / tickms + 0.5);
+			double slot;
+			if (n < 1)
+				n = 1;
+			slot = n * tickms;
+			if (slot > 1.0)		/*paranoia: never divide by ~0*/
+			{
+				static double announced = -1;
+				/*A server-imposed packet ceiling is respected by taking MORE
+				  ticks per command, never by breaking the multiple.*/
+				if (cls.maxfps > 0)
+				{
+					double minms = 1000.0 / max(30.0, cls.maxfps);
+					while (slot < minms)
+						slot = ++n * tickms;
+				}
+				if (fabs(slot - floor(slot + 0.5)) < 0.001)
+					slot = floor(slot + 0.5);	//Patch 2280: ticrate is a float (14.99999966 ms): msecsround's drift sent a 14 ms command every ~12 h
+				snapms = slot;
+				if (announced != snapms)
+				{
+					announced = snapms;
+					Con_DPrintf("cl_netfps %g -> one usercmd per %g ms (%i x %g ms tick)\n",
+								cl_netfps.value, snapms, n, tickms);
+				}
+			}
+		}
+
 		fullsend = true;
 
 		msecstouse = 0;
@@ -2897,20 +3895,41 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 		else 
 	#endif
 		{
-			// while we're not playing send a slow keepalive fullsend to stop mvdsv from screwing up
 			if (cls.state < ca_active && !cls.download)
-			{
-				#ifdef IRCCONNECT	//don't spam irc.
-				if (cls.netchan.remote_address.type == NA_IRC)
-					wantfps = 0.5;
-				else
-				#endif
-					wantfps = 12.5;
-			}
+				wantfps = CL_SignonRate();
 			if (!runningindepphys && (cl_netfps.value > 0 || !fullsend))
 			{
-				float spare;
-				spare = CL_FilterTime(msecs, wantfps, (/*cls.protocol == CP_NETQUAKE*/0?0:1.5), false);
+				/*FTESurf P252: the snapped path only once we are actually
+				  playing -- above, `wantfps` may have been replaced by the
+				  connect-time keepalive, and movevars is not the
+				  server's until then either.*/
+				if (snapms > 0 && cls.state == ca_active)
+					cl_tickslotms = snapms;
+				if (snapms > 0 && cls.state == ca_active && msecs >= 2*snapms && CL_TickLive() &&
+					cl_tickprev[0].valid && cl_tickprev[0].frame == cl_tickframe)
+				{	/*FTESurf Patch 2275: this frame covers several command slots: one command each, sent from
+					  nextslot below. msecs keeps the whole span; every send takes one slot off it. Not on the
+					  first active frame: time banked while loading goes out as before, in one command.
+					  32 slots at most (the lobby reads 64 packets a client a frame); CL_MaxFPSFloor keeps a
+					  frame inside them.*/
+					int most = bound(2, (int)(200 / snapms), 32);
+					slots = (int)(msecs / snapms);
+					if (slots > most)
+					{	//as the 200 ms bank cap after the send: time past it is dropped
+						msecs -= (slots - most) * snapms;
+						slots = most;
+					}
+					spare = msecs - snapms;
+					usetime = msecsround + snapms;
+					msecstouse = (int)usetime;
+					msecsround = usetime - msecstouse;
+				}
+				else
+				{
+				if (snapms > 0 && cls.state == ca_active)
+					spare = CL_FilterTimeMS(msecs, snapms, (/*cls.protocol == CP_NETQUAKE*/0?0:1.5));
+				else
+					spare = CL_FilterTime(msecs, wantfps, (/*cls.protocol == CP_NETQUAKE*/0?0:1.5), false);
 				usetime = msecsround + (msecs - spare);
 				msecstouse = (int)usetime;
 				if (!spare)
@@ -2920,13 +3939,21 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 					msecsround = usetime - msecstouse;
 					msecs = spare + msecstouse;
 				}
+				}
 			}
 			else
 			{
+				spare = 0;
 				usetime = msecsround + msecs;
 				msecstouse = (int)usetime;
 				msecsround = usetime - msecstouse;
 			}
+
+			//FTESurf Patch 136.  How far this command's NOMINAL end time is
+			//behind now: `spare` is the accumulated time we are deliberately not
+			//spending on it, and msecsround is the sub-millisecond remainder we
+			//are carrying.  See CL_AngleAt.
+			cmdlag = spare + msecsround;
 		}
 
 		if (msecstouse > 200) // cap at 200 to avoid servers splitting movement more than four times
@@ -2949,11 +3976,35 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 			framemsecs = 1000*(cl.time - cl.movesequence_time);
 	}
 
+nextslot:	//FTESurf Patch 2275: back here for each later slot of a frame that covers several
+	if (slot)
+	{
+		usetime = msecsround + snapms;
+		msecstouse = (int)usetime;
+		msecsround = usetime - msecstouse;
+		framemsecs = msecstouse;
+		cmdlag = (msecs - msecstouse) + msecsround;
+	}
 #ifdef HLCLIENT
-	if (!CLHL_BuildUserInput(msecstouse, &cl_pendingcmd[0]))
+	if (!slot && CLHL_BuildUserInput(msecstouse, &cl_pendingcmd[0]))
+		slots = 0;	//the HL client dll built it: one command, the rest of msecs waits for the next frame
+	else
 #endif
-	for (plnum = 0; plnum < (cl.splitclients?cl.splitclients:1); plnum++)
-		CL_AccumlateInput(plnum, frametime, framemsecs);
+	for (plnum = 0, cl_tickframe += !slot; plnum < (cl.splitclients?cl.splitclients:1); plnum++)
+	{
+		int aimed = -1;	//Patch 2280: CL_TickSlotCmd's answer; -1, it did not build this command
+		if (!slot)
+			CL_AccumlateInput(plnum, frametime, framemsecs, cmdlag);
+		/*Patch 2275: and a lone command of a frame longer than a slot, built from that frame alone (P136's
+		  history has one sample), which otherwise takes the frame's angle, its lead over the slot's end*/
+		if (slots || (fullsend == true && snapms > 0 && frametime*1000 > snapms && cl_anghist_len[plnum] < 2 &&
+				CL_TickLive()))
+			aimed = CL_TickSlotCmd(plnum, slot, framemsecs, cmdlag, frametime*1000, !slots);
+		if (!slot && !plnum)
+			CL_TickJournal(aimed, slots, framemsecs, cmdlag, frametime*1000, fullsend == true);
+		if (!slot)
+			CL_TickFrameStore(plnum);	//after CL_TickSlotCmd, which reads the previous frame's
+	}
 
 	//the main loop isn't allowed to send
 	if (runningindepphys && mainloop)
@@ -3048,6 +4099,8 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 			if (((cls.fteprotocolextensions2 & PEXT2_PRYDONCURSOR)||(cls.protocol == CP_NETQUAKE && cls.protocol_nq >= CPNQ_DP6)) && 
 				(*cl_prydoncursor.string && cl_prydoncursor.ival >= 0) && cls.state == ca_active)
 				CL_UpdatePrydonCursor(cmd, plnum);
+			else if (cls.state == ca_active && atoi(InfoBuf_ValueForKey(&cl.serverinfo, "fs_counts")) == 1)
+				CL_SendCounts(cmd, plnum);	//FTESurf Patch 376
 			else
 			{
 				Vector2Clear(cmd->cursor_screen);
@@ -3100,6 +4153,13 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 			return;
 		}
 
+		if (cl_tickinput_trace.ival > 0)
+		{	//FTESurf Patch 2275: rig evidence of what was sent, seat 0
+			const usercmd_t *c = &cl.outframes[cl.movesequence & UPDATE_MASK].cmd[0];
+			Cvar_ForceSet(&cl_tickinput_trace, va("%i", cl_tickinput_trace.ival-1));
+			Con_Printf("tickcmd %u msec %g slot %i/%i pitch %.4f yaw %.4f st %u t %.4f\n", cl.movesequence, c->msec,
+				slot, slots, SHORT2ANGLE(c->angles[0]), SHORT2ANGLE(c->angles[1]), c->servertime, realtime);
+		}
 		if (cls.demorecording)
 			CL_WriteDemoCmd(&cl.outframes[cl.movesequence & UPDATE_MASK].cmd[0]);
 
@@ -3192,6 +4252,12 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 		cls.netchan.message.overflowed = false;
 		cls.netchan.message.cursize = 0;
 	}
+
+	if (++slot < slots)
+	{	//FTESurf Patch 2275: the next slot in a packet of its own -- QW numbers a command by its packet
+		buf.cursize = 0;
+		goto nextslot;
+	}
 }
 
 void CL_SendCvar_f (void)
@@ -3217,6 +4283,7 @@ CL_InitInput
 */
 void CL_InitInput (void)
 {
+	extern char cl_inputgroup[];
 	static char pcmd[MAX_SPLITS][3][6];
 	unsigned int sp, i;
 #define inputnetworkcvargroup "client networking options"
@@ -3239,8 +4306,16 @@ void CL_InitInput (void)
 	Cvar_Register (&cl_c2spps, inputnetworkcvargroup);
 	Cvar_Register (&cl_queueimpulses, inputnetworkcvargroup);
 	Cvar_Register (&cl_netfps, inputnetworkcvargroup);
+	Cvar_Register (&cl_fastsignon, inputnetworkcvargroup);
+	Cvar_Register (&cl_netfps_snap, inputnetworkcvargroup);	//FTESurf Patch 252
+	Cvar_Register (&cl_tickinput, inputnetworkcvargroup);	//FTESurf Patch 2275
+	Cvar_Register (&cl_tickinput_trace, inputnetworkcvargroup);
 	Cvar_Register (&cl_run, inputnetworkcvargroup);
 	Cvar_Register (&cl_iDrive, inputnetworkcvargroup);
+	Cvar_Register (&in_script_lapses, inputnetworkcvargroup);	/*FTESurf Patch 1646*/
+	Cvar_ForceSet (&in_script_lapses, "0");	//a launch +set of the name leaves its string behind
+	Cvar_Register (&in_pad_frames, inputnetworkcvargroup);	/*FTESurf Patch 1694*/
+	Cvar_ForceSet (&in_pad_frames, "0");
 
 #ifdef NQPROT
 	Cvar_Register (&cl_movement, inputnetworkcvargroup);
@@ -3251,6 +4326,8 @@ void CL_InitInput (void)
 	Cvar_Register (&cl_prydoncursor, inputnetworkcvargroup);
 	Cvar_Register (&cl_instantrotate, inputnetworkcvargroup);
 	Cvar_Register (&cl_forceseat, inputnetworkcvargroup);
+	Cvar_Register (&cl_yawspeed2, cl_inputgroup);
+	Cvar_Register (&cl_yawspeed_ground, cl_inputgroup);
 
 	for (sp = 0; sp < MAX_SPLITS; sp++)
 	{
@@ -3278,6 +4355,10 @@ void CL_InitInput (void)
 	Cmd_AddCommand ("-left",		IN_LeftUp);
 	Cmd_AddCommand ("+right",		IN_RightDown);
 	Cmd_AddCommand ("-right",		IN_RightUp);
+	Cmd_AddCommandD("+left2",		IN_Left2Down, "Turn left at cl_yawspeed2 (an alternative to +left).");
+	Cmd_AddCommand ("-left2",		IN_Left2Up);
+	Cmd_AddCommandD("+right2",		IN_Right2Down, "Turn right at cl_yawspeed2 (an alternative to +right).");
+	Cmd_AddCommand ("-right2",		IN_Right2Up);
 	Cmd_AddCommand ("+forward",		IN_ForwardDown);
 	Cmd_AddCommand ("-forward",		IN_ForwardUp);
 	Cmd_AddCommand ("+back",		IN_BackDown);
@@ -3302,8 +4383,16 @@ void CL_InitInput (void)
 	Cmd_AddCommand ("-attack",		IN_AttackUp);
 	Cmd_AddCommand ("+use",			IN_UseDown);
 	Cmd_AddCommand ("-use",			IN_UseUp);
+	Cmd_AddCommandD("+duck",		IN_DuckDown, "Crouch. Sets usercmd button bit 3, which pm_physicsmode 1 reads as Source's IN_DUCK.");
+	Cmd_AddCommand ("-duck",		IN_DuckUp);
+	Cmd_AddCommandD("+walk",		IN_WalkDown, "Walk slowly on ahop maps, as Momentum's walk key. Does nothing elsewhere.");
+	Cmd_AddCommand ("-walk",		IN_WalkUp);
+	Cmd_AddCommandD("+attack2",		IN_Attack2Down, "Secondary attack: usercmd button 3, as +button3.");	/*Patch 1646*/
+	Cmd_AddCommand ("-attack2",		IN_Attack2Up);
 	Cmd_AddCommand ("+jump",		IN_JumpDown);
 	Cmd_AddCommand ("-jump",		IN_JumpUp);
+	Cmd_AddCommandD("+jumpduck",	IN_JumpDuckDown, "Jump and hold duck on one key (+jump and +duck together).");
+	Cmd_AddCommand ("-jumpduck",	IN_JumpDuckUp);
 	Cmd_AddCommandD("impulse",		IN_Impulse, "Sends an impulse number to the server (read: weapon change).");
 	Cmd_AddCommand ("+klook",		IN_KLookDown);
 	Cmd_AddCommand ("-klook",		IN_KLookUp);

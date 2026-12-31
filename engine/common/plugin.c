@@ -2,7 +2,11 @@
 //The biggest strength of this plugin system is that ALL interactions are performed via
 //named functions, this makes it *really* easy to port plugins from one engine to another.
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "quakedef.h"
+#include <limits.h>
 #include "fs.h"
 #include "vr.h"
 #include "com_bih.h"
@@ -26,13 +30,19 @@ static struct plugin_s *q3plug;
 #ifdef USE_INTERNAL_ODE
 	#include "../engine/common/com_phys_ode.c"
 #endif
+#ifdef STATIC_BOX3D
+	#if !defined(HAVE_CLIENT) || !defined(USERBE) || !defined(RAGDOLL)
+		#error Built-in Box3D requires client ragdoll support
+	#endif
+	#include "com_phys_box3d.c"
+#endif
 
 #if defined(HAVE_CLIENT) && defined(STATIC_EZHUD)	//if its statically linked and loading by default then block it by default and let configs reenable it. The defaults must be maintained for deltaing configs to work, yet they're defective and should never be used in that default configuration
 cvar_t plug_sbar = CVARD("plug_sbar", "0", "Controls whether plugins are allowed to draw the hud, rather than the engine (when allowed by csqc). This is typically used to permit the ezhud plugin without needing to bother unloading it.\n=0: never use hud plugins.\n&1: Use hud plugins in deathmatch.\n&2: Use hud plugins in singleplayer/coop.\n=3: Always use hud plugins (when loaded).");
 #else
 cvar_t plug_sbar = CVARD("plug_sbar", "3", "Controls whether plugins are allowed to draw the hud, rather than the engine (when allowed by csqc). This is typically used to permit the ezhud plugin without needing to bother unloading it.\n=0: never use hud plugins.\n&1: Use hud plugins in deathmatch.\n&2: Use hud plugins in singleplayer/coop.\n=3: Always use hud plugins (when loaded).");
 #endif
-cvar_t plug_loaddefault = CVARD("plug_loaddefault", "1", "0: Load plugins only via explicit plug_load commands\n1: Load built-in plugins and those selected via the package manager\n2: Scan for misc plugins, loading all that can be found, but not built-ins.\n3: Scan for plugins, and then load any built-ins");
+cvar_t plug_loaddefault = CVARFD("plug_loaddefault", "1", CVAR_NOTFROMSERVER, "0: Load plugins only via explicit plug_load commands\n1: Load built-in plugins and those selected via the package manager\n2: Scan for misc plugins, loading all that can be found, but not built-ins.\n3: Scan for plugins, and then load any built-ins");
 
 extern qboolean Plug_Q3_Init(void);
 extern qboolean Plug_Bullet_Init(void);
@@ -47,6 +57,9 @@ static struct
 	qboolean (QDECL *initfunction)(void);
 } staticplugins[] = 
 {
+#if defined(STATIC_BOX3D)
+	{"box3d", Plug_Box3D_Init},
+#endif
 #if defined(USE_INTERNAL_BULLET)
 	{"bullet_internal", Plug_Bullet_Init},
 #endif
@@ -110,11 +123,149 @@ void Plug_RegisterBuiltin_(char *name, funcptr_t bi, int flags);
 #define PLUG_BIF_NEEDSRENDERER 4
 
 #include "netinc.h"
+#ifdef _WIN32
+#include <windows.h>
+#elif defined(__linux__)
+#include <dlfcn.h>
+#include <link.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+#endif
+
+static void Plug_ArtifactWipe(void *data, size_t size)
+{
+	volatile unsigned char *p = data;
+	while (size--) *p++ = 0;
+}
+/* Loaded image object only. No filename-only fallback on lookup/identity error. */
+static int Plug_ImageFingerprint(dllhandle_t *module, unsigned char digest[32])
+{
+#if defined(_WIN32) || defined(__linux__)
+	unsigned char block[65536];
+	uint64_t context[128], total = 0, size = 0;
+	int result = 0;
+#ifdef _WIN32
+	typedef DWORD (WINAPI *mapped_name_t)(HANDLE, LPVOID, LPWSTR, DWORD);
+	union {FARPROC generic; mapped_name_t call;} mapped;
+	wchar_t path[2048] = L"\\\\?\\GLOBALROOT";
+	size_t prefix = wcslen(path);
+	DWORD length, bytes;
+	HANDLE file = INVALID_HANDLE_VALUE;
+	BY_HANDLE_FILE_INFORMATION before, after;
+	mapped.generic = GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"K32GetMappedFileNameW");
+	if (!mapped.generic) goto cleanup;
+	length = mapped.call(GetCurrentProcess(),module ? module : GetModuleHandleW(NULL),path+prefix,countof(path)-prefix);
+	if (!length || length >= countof(path)-prefix) goto cleanup;
+	path[prefix+length] = 0;
+	file = CreateFileW(path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,
+		FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,NULL);
+	if (file == INVALID_HANDLE_VALUE || GetFileType(file) != FILE_TYPE_DISK ||
+		!GetFileInformationByHandle(file,&before) || (before.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) ||
+		before.nFileSizeHigh) goto cleanup;
+	size = before.nFileSizeLow;
+#else
+	int file = -1;
+	FILE *maps = NULL;
+	struct stat before, after;
+	struct link_map *link = NULL;
+	char row[2048], permissions[5];
+	unsigned long long start, end, offset, inode;
+	unsigned int device_major, device_minor;
+	uintptr_t address;
+	int identity = 0;
+	ssize_t bytes;
+	if (module)
+	{
+		if (dlinfo(module,RTLD_DI_LINKMAP,&link) || !link || !link->l_name || !*link->l_name) goto cleanup;
+		file = open(link->l_name,O_RDONLY|O_CLOEXEC);
+		if (file < 0 || fstat(file,&before)) goto cleanup;
+		maps = fopen("/proc/self/maps","re"); if (!maps) goto cleanup;
+		address = (uintptr_t)link->l_ld;
+		while (fgets(row,sizeof(row),maps))
+		{
+			if (sscanf(row,"%llx-%llx %4s %llx %x:%x %llu",&start,&end,permissions,&offset,&device_major,&device_minor,&inode) != 7) continue;
+			if (address >= start && address < end)
+			{
+				identity = inode && inode == (unsigned long long)before.st_ino &&
+					device_major == major(before.st_dev) && device_minor == minor(before.st_dev);
+				break;
+			}
+		}
+		fclose(maps); maps = NULL;
+		if (!identity) goto cleanup;
+	}
+	else
+	{
+		file = open("/proc/self/exe",O_RDONLY|O_CLOEXEC);
+		if (file < 0 || fstat(file,&before)) goto cleanup;
+	}
+	if (!S_ISREG(before.st_mode) || before.st_size <= 0) goto cleanup;
+	size = before.st_size;
+#endif
+	if (!size || size > 256u*1024u*1024u || hash_sha2_256.contextsize > sizeof(context) || hash_sha2_256.digestsize != 32) goto cleanup;
+	hash_sha2_256.init(context);
+	while (total < size)
+	{
+		size_t amount = min((uint64_t)sizeof(block),size-total);
+#ifdef _WIN32
+		if (!ReadFile(file,block,amount,&bytes,NULL) || !bytes) goto cleanup;
+#else
+		bytes = read(file,block,amount); if (bytes <= 0) goto cleanup;
+#endif
+		hash_sha2_256.process(context,block,bytes); total += bytes;
+	}
+#ifdef _WIN32
+	if (!GetFileInformationByHandle(file,&after) || before.dwVolumeSerialNumber != after.dwVolumeSerialNumber ||
+		before.nFileIndexHigh != after.nFileIndexHigh || before.nFileIndexLow != after.nFileIndexLow ||
+		before.nFileSizeHigh != after.nFileSizeHigh || before.nFileSizeLow != after.nFileSizeLow ||
+		memcmp(&before.ftLastWriteTime,&after.ftLastWriteTime,sizeof(FILETIME))) goto cleanup;
+#else
+	if (fstat(file,&after) || before.st_dev != after.st_dev || before.st_ino != after.st_ino || before.st_size != after.st_size ||
+		before.st_mtim.tv_sec != after.st_mtim.tv_sec || before.st_mtim.tv_nsec != after.st_mtim.tv_nsec ||
+		before.st_ctim.tv_sec != after.st_ctim.tv_sec || before.st_ctim.tv_nsec != after.st_ctim.tv_nsec) goto cleanup;
+#endif
+	hash_sha2_256.terminate(digest,context); result = 1;
+cleanup:
+#ifdef _WIN32
+	if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+	Plug_ArtifactWipe(path,sizeof(path));
+#else
+	if (maps) fclose(maps);
+	if (file >= 0) close(file);
+	Plug_ArtifactWipe(row,sizeof(row));
+#endif
+	Plug_ArtifactWipe(block,sizeof(block)); Plug_ArtifactWipe(context,sizeof(context));
+	if (!result) memset(digest,0,32);
+	return result;
+#else
+	memset(digest,0,32);
+	return 0;
+#endif
+}
+static int Plug_ImageContains(dllhandle_t *module, const void *code)
+{
+#ifdef _WIN32
+	MEMORY_BASIC_INFORMATION info;
+	return module && code && VirtualQuery(code,&info,sizeof(info)) == sizeof(info) &&
+		info.Type == MEM_IMAGE && info.AllocationBase == module;
+#elif defined(__linux__)
+	struct link_map *link = NULL;
+	Dl_info info;
+	return module && code && !dlinfo(module,RTLD_DI_LINKMAP,&link) && link && dladdr(code,&info) &&
+		info.dli_fbase == (void*)(uintptr_t)link->l_addr;
+#else
+	return 0;
+#endif
+}
 
 typedef struct plugin_s {
 	char *name;
 	char filename[MAX_OSPATH];
 	dllhandle_t *lib;
+	unsigned char artifact[32];
+	uint64_t artifact_epoch;
 
 	void (QDECL *tick)(double realtime, double gametime);
 #ifndef SERVERONLY
@@ -124,9 +275,13 @@ typedef struct plugin_s {
 	qboolean (QDECL *menufunction)(int eventtype, int keyparam, int unicodeparm, float mousecursor_x, float mousecursor_y, float vidwidth, float vidheight);
 	int (QDECL *sbarlevel[3])(int seat, float x, float y, float w, float h, unsigned int showscores);	//0 - main sbar, 1 - supplementry sbar sections (make sure these can be switched off), 2 - overlays (scoreboard). menus kill all.
 	void (QDECL *reschange)(int width, int height, qboolean restarted);
+	pluguiservice_t nativeui;
 
 	//protocol-in-a-plugin
 	int (QDECL *connectionlessclientpacket)(const char *buffer, size_t size, netadr_t *from);
+
+	//FTESurf Patch 879: 1 blocked, 0 clear, -1 not this plugin's model (Plug_OccluderTrace)
+	int (QDECL *occludertrace)(model_t *mod, const vec3_t start, const vec3_t end);
 #endif
 	qboolean (QDECL *svmsgfunction)(int messagelevel);
 	qboolean (QDECL *chatmsgfunction)(int talkernum, int tpflags);
@@ -155,6 +310,32 @@ void Plug_Close(plugin_t *plug);
 
 
 static plugin_t *plugs;
+static uint64_t plug_artifact_epoch = 1;
+uint64_t Plug_ArtifactFingerprint(void *module, const void *code, unsigned char digest[32])
+{
+	static unsigned char engine[32];
+	static int engine_status;
+	plugin_t *plug;
+	if (digest) memset(digest,0,32);
+	COM_AssertMainThread("Plug_ArtifactFingerprint");
+	if (!module)
+	{
+		if (code) return 0;
+		if (!engine_status) engine_status = Plug_ImageFingerprint(NULL,engine) ? 1 : -1;
+		if (engine_status != 1) return 0;
+		if (digest) memcpy(digest,engine,32);
+		return 1;
+	}
+	/* Worker model loads carry the immutable registration epoch instead. */
+	for (plug = plugs; plug; plug = plug->next)
+		if (plug == module)
+		{
+			if (!plug->lib || !plug->artifact_epoch || (code && !Plug_ImageContains(plug->lib,code))) return 0;
+			if (digest) memcpy(digest,plug->artifact,32);
+			return plug->artifact_epoch;
+		}
+	return 0;
+}
 
 #ifdef USERBE
 #include "pr_common.h"
@@ -203,6 +384,8 @@ static plugin_t *Plug_Load(const char *file)
 	plugin_t *newplug;
 	int nlen = strlen(file);
 	qboolean success = false;
+	qboolean builtinonly = false;
+	qboolean binaryonly = (COM_CheckParm("-pluginrootonly") != 0);
 	qboolean (QDECL *initfunction)(plugcorefuncs_t*);
 	dllfunction_t funcs[] =
 	{
@@ -215,6 +398,11 @@ static plugin_t *Plug_Load(const char *file)
 		return NULL;
 
 	Plug_CleanName(file, temp, sizeof(temp));
+#ifdef STATIC_BOX3D
+	// Older test installs can still contain a standalone Box3D binary. Never
+	// open it (including when requested by its platform-specific filename).
+	builtinonly = !Q_strcasecmp(temp, "box3d");
+#endif
 	for (newplug = plugs; newplug; newplug = newplug->next)
 	{
 		if (!Q_strcasecmp(newplug->name, temp))
@@ -229,8 +417,11 @@ static plugin_t *Plug_Load(const char *file)
 	strcpy(newplug->name, temp);
 
 	//[basedir|binroot]fteplug_%s[_cpu][.so]
-	for (i = 0; i < countof(prefixes) && !newplug->lib; i++)
+	for (i = 0; !builtinonly && i < countof(prefixes) && !newplug->lib; i++)
 	{
+		// P1132: apply before any dlopen, including startup/internal fallbacks.
+		if (binaryonly && prefixes[i] != FS_BINARYPATH)
+			continue;
 		//if the name matches a postfix then just go with that
 		for (j = 0; j < countof(postfixes); j++)
 		{
@@ -268,6 +459,9 @@ static plugin_t *Plug_Load(const char *file)
 	if (newplug->lib)
 	{
 		Con_DPrintf("Created plugin %s\n", file);
+		if (plug_artifact_epoch) ++plug_artifact_epoch;
+		if (plug_artifact_epoch && Plug_ImageFingerprint(newplug->lib,newplug->artifact))
+			newplug->artifact_epoch = plug_artifact_epoch;
 
 		currentplug = newplug;
 		success = initfunction(PlugBI_GetEngineInterface(plugcorefuncs_name, sizeof(plugcorefuncs_t)));
@@ -277,9 +471,9 @@ static plugin_t *Plug_Load(const char *file)
 		unsigned int u;
 		for (u = 0; staticplugins[u].name; u++)
 		{
-			if (!Q_strcasecmp(file, staticplugins[u].name))
+			if (!Q_strcasecmp(builtinonly ? temp : file, staticplugins[u].name))
 			{
-				Con_DPrintf("Activated module %s\n", file);
+				Con_DPrintf("Activated module %s\n", staticplugins[u].name);
 				newplug->lib = NULL;
 
 				Q_strncpyz(newplug->filename, staticplugins[u].name, sizeof(newplug->filename));
@@ -306,6 +500,13 @@ static plugin_t *Plug_Load(const char *file)
 
 	return newplug;
 }
+#ifdef STATIC_BOX3D
+qboolean Plug_EnsureQuakeBox3D(void)
+{
+	return Plug_Load("box3d") != NULL;
+}
+#endif
+
 static void Plug_Load_Update(const char *name, qboolean blocked)
 {
 	if (blocked)
@@ -345,6 +546,11 @@ static int QDECL Plug_EnumeratedRoot (const char *name, qofs_t size, time_t mtim
 	len = strlen(vmname);
 	if (len > 0 && vmname[len-1] == '_')
 		vmname[len-1] = 0;
+#ifdef STATIC_BOX3D
+	// A stale file must not activate the built-in for an opted-out player.
+	if (!Q_strcasecmp(vmname, "box3d"))
+		return true;
+#endif
 	if (!Plug_Load(vmname))
 		Con_Printf("Couldn't load plugin %s\n", vmname);
 
@@ -389,6 +595,8 @@ qboolean VARGS PlugBI_ExportFunction(const char *name, funcptr_t function)
 		currentplug->sbarlevel[2] = function;
 	else if (!strcmp(name, "ConnectionlessClientPacket"))
 		currentplug->connectionlessclientpacket = function;
+	else if (!strcmp(name, "Mod_OccluderTrace"))	//FTESurf Patch 879
+		currentplug->occludertrace = function;
 	else if (!strcmp(name, "ServerMessageEvent"))
 		currentplug->svmsgfunction = function;
 	else if (!strcmp(name, "ChatMessageEvent"))
@@ -404,6 +612,20 @@ qboolean VARGS PlugBI_ExportFunction(const char *name, funcptr_t function)
 		return 0;
 	return 1;
 }
+
+#ifndef SERVERONLY
+//FTESurf Patch 879: does a model's own opaque world (no props, no movers) block the line? A plugin that
+//loaded the model may know better than its movement trace. -1: no plugin answered.
+int Plug_OccluderTrace(model_t *mod, const vec3_t start, const vec3_t end)
+{
+	plugin_t *plug;
+	int r;
+	for (plug = plugs; plug; plug = plug->next)
+		if (plug->occludertrace && (r = plug->occludertrace(mod, start, end)) >= 0)
+			return r;
+	return -1;
+}
+#endif
 
 //retrieve a plugin's name
 static qboolean QDECL PlugBI_GetPluginName(int plugnum, char *outname, size_t namesize)
@@ -435,6 +657,19 @@ static qboolean QDECL PlugBI_GetPluginName(int plugnum, char *outname, size_t na
 
 static qboolean QDECL PlugBI_ExportInterface(const char *name, void *interfaceptr, size_t structsize)
 {
+#ifdef HAVE_CLIENT
+	if (!strcmp(name, pluguiservice_name))
+		return Plug_NativeUI_Register(interfaceptr, structsize);
+	if (!strcmp(name, pluguiinputservice_name))
+		return Plug_NativeUI_InputRegister(interfaceptr, structsize);
+	//Model registration also requires this provider's copied input table.
+	if (!strcmp(name, pluguimodelservice_name))
+		return Plug_NativeUI_ModelRegister(interfaceptr, structsize);
+	if (!strcmp(name, pluguimodelservice2_name))
+		return Plug_NativeUI_ModelRegister2(interfaceptr, structsize);
+	if (!strcmp(name, pluguiplotservice_name))
+		return Plug_NativeUI_PlotRegister(interfaceptr, structsize);
+#endif
 #if defined(PLUGINS) && !defined(SERVERONLY)
 #ifdef HAVE_MEDIA_DECODER
 	if (!strcmp(name, "Media_VideoDecoder"))
@@ -468,6 +703,10 @@ static qboolean QDECL PlugBI_ExportInterface(const char *name, void *interfacept
 		return Image_RegisterLoader(currentplug, interfaceptr);
 	if (!strcmp(name, plugmaterialloaderfuncs_name))
 		return Material_RegisterLoader(currentplug, interfaceptr);
+#ifdef CSQC_DAT
+	if (!strcmp(name, plugmapeffectsfuncs_name) && structsize == sizeof(plugmapeffectsfuncs_t))	//FTESurf Patch 3055
+		return CSQC_RegisterMapEffects(currentplug, interfaceptr);
+#endif
 #endif
 #ifdef PACKAGEMANAGER
 	if (!strcmp(name, plugupdatesourcefuncs_name))
@@ -476,11 +715,40 @@ static qboolean QDECL PlugBI_ExportInterface(const char *name, void *interfacept
 	return false;
 }
 
+/*
+  FTESurf Patch 460: `flags&1` threw away every flag a plugin declared except
+  CVAR_ARCHIVE, which is (1<<0).
+
+  Found by an arm that expected CVAR_CHEAT to refuse a set and watched it succeed.
+  It is not one flag: the hl2 plugin declares CVAR_SHADERSYSTEM 25 times,
+  CVAR_MAPLATCH 14, CVAR_NOSAVE 6, CVAR_CHEAT 4 and CVAR_RENDERERLATCH once, and
+  none of them has ever been in force.  mod_hl2.c:1480 reasons at length about
+  hl2_propcollision being MAPLATCH; the registration says so and this line dropped
+  it.  cl_gfx.qc's `*` convention is the mod compensating on its own side without
+  knowing why it had to.
+
+  WIDENED TO THE RESTRICTIVE FLAGS ONLY, deliberately, and the rest is left in
+  BACKLOG.  CVAR_CHEAT and CVAR_SEMICHEAT can only ever REFUSE a change, so
+  honouring them cannot alter what any existing cvar reads or when; they were also
+  the ones asked for -- a surf map needs its prop collision and a client must not
+  be able to switch it off.  Honouring MAPLATCH and SHADERSYSTEM at the same time
+  would change the read-back behaviour of 39 cvars in a patch about collision:
+  a MAPLATCH set stops updating the value until a reload, so every menu row over
+  one would redraw the number the user did not choose -- the exact confusion
+  cl_gfx.qc's Gfx_Inert exists to prevent.  One thing at a time.
+
+  Still excluded on purpose: CVAR_NOTFROMSERVER and CVAR_NOUNSAFEEXPAND are
+  security flags, CVAR_SERVERINFO publishes to every client, and
+  CVAR_SERVEROVERRIDE / CVAR_CONFIGDEFAULT / CVAR_USERCREATED are the engine's
+  bookkeeping, not a plugin's to assert.
+*/
+//FTESurf Patch 1604: CVAR_NOSET too, another flag that can only refuse (hl2_sprpmiss is evidence; no plugin passed it before).
+#define PLUG_CVAR_FLAGS (CVAR_ARCHIVE|CVAR_CHEAT|CVAR_SEMICHEAT|CVAR_NOSET)
 static cvar_t *QDECL Plug_Cvar_GetNVFDG(const char *name, const char *defaultvalue, unsigned int flags, const char *description, const char *groupname)
 {
 	if (!defaultvalue)
 		return Cvar_FindVar(name);
-	return Cvar_Get2(name, defaultvalue, flags&1, description, groupname);
+	return Cvar_Get2(name, defaultvalue, flags&PLUG_CVAR_FLAGS, description, groupname);
 }
 
 static void QDECL Plug_Cmd_TokenizeString(const char *text)
@@ -590,8 +858,11 @@ static qboolean QDECL Plug_Cvar_GetString(const char *name, char *outbuffer, qui
 		var = Cvar_Get(name, "", 0, "Plugin vars");
 		if (!var)
 			return false;
-		if (strlen(var->name)+1 > sizeofbuffer)
+		if (strlen(var->string)+1 > sizeofbuffer)	//FTESurf Patch 1475: the value is what is copied (this read the name)
+		{	//truncated, for the callers that ignore the answer
+			Q_strncpyz(outbuffer, var->string, sizeofbuffer);
 			return false;
+		}
 
 		strcpy(outbuffer, var->string);
 	}
@@ -1234,9 +1505,19 @@ static qboolean QDECL Plug_MapLog_Query(const char *packagename, const char *map
 void Plug_CloseAll_f(void);
 void Plug_List_f(void);
 void Plug_Close_f(void);
+//FTESurf P1966: plugins are native code, so only the player's own console, configs and menus load or close them
+static qboolean Plug_RefuseInsecure(void)
+{
+	if (!Cmd_IsInsecure())
+		return false;
+	Con_Printf("%s may not be used from gamecode\n", Cmd_Argv(0));
+	return true;
+}
 static void Plug_Load_f(void)
 {
 	char *plugin;
+	if (Plug_RefuseInsecure())
+		return;
 	plugin = Cmd_Argv(1);
 	if (!*plugin)
 	{
@@ -1253,9 +1534,12 @@ static void Plug_Load_f(void)
 void Plug_Initialise(qboolean fromgamedir)
 {
 	char sys[MAX_OSPATH], disp[MAX_OSPATH];
+	qboolean binaryonly = (COM_CheckParm("-pluginrootonly") != 0);
 
 	if (!plugfuncs)
 	{
+		if (binaryonly)
+			Con_Printf("Plugin search: binary-directory only\n");
 		Cvar_Register(&plug_sbar, "plugins");
 		Cvar_Register(&plug_loaddefault, "plugins");
 
@@ -1282,7 +1566,7 @@ void Plug_Initialise(qboolean fromgamedir)
 				Con_DPrintf("Loading plugins from \"%s\"\n", disp);
 				Sys_EnumerateFiles(sys, PLUGINPREFIX"*" ARCH_CPU_POSTFIX ARCH_DL_POSTFIX, Plug_EnumeratedRoot, NULL, NULL);
 			}
-			if (FS_DisplayPath("", FS_LIBRARYPATH, disp, sizeof(disp)) && FS_SystemPath("", FS_BINARYPATH, sys, sizeof(sys)))
+			if (!binaryonly && FS_DisplayPath("", FS_LIBRARYPATH, disp, sizeof(disp)) && FS_SystemPath("", FS_BINARYPATH, sys, sizeof(sys)))
 			{
 				Con_DPrintf("Loading plugins from \"%s\"\n", disp);
 				Sys_EnumerateFiles(sys, PLUGINPREFIX"*" ARCH_CPU_POSTFIX ARCH_DL_POSTFIX, Plug_EnumeratedRoot, NULL, NULL);
@@ -1294,9 +1578,15 @@ void Plug_Initialise(qboolean fromgamedir)
 		unsigned int u;
 		for (u = 0; staticplugins[u].name; u++)
 		{
+#ifdef STATIC_BOX3D
+			// Keep the physics backend opt-in; the Quake avatar requests it.
+			if (!strcmp(staticplugins[u].name, "box3d"))
+				continue;
+#endif
 			Plug_Load(staticplugins[u].name);
 		}
-		PM_EnumeratePlugins(Plug_Load_Update);
+		if (!binaryonly)
+			PM_EnumeratePlugins(Plug_Load_Update);
 	}
 }
 
@@ -1585,6 +1875,23 @@ void Plug_Close(plugin_t *plug)
 		Con_Printf("Plugin %s provides driver features, and cannot safely be unloaded at this time\n", plug->name);
 		return;
 	}
+#if defined(Q3SERVER)||defined(Q3CLIENT)
+	if (q3plug == plug)
+	{	//end any game that uses it while its functions are still there (nothing checks q3 per call)
+#if defined(Q3CLIENT) && defined(HAVE_CLIENT)
+		if (cls.protocol == CP_QUAKE3)
+		{
+			CL_Disconnect("Quake 3 plugin unloaded");
+			cls.protocol = CP_UNKNOWN;	//also while still connecting (CL_Disconnect leaves it then)
+		}
+#endif
+#if defined(Q3SERVER) && defined(HAVE_SERVER)
+		if (sv.state && svs.gametype == GT_QUAKE3)
+			SV_UnspawnServer();
+#endif
+		currentplug = plug;
+	}
+#endif
 	if (plugs == plug)
 		plugs = plug->next;
 	else
@@ -1617,6 +1924,9 @@ void Plug_Close(plugin_t *plug)
 	R_RegisterVRDriver(plug, NULL);
 	Image_RegisterLoader(plug, NULL);
 	Material_RegisterLoader(plug, NULL);
+#ifdef CSQC_DAT
+	CSQC_RegisterMapEffects(plug, NULL);
+#endif
 #endif
 	NET_RegisterCrypto(plug, NULL);
 #ifdef PACKAGEMANAGER
@@ -1633,6 +1943,9 @@ void Plug_Close(plugin_t *plug)
 	}
 #endif
 
+#ifdef HAVE_CLIENT
+	Plug_NativeUI_PluginClose(plug); //before shutdown/unmapping, with texture API live
+#endif
 	//tell the plugin that everything is closed and that it should free up any lingering memory/stuff
 	//it is still allowed to create/have open files.
 	if (plug->shutdown)
@@ -1668,6 +1981,8 @@ void Plug_Close_f(void)
 	plugin_t *plug;
 	char *name = Cmd_Argv(1);
 	char cleaned[MAX_OSPATH];
+	if (Plug_RefuseInsecure())
+		return;
 	if (Cmd_Argc()<2)
 	{
 		Con_Printf("Close which plugin?\n");
@@ -1703,6 +2018,8 @@ void Plug_Close_f(void)
 void Plug_CloseAll_f(void)
 {
 	plugin_t *p;
+	if (Plug_RefuseInsecure())
+		return;
 	if (currentplug)
 		Sys_Error("Plug_CloseAll_f called inside a plugin!\n");
 	while(plugs)
@@ -1748,7 +2065,7 @@ int QDECL Plug_List_Print(const char *fname, qofs_t fsize, time_t modtime, void 
 		for (u = 0; u < countof(knownarch); u++)
 		{
 			size_t al = strlen(knownarch[u]);
-			if (!Q_strncasecmp(fname+nl-al, knownarch[u], al))
+			if (nl >= al && !Q_strncasecmp(fname+nl-al, knownarch[u], al))
 			{
 				nl -= al;
 				break;
@@ -1769,7 +2086,7 @@ int QDECL Plug_List_Print(const char *fname, qofs_t fsize, time_t modtime, void 
 				if (!Q_strncasecmp(plug->filename, parm, strlen(parm)) && !Q_strcasecmp(plug->filename+strlen(parm), fname))
 					return true;
 			}
-			Con_Printf("^[^1%s%s\\type\\plug_load %s\\^]: not loaded\n", (const char*)parm, fname, plugname+((!Q_strncasecmp(plugname,PLUGINPREFIX, strlen(PLUGINPREFIX)))?strlen(PLUGINPREFIX):0));
+			Con_Printf("^[^1%s%s\\type\\plug_load %s%s^]: not loaded\n", (const char*)parm, fname, plugname+((!Q_strncasecmp(plugname,PLUGINPREFIX, strlen(PLUGINPREFIX)))?strlen(PLUGINPREFIX):0), Cmd_LinkTag(plugname, NULL));
 		}
 	}
 	return true;
@@ -1787,9 +2104,9 @@ void Plug_List_f(void)
 	Con_Printf("Loaded plugins:\n");
 	for (plug = plugs; plug; plug = plug->next)
 		if (plug->lib && FS_DisplayPath(plug->filename, FS_SYSTEM, displaypath, sizeof(displaypath)))
-			Con_Printf("^[^2%s\\type\\plug_close %s\\^]: loaded\n", displaypath, plug->name);
+			Con_Printf("^[^2%s\\type\\plug_close %s%s^]: loaded\n", displaypath, plug->name, Cmd_LinkTag(plug->name, NULL));
 		else
-			Con_Printf("^[^2%s\\type\\plug_close %s\\^]: loaded\n", plug->filename, plug->name);
+			Con_Printf("^[^2%s\\type\\plug_close %s%s^]: loaded\n", plug->filename, plug->name, Cmd_LinkTag(plug->name, NULL));
 
 	if (staticplugins[0].name)
 	{
@@ -1899,8 +2216,128 @@ plugcorefuncs_t plugcorefuncs =
 	ZG_FreeGroup,
 };
 
+/*FTESurf Patch 311: the plugin input API poisons the journal.
+
+  plugin.h:356-360 previously handed out RAW POINTERS to IN_KeyEvent, IN_MouseMove,
+  IN_JoystickAxisEvent, IN_Accelerometer and IN_Gyroscope.  A plugin is an ordinary
+  native DLL a player can drop in -- no cheat gate, no memory patching, no hook -- and
+  it called the same functions the platform backend calls, so its forged input landed
+  in the same event ring and the .hid recorded `synth 0` over the top of it.  The
+  journal's poison flag was set by the in_journal_synth COMMAND rather than by the act
+  of injecting, so it described one known caller instead of the property it is named
+  for.
+
+  These five shims are the whole fix: mark first, then do exactly what the raw pointer
+  did.  No behaviour changes for an honest plugin; its input still works, and the file
+  it was recorded into now says so.  Accelerometer and Gyroscope are included even
+  though neither is journalled today -- the point is the mark, and leaving two of five
+  entries un-marked would be a gap that is invisible until someone uses them.*/
+void IN_SynthOrigin(qboolean on);	/*Patch 625, in_generic.c*/
+static void QDECL Plug_IN_KeyEvent(unsigned int devid, int down, int keycode, int unicode)
+{
+	IN_Journal_MarkSynth("plugin");
+#ifdef HAVE_CLIENT
+	CL_ScriptLapse();	/*FTESurf Patch 1646: counted where the server reads it*/
+#endif
+	IN_SynthOrigin(true);
+	IN_KeyEvent(devid, down, keycode, unicode);
+	IN_SynthOrigin(false);
+}
+static void QDECL Plug_IN_MouseMove(unsigned int devid, int abs, float x, float y, float z, float size)
+{
+	IN_Journal_MarkSynth("plugin");
+#ifdef HAVE_CLIENT
+	CL_ScriptLapse();	/*FTESurf Patch 1646: counted where the server reads it*/
+#endif
+	IN_MouseMove(devid, abs, x, y, z, size);
+}
+static void QDECL Plug_IN_JoystickAxisEvent(unsigned int devid, int axis, float value)
+{
+	IN_Journal_MarkSynth("plugin");
+#ifdef HAVE_CLIENT
+	CL_ScriptLapse();	/*FTESurf Patch 1646: counted where the server reads it*/
+#endif
+	IN_JoystickAxisEvent(devid, axis, value);
+}
+static void QDECL Plug_IN_Accelerometer(unsigned int devid, float x, float y, float z)
+{
+	IN_Journal_MarkSynth("plugin");
+#ifdef HAVE_CLIENT
+	CL_ScriptLapse();	/*FTESurf Patch 1646: counted where the server reads it*/
+#endif
+	IN_Accelerometer(devid, x, y, z);
+}
+static void QDECL Plug_IN_Gyroscope(unsigned int devid, float pitch, float yaw, float roll)
+{
+	IN_Journal_MarkSynth("plugin");
+#ifdef HAVE_CLIENT
+	CL_ScriptLapse();	/*FTESurf Patch 1646: counted where the server reads it*/
+#endif
+	IN_Gyroscope(devid, pitch, yaw, roll);
+}
+
 static void *QDECL PlugBI_GetEngineInterface(const char *interfacename, size_t structsize)
 {
+	if (!strcmp(interfacename, plugmodeltail1440_name))
+	{	//FTESurf Patch 1440: see com_mesh.h
+		static const int tail = 1440;
+		if (structsize == sizeof(tail))
+			return (void*)&tail;
+	}
+	if (!strcmp(interfacename, plugmodeltail1713_name))
+	{	//FTESurf Patch 1713: see com_mesh.h
+		static const int tail = 1713;
+		if (structsize == sizeof(tail))
+			return (void*)&tail;
+	}
+	if (!strcmp(interfacename, plugmodeltail1717_name))
+	{	//FTESurf Patch 1717: see com_mesh.h
+		static const int tail = 1717;
+		if (structsize == sizeof(tail))
+			return (void*)&tail;
+	}
+	if (!strcmp(interfacename, plugmodeltail1748_name))
+	{	//FTESurf Patch 1748: see com_mesh.h
+		static const int tail = 1748;
+		if (structsize == sizeof(tail))
+			return (void*)&tail;
+	}
+	if (!strcmp(interfacename, plugmodeltail1812_name))
+	{	//FTESurf Patch 1812: see com_mesh.h
+		static const int tail = 1812;
+		if (structsize == sizeof(tail))
+			return (void*)&tail;
+	}
+	if (!strcmp(interfacename, plugmodeltail1919_name))
+	{	//FTESurf Patch 1919: see com_mesh.h
+		static const int tail = 1919;
+		if (structsize == sizeof(tail))
+			return (void*)&tail;
+	}
+	if (!strcmp(interfacename, plugmodeltail2150_name))
+	{	//FTESurf Patch 2150: see com_mesh.h
+		static const int tail = 2150;
+		if (structsize == sizeof(tail))
+			return (void*)&tail;
+	}
+	if (!strcmp(interfacename, plugmodeltail2293_name))
+	{	//FTESurf Patch 2293: see com_mesh.h
+		static const int tail = 2293;
+		if (structsize == sizeof(tail))
+			return (void*)&tail;
+	}
+	if (!strcmp(interfacename, plugmodeltail2309_name))
+	{	//FTESurf Patch 2309: see com_mesh.h
+		static const int tail = 2309;
+		if (structsize == sizeof(tail))
+			return (void*)&tail;
+	}
+	if (!strcmp(interfacename, plugmodeltail2307_name))
+	{	//FTESurf Patch 2307: see com_mesh.h
+		static const int tail = 2307;
+		if (structsize == sizeof(tail))
+			return (void*)&tail;
+	}
 	if (!strcmp(interfacename, plugcorefuncs_name))
 	{
 		if (structsize == sizeof(plugcorefuncs))
@@ -2095,6 +2532,19 @@ static void *QDECL PlugBI_GetEngineInterface(const char *interfacename, size_t s
 			return &funcs;
 	}
 #ifdef HAVE_CLIENT
+	//Independent exact-size ABI; never extend the legacy "2D" table in place.
+	if (!strcmp(interfacename, plugmeshfuncs_name))
+	{
+		static plugmeshfuncs_t funcs =
+		{
+			Plug_Draw_GetScreenSize,
+			Plug_Mesh_CreateTexture,
+			Plug_Mesh_DestroyTexture,
+			Plug_Mesh_Submit,
+		};
+		if (structsize == sizeof(funcs))
+			return &funcs;
+	}
 	if (!strcmp(interfacename, plug2dfuncs_name))
 	{
 		static plug2dfuncs_t funcs =
@@ -2242,11 +2692,11 @@ static void *QDECL PlugBI_GetEngineInterface(const char *interfacename, size_t s
 			utf8_encode,
 
 			IN_GetKeyDest,
-			IN_KeyEvent,
-			IN_MouseMove,
-			IN_JoystickAxisEvent,
-			IN_Accelerometer,
-			IN_Gyroscope,
+			Plug_IN_KeyEvent,			//FTESurf Patch 311: was IN_KeyEvent
+			Plug_IN_MouseMove,			//FTESurf Patch 311: was IN_MouseMove
+			Plug_IN_JoystickAxisEvent,	//FTESurf Patch 311: was IN_JoystickAxisEvent
+			Plug_IN_Accelerometer,		//FTESurf Patch 311: was IN_Accelerometer
+			Plug_IN_Gyroscope,			//FTESurf Patch 311: was IN_Gyroscope
 
 			IN_SetHandPosition,
 		};
@@ -2364,6 +2814,47 @@ static void *QDECL PlugBI_GetEngineInterface(const char *interfacename, size_t s
 			COM_WorkerPartialSync,
 		};
 
+		if (structsize == sizeof(funcs))
+			return &funcs;
+	}
+#endif
+	if (!strcmp(interfacename, plugparallelfuncs_name))	//FTESurf Patch 2719
+	{
+		static plugparallelfuncs_t funcs = {COM_ParallelFor};
+		if (structsize == sizeof(funcs))
+			return &funcs;
+	}
+	if (!strcmp(interfacename, plugasyncfuncs_name))	//FTESurf Patch 2737
+	{
+		static plugasyncfuncs_t funcs = {COM_AsyncStart, COM_AsyncFinish};
+		if (structsize == sizeof(funcs))
+			return &funcs;
+	}
+#ifdef HAVE_CLIENT
+	if (!strcmp(interfacename, plugmapmaterials_name))	//FTESurf Patch 2341
+	{
+		static plugmapmaterials_t funcs = {FS_AutoMountMaterials};
+		if (structsize == sizeof(funcs))
+			return &funcs;
+	}
+	if (!strcmp(interfacename, plugloadingfuncs_name))	//FTESurf Patch 1259
+	{
+		static plugloadingfuncs_t funcs =
+		{
+			SCR_LoadingPump,
+		};
+		if (structsize == sizeof(funcs))
+			return &funcs;
+	}
+#endif
+#if defined(HAVE_CLIENT) && defined(GLQUAKE)
+	if (!strcmp(interfacename, plugmapreadyfuncs_name))	//FTESurf Patch 2232
+	{
+		void QDECL GLSLWarm_PredictEntity(entity_t *ent, unsigned int flags);
+		static plugmapreadyfuncs_t funcs =
+		{
+			GLSLWarm_PredictEntity,
+		};
 		if (structsize == sizeof(funcs))
 			return &funcs;
 	}

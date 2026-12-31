@@ -975,9 +975,9 @@ STAT_VIEW2			= 20,
 #endif
 STAT_VIEWZOOM		= 21, // DP
 #define STAT_VIEWZOOM_SCALE 255
-//STAT_UNUSED		= 22,
-//STAT_UNUSED		= 23,
-//STAT_UNUSED		= 24,
+STAT_MOMLIMIT		= 22,	//FTESurf Patch 882: PMLIM_* of the last move
+STAT_MOMSLIDE		= 23,	//FTESurf Patch 882: PMSLIDE_* of the last move
+STAT_MOMCOOL		= 24,	//FTESurf Patch 882: its bhop cooldown, seconds
 STAT_IDEALPITCH		= 25,	//nq-emu
 STAT_PUNCHANGLE_X	= 26,	//nq-emu
 STAT_PUNCHANGLE_Y	= 27,	//nq-emu
@@ -1048,6 +1048,15 @@ STAT_H2_OBJECTIVE1,	//integer
 STAT_H2_OBJECTIVE2,	//integer
 #endif
 
+STAT_FS_SLSEQ                              = 65,  //FTESurf: existing save/load event sequence
+STAT_FS_SLOP                               = 66,  //FTESurf: existing op*1000+slot (saved=1 is not a warp)
+STAT_FS_HOLD                               = 76,  //FTESurf: existing authoritative save-lock hold, not replay pause
+STAT_FS_WOPACK                             = 177, //FTESurf: existing authoritative warp-operation ack
+STAT_FS_SAVEROOT                           = 178, //FTESurf P2087: the player's save root (a QC string stat); only ever sent to that player
+STAT_FS_SOURCEPHASE                        = 179, //FTESurf P924: atomic owner/command/native phase string
+STAT_FS_TIMESCALE                          = 181, //FTESurf P954: per-player practice duration scale
+STAT_FS_TASPAUSE                           = 187, //FTESurf P1055: authoritative movement-only pause
+STAT_FS_TICKINPUT                          = 215, //FTESurf P2280: 1 while this player's run recording allows per-tick input
 STAT_MOVEVARS_AIRACCEL_QW_STRETCHFACTOR		= 220, // DP
 STAT_MOVEVARS_AIRCONTROL_PENALTY			= 221, // DP
 STAT_MOVEVARS_AIRSPEEDLIMIT_NONQW 			= 222, // DP

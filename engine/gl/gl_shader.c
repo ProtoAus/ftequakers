@@ -37,8 +37,43 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 extern texid_t missing_texture;
 texid_t r_whiteimage, r_blackimage;
+//FTESurf Patch 268 B: the $envcubemap sentinel.  A real 1x1x6 mid-grey cube whose
+//status is TEX_LOADED, so a material that wants the map's nearest BAKED cubemap can
+//pass the (TEXLOADED) permutation gate in gl_backend.c without naming a texture of
+//its own; T_GEN_REFLECTCUBE recognises this exact pointer and binds curbatch->envmap
+//instead.  Created in Shader_Init, below.
+texid_t r_envcubemap_tex;
 qboolean shader_reload_needed;
+unsigned int r_shadergeneration;	//FTESurf Patch 1905: bumped by every real reload and in-place re-parse (flags may change)
 static qboolean shader_rescan_needed;
+//FTESurf Patch 1267: Shader_NeedReload(true) is a filesystem change, and a shader parsed after the last
+//one read the files as they are now.  A reload asked for by the filesystem alone (no cvar or other full
+//request since the last reload) leaves those alone unless a script defined them then (the cache is only
+//rescanned at the reload) or defines them now.  Generators' other inputs ask for full reloads: shader
+//cvars, and the watervis permission (CL_CheckServerInfo).
+//Measured on map changes: only shaders from before the change differ (the old map's, losing their pack).
+static unsigned int shader_fsgen = 1;
+static qboolean shader_reload_full = true;
+static struct
+{
+	unsigned int gen;	//the shader_fsgen its last parse saw
+	qboolean script;	//that parse read a script
+} *shader_parsegen;	//by shader id
+static int shader_parsegen_max;
+static void Shader_StampParse(int id)
+{
+	if (id < 0)
+		return;
+	if (id >= shader_parsegen_max)
+	{
+		int n = max(max(id + 1, shader_parsegen_max * 2), 256);
+		shader_parsegen = BZ_Realloc(shader_parsegen, n * sizeof(*shader_parsegen));
+		memset(shader_parsegen + shader_parsegen_max, 0, (n - shader_parsegen_max) * sizeof(*shader_parsegen));
+		shader_parsegen_max = n;
+	}
+	shader_parsegen[id].gen = shader_fsgen;
+	shader_parsegen[id].script = false;
+}
 
 sh_config_t sh_config;
 
@@ -49,7 +84,366 @@ cvar_t r_forceprogramify = CVARAFD("r_forceprogramify", "0", "dpcompat_makeshitu
 cvar_t dpcompat_nopremulpics = CVARFD("dpcompat_nopremulpics", "0", CVAR_SHADERSYSTEM, "By default FTE uses premultiplied alpha for hud/2d images, while DP does not (which results in halos with low-res content). Unfortunately DDS files would need to be recompressed, resulting in visible issues.");
 #endif
 cvar_t r_glsl_precache = CVARFD("r_glsl_precache", "0", CVAR_SHADERSYSTEM, "Force all relevant glsl permutations to load upfront.");
-cvar_t r_halfrate = CVARFD("r_halfrate", "0", CVAR_ARCHIVE|CVAR_SHADERSYSTEM, "Use half-rate shading (where supported by gpu).");
+cvar_t r_glsl_warm = CVARFD("r_glsl_warm", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Shader warm-up: 1 prepares likely effects during map loads to reduce first-use stutter. 0 skips this extra wait and learns no new shaders. Required graphics still load.");
+
+//FTESurf Patch 1277: the warm list. A program permutation first drawn mid-run compiles in that frame: 25-190 ms when
+//the driver's shader cache lacks it (the first play after an update changes the GLSL; NVIDIA's OpenGL cache also
+//evicts at its size cap), ~1 ms when it holds it (RTX 2080 SUPER: boreas, phantasia, monolith). Each permutation
+//compiled lazily is remembered; CL_MakeActive, after its shader reload and behind the loading screen, compiles the
+//remembered ones of every program the loaded shaders use (GLSLWarm_MapActive). The file is written there and at
+//shutdown only: opening a file mid-run is a stall too. data/glslwarm.txt: a header line, then
+//"<permutation hex> <program name>" (the name is the rest of the line).
+#define GLSLWARM_FILE "data/glslwarm.txt"
+#define GLSLWARM_BACKUP "data/glslwarm.bak"	//the old file while the new one is renamed in
+#define GLSLWARM_BYTES (4*1024*1024)		//written and read, at most
+#define GLSLWARM_SEED "glsl/warmseed.txt"	//FTESurf Patch 1282: the release's starter list, read beside this PC's
+#define GLSLWARM_MAX 65536					//permutations kept, all programs together
+cvar_t r_mapready_routeprepare = CVARFD("r_mapready_routeprepare", "18", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "Seconds (0 to 20) spent preparing a map's graphics effects behind the loading screen. 0 skips it.");
+cvar_t r_mapready_predict = CVARFD("r_mapready_predict", "10", CVAR_ARCHIVE, "Extra seconds (0 to 10) at map start to prepare graphics effects ahead of time and avoid stutter. 0 skips it.");
+cvar_t r_mapready_budget = CVARFD("r_mapready_budget", "6", CVAR_ARCHIVE, "Seconds (0 to 10) at map start to load models, images and shaders so play is smooth.");
+static struct
+{
+	qboolean observing, warming, invalidated, budgethit, overflow, trace, routepriority;
+	int programs, eligible, available, compiled, failed, pending, unavailable;
+	int priority, prioritymissing, priorityavailable, prioritycompiled, priorityfailed, prioritypending;
+	int routeentries, routecompiled, routepending;	//P2141: the route list's share of the priority counters
+	int whole, wholeeligible, wholeavailable, wholecompiled, wholefailed, wholepending;	//FTESurf Patch 1574: small programs warmed whole, after the list
+	int fogged, fog, fogeligible, fogavailable, fogcompiled, fogfailed, fogpending;	//FTESurf Patch 1578: fog variants where fog can be drawn, last
+	int pred, predeligible, predavailable, predcompiled, predfailed, predpending;	//FTESurf Patch 2220: each material's own permutation
+	int prop, propeligible, propavailable, propcompiled, propfailed, proppending;	//FTESurf Patch 2232: static props, as the plugin lights them
+	double propdeadline, nextprogress;
+	int models, modelpending, modelfailed, modelunrequested;
+	int images, imagepending, imagefailed, imageunrequested;
+	unsigned int latecompiles, latefailed, lateimages, lateimagefailed;
+	int otherpending;	//FTESurf Patch 1501: requested models outside the precache lists (static props), still loading
+	double seconds, lateseconds, lateimageseconds, epoch;
+	char lastprogram[MAX_QPATH], lastimage[MAX_QPATH];
+	unsigned int lastperm;
+	const char *state;
+} mapready;
+
+static void MapReady_Compiled(program_t *prog, unsigned int perm, double start, qboolean failed)
+{
+	double now;
+	if (!mapready.observing || mapready.warming)
+		return;
+	now = Sys_DoubleTime();
+	mapready.latecompiles++;
+	mapready.latefailed += failed;
+	mapready.lateseconds += now - start;
+	if (mapready.trace)
+		Con_Printf("mapready trace: late %u start %.6f ms %.3f perm %x failed %u %s\n", mapready.latecompiles,
+			start - mapready.epoch, 1000 * (now - start), perm, (unsigned)failed,
+			prog->name ? prog->name : "<unnamed>");
+	Q_strncpyz(mapready.lastprogram, prog->name ? prog->name : "<unnamed>", sizeof(mapready.lastprogram));
+	mapready.lastperm = perm;
+}
+
+double R_MapReadyImageStart(void)
+{
+	return (mapready.observing && !mapready.warming && Sys_IsMainThread()) ? Sys_DoubleTime() : -1;
+}
+
+void R_MapReadyImageDone(const char *name, double start, qboolean failed)
+{
+	if (start < 0 || !mapready.observing || mapready.warming || !Sys_IsMainThread())
+		return;
+	mapready.lateimages++;
+	mapready.lateimagefailed += failed;
+	mapready.lateimageseconds += Sys_DoubleTime() - start;
+	Q_strncpyz(mapready.lastimage, name, sizeof(mapready.lastimage));
+}
+
+void R_MapReadyLate(unsigned int *compiles, unsigned int *images)
+{	//FTESurf Patch 1444: r_spikes takes per-frame deltas (both restart at each activation)
+	*compiles = mapready.latecompiles;
+	*images = mapready.lateimages;
+}
+
+/*P2760: a VMT's tint numbers are part of its program's name (#COLOR=0.86,0.89,0.92), so every paint colour was a program
+  of its own: the same 800 lines of GLSL compiled again, ~50 ms a permutation on a cold driver cache (surf_starlight:
+  a hangar's ~20 paints, 1.1 s in the first second of play). For the four big world/prop programs the numbers become
+  a uniform (Vulkan: push constants, sys/source_tints.h): the name keeps which are set (#COLOR=MP_COL) and shader_t::tints holds them, written per draw
+  (BE_RenderMeshProgram). A list from before is read through the same rule, so what it learned about one tint counts for
+  all of them. Only a define used as a plain expression can go this way: MASK (read back out of the name), SCROLL and
+  ALPHA (few values) stay.*/
+cvar_t r_glsl_sharetints = CVARFD("r_glsl_sharetints", "1", CVAR_SHADERSYSTEM|CVAR_NOTFROMSERVER|CVAR_NOSAVE, "Materials that differ only in their colour or reflection tint share one shader program. 0 compiles one for each.");
+static const struct {const char *key, *token; int vec, comp, count;} sharedtints[] =
+{
+	{"COLOR",		"MP_COL",	0, 0, 3},
+	{"ENVCONTRAST",	"MP_CON",	0, 3, 1},
+	{"ENVTINT",		"MP_TINT",	1, 0, 3},
+	{"ENVSAT",		"MP_SAT",	2, 0, 3},
+};
+#define SHAREDTINTS_DEFINES "uniform vec4 m_tints[3];\n#define MP_COL m_tints[0].rgb\n#define MP_CON m_tints[0].a\n#define MP_TINT m_tints[1].rgb\n#define MP_SAT m_tints[2].rgb\n"
+//the name to load for `name`: itself, or `out` with its tints taken out. s: gets their values; NULL: a list's name only.
+static const char *Shader_ShareTints(shader_t *s, const char *name, char *out, size_t outsize)
+{
+	static const char *const progs[] = {"vmt/vertexlit", "vmt/lightmapped", "vmt/transition", "vmt/unlit"};
+	const char *hash = strchr(name, '#'), *next, *eq;
+	size_t len, n;
+	unsigned int i, k, used = 0;
+	int c;
+	float v[3];
+	char *end;
+	if (!hash || !r_glsl_sharetints.ival || strlen(name) >= outsize)
+		return name;
+	for (i = 0; i < countof(progs); i++)
+		if (strlen(progs[i]) == (size_t)(hash - name) && !strncmp(name, progs[i], hash - name))
+			break;
+	if (i == countof(progs))
+		return name;
+	len = hash - name;
+	memcpy(out, name, len);
+	for (; *hash; hash = next)
+	{
+		next = strchr(hash + 1, '#');
+		if (!next)
+			next = hash + strlen(hash);
+		n = next - hash;
+		eq = memchr(hash, '=', n);
+		for (k = 0; eq && k < countof(sharedtints); k++)
+			if (strlen(sharedtints[k].key) == (size_t)(eq - hash - 1) && !Q_strncasecmp(hash + 1, sharedtints[k].key, eq - hash - 1))
+				break;
+		if (eq && k < countof(sharedtints) && !(used & (1u << k)))
+		{
+			for (c = 0; c < 3; c++)
+			{	//as the define reads: one number for each of the three, or three
+				v[c] = strtod(eq + 1, &end);
+				if (end == eq + 1 || !(v[c] > -65536 && v[c] < 65536) || (*end != ',' && end != next))
+					break;
+				eq = end;
+				if (end == next)
+					break;
+			}
+			if (end == next && (c == 0 || (c == 2 && sharedtints[k].count == 3)) && v[c] > -65536 && v[c] < 65536)
+			{
+				if (!c)
+					v[1] = v[2] = v[0];
+				//no tint at all: the compiler drops the whole reflection from its own program, a uniform's cannot
+				if (sharedtints[k].vec != 1 || v[0] || v[1] || v[2])
+				{
+					float *dst = s ? s->tints[sharedtints[k].vec] + sharedtints[k].comp : NULL;
+					//a second pass of this material with other numbers keeps its own program
+					if (!dst || !(s->tintbits & (1u << k)) || !memcmp(dst, v, sharedtints[k].count * sizeof(*v)))
+					{
+						if (dst)
+						{
+							memcpy(dst, v, sharedtints[k].count * sizeof(*v));
+							s->tintbits |= 1u << k;
+						}
+						used |= 1u << k;
+						Q_snprintfz(out + len, outsize - len, "#%s=%s", sharedtints[k].key, sharedtints[k].token);
+						len += strlen(out + len);
+						continue;
+					}
+				}
+			}
+		}
+		if (len + n >= outsize)
+			return name;
+		memcpy(out + len, hash, n);
+		len += n;
+	}
+	if (!used || len + 1 >= outsize)
+		return name;
+	out[len] = 0;
+	return out;
+}
+//how strongly a material reflects, 0 to 1, for the ray tracers: its tint's largest part, out of the name or out of tints
+float Shader_ReflectStrength(const shader_t *shader)
+{
+	const char *tint = shader->prog && shader->prog->name ? strstr(shader->prog->name, "#ENVTINT=") : NULL;
+	vec3_t c;
+	if (!tint)
+		return 1;
+	if (!strncmp(tint + 9, "MP_", 3))
+		VectorCopy(shader->tints[1], c);
+	else if (sscanf(tint, "#ENVTINT=%f,%f,%f", &c[0], &c[1], &c[2]) != 3)
+		return 1;
+	return bound(0, max(c[0], max(c[1], c[2])), 1);
+}
+//a list's name, rewritten where it stands (never longer: the tokens are shorter than a %f)
+static void Shader_ShareTintsList(char *name)
+{
+	char out[1024];
+	const char *n = Shader_ShareTints(NULL, name, out, sizeof(out));
+	if (n != name && strlen(n) <= strlen(name))
+		strcpy(name, n);
+}
+
+typedef struct glslwarm_s
+{
+	bucket_t bucket;
+	struct glslwarm_s *next;
+	unsigned int bits[(PERMUTATIONS + 31) / 32];
+	char name[1];
+} glslwarm_t;
+static hashtable_t glslwarm_hash;
+static void *glslwarm_mem;
+static glslwarm_t *glslwarm_list;
+static int glslwarm_count;
+static qboolean glslwarm_loaded, glslwarm_dirty;
+static void GLSLWarm_Header(char *out, size_t outsize)
+{	//the version and every permutation bit: another build's layout is ignored, not misread
+	Q_snprintfz(out, outsize, "glslwarm 1 %x %x %x %x %x %x %x %x %x %x %x", PERMUTATION_FAKESHADOWS, PERMUTATION_BUMPMAP,
+		PERMUTATION_FULLBRIGHT, PERMUTATION_UPPERLOWER, PERMUTATION_REFLECTCUBEMASK, PERMUTATION_SKELETAL, PERMUTATION_FOG,
+		PERMUTATION_FRAMEBLEND, PERMUTATION_LIGHTSTYLES, PERMUTATION_VC, PERMUTATION_INSTANCED);
+}
+static qboolean GLSLWarm_Add(const char *name, unsigned int perm)
+{
+	glslwarm_t *w;
+	perm &= PERMUTATIONS - 1;
+	if (!perm || !*name || glslwarm_count >= GLSLWARM_MAX)
+		return false;
+	if (!glslwarm_mem)
+	{
+		glslwarm_mem = Z_Malloc(Hash_BytesForBuckets(4096));
+		Hash_InitTable(&glslwarm_hash, 4096, glslwarm_mem);
+	}
+	w = Hash_Get(&glslwarm_hash, name);
+	if (!w)
+	{
+		w = Z_Malloc(sizeof(*w) + strlen(name));
+		strcpy(w->name, name);
+		w->next = glslwarm_list;
+		glslwarm_list = w;
+		Hash_Add(&glslwarm_hash, w->name, w, &w->bucket);
+	}
+	if (w->bits[perm >> 5] & (1u << (perm & 31)))
+		return false;
+	w->bits[perm >> 5] |= 1u << (perm & 31);
+	glslwarm_count++;
+	return true;
+}
+static void GLSLWarm_Read(const char *name, const char *fallback)
+{	//the gamedir's own loose file (a package or download cannot supply it), merged into the list; else the fallback
+	//(the .bak a crash mid-swap left)
+	vfsfile_t *f = FS_OpenVFS(name, "rb", FS_GAMEONLY);
+	char header[128], *buf, *s, *e, *sp;
+	qofs_t len;
+	size_t l;
+	if (!f && fallback)
+		f = FS_OpenVFS(fallback, "rb", FS_GAMEONLY);
+	if (!f)
+		return;
+	len = VFS_GETLEN(f);
+	if (len > GLSLWARM_BYTES)
+		len = GLSLWARM_BYTES;	//its first whole lines: the cut last one is dropped below
+	buf = BZ_Malloc(len + 1);
+	if (VFS_READ(f, buf, len) != (int)len)
+	{
+		BZ_Free(buf);
+		buf = NULL;
+	}
+	VFS_CLOSE(f);
+	if (!buf)
+		return;
+	buf[len] = 0;
+	GLSLWarm_Header(header, sizeof(header));
+	for (s = buf; (e = strchr(s, '\n')); s = e)
+	{	//an unterminated last line is a cut one: "defaultwall#BUMP" cut short names another program
+		*e++ = 0;
+		l = strlen(s);
+		if (l && s[l-1] == '\r')
+			s[l-1] = 0;
+		if (s == buf)
+		{
+			if (strcmp(s, header))
+				break;		//another version or permutation layout: start again
+			continue;
+		}
+		sp = strchr(s, ' ');
+		if (sp && sp != s)
+		{
+			*sp = 0;
+			Shader_ShareTintsList(sp + 1);	//P2760
+			GLSLWarm_Add(sp + 1, strtoul(s, NULL, 16));
+		}
+	}
+	BZ_Free(buf);
+}
+static void GLSLWarm_Load(void)
+{
+	if (!glslwarm_loaded)
+	{
+		glslwarm_loaded = true;
+		GLSLWarm_Read(GLSLWARM_FILE, GLSLWARM_BACKUP);
+		GLSLWarm_Read(GLSLWARM_SEED, NULL);	//a fresh install's first plays of the maps it was built from
+	}
+}
+//gl_backend.c's lazy compile (BE_RenderMeshProgram)
+void GLSLWarm_Note(const char *name, unsigned int perm)
+{
+	if (!r_glsl_warm.ival || qrenderer != QR_OPENGL || !name)
+		return;
+	GLSLWarm_Load();
+	if (GLSLWarm_Add(name, perm))
+		glslwarm_dirty = true;
+}
+//GLSLWarm_MapActive and Shader_Shutdown
+void GLSLWarm_Save(void)
+{
+	vfsfile_t *f;
+	glslwarm_t *w;
+	unsigned int p, salt;
+	char tmp[64], *buf;
+	size_t size, len;
+	qboolean ok;
+	if (!glslwarm_dirty)
+		return;
+	GLSLWarm_Read(GLSLWARM_FILE, GLSLWARM_BACKUP);	//another instance may have written since: keep its entries too
+	size = 128;
+	for (w = glslwarm_list; w; w = w->next)
+		for (p = 1; p < PERMUTATIONS; p++)
+			if (w->bits[p >> 5] & (1u << (p & 31)))
+				size += strlen(w->name) + 16;
+	if (size > GLSLWARM_BYTES + 128)
+		size = GLSLWARM_BYTES + 128;
+	buf = BZ_Malloc(size);
+	GLSLWarm_Header(buf, size);
+	len = strlen(buf);
+	buf[len++] = '\n';
+	for (w = glslwarm_list; w; w = w->next)
+		for (p = 1; p < PERMUTATIONS; p++)
+			if (w->bits[p >> 5] & (1u << (p & 31)))
+			{
+				if (len + strlen(w->name) + 16 > GLSLWARM_BYTES)
+					break;	//what fits; the rest stays in memory for this session
+				Q_snprintfz(buf + len, size - len, "%x %s\n", p, w->name);
+				len += strlen(buf + len);
+			}
+	//one write, checked (VFSW32_Close cannot report a short one); a temp of this process's own (two clients can share
+	//a gamedir)
+	if (!Sys_RandomBytes((qbyte*)&salt, sizeof(salt)))
+		salt = (unsigned int)(Sys_DoubleTime() * 1000000) ^ (unsigned int)(size_t)buf;
+	Q_snprintfz(tmp, sizeof(tmp), "data/glslwarm.%08x.tmp", salt);
+	f = FS_OpenVFS(tmp, "wb", FS_GAMEONLY);
+	if (!f)
+	{
+		BZ_Free(buf);
+		return;	//still dirty: tried again at the next load
+	}
+	ok = VFS_WRITE(f, buf, len) == (int)len;
+	if (!VFS_CLOSE(f))
+		ok = false;
+	BZ_Free(buf);
+	if (ok && !FS_Rename(tmp, GLSLWARM_FILE, FS_GAMEONLY))
+	{	//true is success; MoveFileW will not replace a file, so the old one steps aside and comes back on a failure
+		FS_Remove(GLSLWARM_BACKUP, FS_GAMEONLY);
+		FS_Rename(GLSLWARM_FILE, GLSLWARM_BACKUP, FS_GAMEONLY);
+		ok = FS_Rename(tmp, GLSLWARM_FILE, FS_GAMEONLY);
+		if (ok)
+			FS_Remove(GLSLWARM_BACKUP, FS_GAMEONLY);
+		else
+			FS_Rename(GLSLWARM_BACKUP, GLSLWARM_FILE, FS_GAMEONLY);
+	}
+	if (!ok)
+		FS_Remove(tmp, FS_GAMEONLY);	//still dirty: the list in memory is tried again at the next load
+	else
+		glslwarm_dirty = false;
+}
+cvar_t r_halfrate = CVARFD("r_halfrate", "0", CVAR_ARCHIVE|CVAR_SHADERSYSTEM, "1 shades the walls, props and water of Source maps once for every four pixels: faster, their textures a little softer. Edges, fences, text and menus stay sharp. Needs Vulkan and a card that can do it.");
 
 extern cvar_t r_glsl_offsetmapping_reliefmapping;
 extern cvar_t r_drawflat;
@@ -160,7 +554,7 @@ skipwhite:
 			if (c=='\"' || !c)
 			{
 				com_token[len] = 0;
-				*data_p = data;
+				*data_p = c?data:data-1;	//stay on the terminator
 				return com_token;
 			}
 			if (len < MAX_TOKEN_CHARS)
@@ -217,6 +611,13 @@ static float Com_FloatArgument(const char *shadername, char *arg, size_t arglen,
 	}
 	return def;	//not present.
 }
+//FTESurf: a map's or a server's shader names the cvar it reads, so one whose value is hidden isn't found (as cvar_string)
+cvar_t *Shader_FindCvar(const char *name)
+{
+	cvar_t *var = Cvar_FindVar(name);
+	return (var && (var->flags & CVAR_NOUNSAFEEXPAND)) ? NULL : var;
+}
+
 #define Shader_FloatArgument(s,k) (Com_FloatArgument(s->name,k,strlen(k),0))
 
 
@@ -240,6 +641,12 @@ typedef struct shaderparsestate_s
 	unsigned int parseflags;	//SPF_*
 	qboolean droppass;
 	unsigned int oldflags;	//shader flags to revert to if the pass is dropped.
+
+	//FTESurf Patch 266: set only while Shader_ProgBlendFunc is delegating to
+	//Shaderpass_BlendFunc, to suppress that function's nextbundle redirect.  See
+	//the comment on the redirect itself.
+	qboolean blendfunc_nonextbundle;
+	qboolean pass0_explicitdepthwrite;
 
 	//for dpwater compat, used to generate a program
 	int dpwatertype;
@@ -337,6 +744,48 @@ qboolean Material_RegisterLoader(void *module, plugmaterialloaderfuncs_t *driver
 		materialloader_count++;
 		return true;
 	}
+}
+
+//Native query: a downloaded CSQC must not infer mode 4 from a plugin cvar.
+static qboolean Shader_HasBuiltin(int qrtype, const char *name);
+//FTESurf Patch 1020: hl2_water 5 -- this engine's $currentdepth and a loaded vmt/water that has the #SCREEN branch
+qboolean R_HL2WaterScreenSupported(void)
+{
+	size_t l;
+	const struct sbuiltin_s *progs;
+
+	if (qrenderer == QR_VULKAN && sh_config.progs_supported)
+		return Shader_HasBuiltin(QR_VULKAN, "vmt/water_ms");	//FTESurf Patch 2490: r_vmtvulkan.h, with the depth copy
+	if (qrenderer != QR_OPENGL || !sh_config.progs_supported)
+		return false;
+	for (l = 0; l < materialloader_count; l++)
+	{
+		if (!materialloader[l].funcs || !materialloader[l].funcs->builtinshaders)
+			continue;
+		for (progs = materialloader[l].funcs->builtinshaders; *progs->name; progs++)
+			if (progs->qrtype == QR_OPENGL && !strcmp(progs->name, "vmt/water") && progs->body && strstr(progs->body, "SCREEN"))
+				return true;
+	}
+	return false;
+}
+qboolean R_HL2WaterBudgetSupported(void)
+{
+	size_t l;
+	const struct sbuiltin_s *progs;
+
+	if (qrenderer == QR_VULKAN && sh_config.progs_supported)
+		return Shader_HasBuiltin(QR_VULKAN, "vmt/waterbudget");	//r_vmtvulkan.h
+	if (qrenderer != QR_OPENGL || !sh_config.progs_supported)
+		return false;
+	for (l = 0; l < materialloader_count; l++)
+	{
+		if (!materialloader[l].funcs || !materialloader[l].funcs->builtinshaders)
+			continue;
+		for (progs = materialloader[l].funcs->builtinshaders; *progs->name; progs++)
+			if (progs->qrtype == QR_OPENGL && !strcmp(progs->name, "vmt/waterbudget"))
+				return true;
+	}
+	return false;
 }
 
 //===========================================================================
@@ -439,7 +888,9 @@ static qboolean Shader_EvaluateCondition(shader_t *shader, const char **ptr)
 		else
 		{
 			cv = Cvar_Get(token, "", 0, "Shader Conditions");
-			if (cv)
+			if (cv && (cv->flags & CVAR_NOUNSAFEEXPAND))
+				lhs = 0;
+			else if (cv)
 			{
 				cv->flags |= CVAR_SHADERSYSTEM;
 				lhs = cv->value;
@@ -551,7 +1002,7 @@ static float Shader_ParseFloat(shader_t *shader, const char **ptr, float default
 		else
 		{
 			cvar_t *var;
-			var = Cvar_FindVar(token+1);
+			var = Shader_FindCvar(token+1);
 			if (var)
 			{
 				if (*var->string)
@@ -577,7 +1028,7 @@ static void Shader_ParseVector(shader_t *shader, const char **ptr, vec3_t v)
 	if (*token == '$')
 	{
 		cvar_t *var;
-		var = Cvar_FindVar(token+1);
+		var = Shader_FindCvar(token+1);
 		if (!var)
 		{
 			v[0] = 1;
@@ -648,7 +1099,111 @@ static void Shader_ParseVector(shader_t *shader, const char **ptr, vec3_t v)
 	*/
 }
 
-qboolean Shader_ParseSkySides (char *shadername, char *texturename, texid_t *images)
+/*
+ftesurf (P181): a Source sky face is described by a .vmt, and we were never reading it.
+
+Shader_ParseSkySides below loads faces as IMAGES -- R_LoadHiResTexture, whose
+extension list (image.c) is dds/ktx/tga/png/jpg/pcx/vtf and cannot contain .vmt,
+because a .vmt is a material and not a picture.  For most skies that is fine, since
+the .vmt is a one-line wrapper naming a .vtf of the same name.  For two classes of
+sky it is not:
+
+  1. ALIASED FACES.  TF2's sky_dustbowl_01 has no rt/lf/bk/ft .vtf at all.  It has
+     six .vmt files, four of which name a single shared "sky_dustbowl_01side".  The
+     probe finds nothing, the face becomes r_blackimage, and because R_SetSky keeps
+     a sky if even ONE face loaded, you get half a sky rather than a clean failure.
+     Measured: 58 maps in the library, surf_utopia among them.
+
+  2. HALF-HEIGHT FACES.  Source side faces are commonly 2:1 (512x256) with
+     "$basetexturetransform" "center 0 0 scale 1 2 rotate 0 translate 0 0", which
+     maps the image into the TOP half of the square face and lets CLAMPT smear the
+     final row over the bottom.  Ignoring it stretches the sky to twice its
+     intended height.  This is NOT a TF2 quirk: 148 of TF2's 211 skybox materials
+     carry it, and so do 16 of CS:S's 138 loose ones -- and exactly those 16 have
+     2:1 textures, which is as close to proof of intent as this gets.  Note the
+     `up` face has the same line COMMENTED OUT, so the comment stripping in
+     Shader_SkyVMT_Value is load-bearing, not tidiness.
+
+So: read the .vmt if there is one, believe what it says about which image to load
+and how tall it is, and fall back to the old filename probing when there is not.
+Deliberately a small self-contained scraper rather than a call into the hl2 plugin:
+the engine must not depend on a plugin to draw a sky, and three keys do not justify
+a plugin interface.
+*/
+static char *Shader_SkyVMT_Value(const char *vmt, const char *key, char *out, size_t outsize)
+{	//one key out of a VMT's text, ignoring // comments and tolerating any quoting
+	const char *l = vmt;
+	size_t klen = strlen(key);
+	*out = 0;
+	while (*l)
+	{
+		const char *eol = l, *c;
+		while (*eol && *eol != '\n')
+			eol++;
+		//a // anywhere before the key means this line is commented out, which is
+		//exactly how Valve disables the transform on the up/dn faces
+		for (c = l; c < eol-1; c++)
+		{
+			if (c[0] == '/' && c[1] == '/')
+			{
+				eol = c;
+				break;
+			}
+		}
+		for (c = l; c < eol; c++)
+		{
+			//the key must END here as well as start here, or "$basetexture" also
+			//matches "$basetexturetransform" and a sky tries to load a texture
+			//called "center 0 0 scale 1 2 rotate 0 translate 0 0"
+			const char *k = c + (*c=='"'?1:0);
+			if ((*c=='$'||*c=='"') && *k=='$' && !Q_strncasecmp(k+1, key, klen) &&
+				!((k[1+klen]>='a'&&k[1+klen]<='z')||(k[1+klen]>='A'&&k[1+klen]<='Z')||
+				  (k[1+klen]>='0'&&k[1+klen]<='9')||k[1+klen]=='_'))
+			{
+				const char *v = k + 1 + klen;
+				size_t n = 0;
+				if (*v == '"')
+					v++;
+				while (*v==' '||*v=='\t')
+					v++;
+				if (*v == '"')
+					v++;
+				while (v < eol && *v != '"' && *v != '\r' && n < outsize-1)
+					out[n++] = *v++;
+				while (n && (out[n-1]==' '||out[n-1]=='\t'))
+					n--;
+				out[n] = 0;
+				if (n)
+					return out;
+			}
+		}
+		if (!*eol)
+			break;
+		l = eol;
+		while (*l && *l != '\n')
+			l++;
+		if (*l)
+			l++;
+	}
+	return NULL;
+}
+
+//"center 0 0 scale 1 2 rotate 0 translate 0 0" -> the T scale, or 1
+static float Shader_SkyVMT_TScale(const char *xform)
+{
+	const char *s = Q_strcasestr(xform, "scale");
+	float sx, sy;
+	if (!s)
+		return 1;
+	s += 5;
+	if (sscanf(s, " %f %f", &sx, &sy) != 2)
+		return 1;
+	if (sy < 0.01f || sy > 16)
+		return 1;	//nonsense, or an animation we do not model
+	return sy;
+}
+
+qboolean Shader_ParseSkySides (char *shadername, char *texturename, texid_t *images, float *tscale)
 {	//FIXME: use Image_LoadCubemapTextureData to load the faces
 	//if possible directly use a 7th/cubemap texture instead
 	//this requires fixing the sky code to not do the random transforms thing though.
@@ -656,6 +1211,11 @@ qboolean Shader_ParseSkySides (char *shadername, char *texturename, texid_t *ima
 	int i, ss, sp, pass;
 	char path[MAX_QPATH];
 	char hdrname[MAX_QPATH];		//nettest: <skyname>_hdr<side> compressed-HDR variant
+	char vmtval[MAX_QPATH], vmtx[128];
+	//ftesurf (P181): how each face was resolved, so `developer 1` can prove the
+	//material path did something rather than leaving it to be inferred from the
+	//absence of a warning.  'm' material, 'f' filename probe, 'X' nothing.
+	char howto[8] = "......";
 
 	static char	*skyname_suffix[][6] = {
 		{"rt", "bk", "lf", "ft", "up", "dn"},
@@ -675,18 +1235,24 @@ qboolean Shader_ParseSkySides (char *shadername, char *texturename, texid_t *ima
 		"materials/skybox/%s%s"	//nettest: explicit materials/ prefix (matches how Source .vpk paths are mounted)
 	};
 
+	char texname[MAX_QPATH];	//FTESurf Patch 1259: texturename is com_token, and the pump below may parse
+
 	if (*texturename == '$')
 	{
 		cvar_t *v;
-		v = Cvar_FindVar(texturename+1);
+		v = Shader_FindCvar(texturename+1);
 		if (v)
 			texturename = v->string;
 	}
 	if (!*texturename)
 		texturename = "-";
+	Q_strncpyz(texname, texturename, sizeof(texname));
+	texturename = texname;
 
 	for ( i = 0; i < 6; i++ )
 	{
+		if (i)
+			SCR_LoadingPump();	//Patch 1259: each face loads now (IF_LOADNOW), ~70 ms apiece for a Source sky
 		if ( texturename[0] == '-' )
 		{
 			images[i] = r_nulltex;
@@ -694,6 +1260,135 @@ qboolean Shader_ParseSkySides (char *shadername, char *texturename, texid_t *ima
 		}
 		else
 		{
+			/*
+			ftesurf (P181): ask the material before guessing at filenames.
+
+			Only three name shapes are tried, not the full 24-stem table below:
+			a sky material lives at materials/skybox/<name><side>.vmt in every
+			Source game, and probing a table designed for Quake's env/ layout for
+			a file that cannot be there is cost with no coverage.  Both suffix
+			sets are tried because a name may already carry an underscore style.
+			*/
+			static const char *vmtprefix[] = {"materials/skybox/%s%s.vmt", "materials/%s%s.vmt", "%s%s.vmt"};
+			char *vmt = NULL;
+			tscale[i] = 1;
+			images[i] = r_nulltex;
+			for (sp = 0; sp < (int)(sizeof(vmtprefix)/sizeof(vmtprefix[0])) && !vmt; sp++)
+			{
+				for (ss = 0; ss < (int)(sizeof(skyname_suffix)/sizeof(skyname_suffix[0])); ss++)
+				{
+					Q_snprintfz(path, sizeof(path), vmtprefix[sp], texturename, skyname_suffix[ss][i]);
+					vmt = FS_LoadMallocFile(path, NULL);
+					if (vmt)
+						break;
+				}
+			}
+			if (vmt)
+			{
+				char *v;
+				char vmtbase[MAX_QPATH];
+				char *vb;
+				qboolean ishdrkey = true;
+				v = Shader_SkyVMT_Value(vmt, "hdrcompressedTexture", vmtval, sizeof(vmtval));
+				if (!v)
+					v = Shader_SkyVMT_Value(vmt, "hdrbasetexture", vmtval, sizeof(vmtval));
+				//read $basetexture unconditionally now: it is both the LDR fallback
+				//and the cross-check below.
+				vb = Shader_SkyVMT_Value(vmt, "basetexture", vmtbase, sizeof(vmtbase));
+				if (!v)
+				{
+					ishdrkey = false;
+					v = vb;	//may be NULL, which the `if (v && *v)` below already handles
+				}
+				/*
+				FTESurf Patch 211: a face whose HDR key names ANOTHER FACE.
+
+				Momentum ships materials/skybox/sky_cape_hillup.vmt as
+
+				    $hdrcompressedtexture "skybox/sky_cape_hilllf"   <- the LEFT face
+				    $basetexture          "skybox/sky_cape_hillup"   <- correct
+
+				Every other face of that sky names itself in both keys; only `up` is
+				wrong, and it is wrong only in the HDR key. Source never notices,
+				because $hdrcompressedtexture is read only on its compressed-HDR
+				path; in LDR it uses $basetexture and the sky is right. We prefer
+				the HDR keys (P181, for the range), so we faithfully put a SIDE
+				texture on the TOP -- which is exactly how it was reported.
+
+				The rule, and it is general rather than a special case for one file:
+				if the HDR key names a texture ending in a DIFFERENT face's suffix
+				than the one we are loading, while $basetexture ends in the RIGHT
+				one, the material is contradicting itself and $basetexture is the
+				key that names this face. Believe that one.
+
+				This deliberately does NOT fire on aliased faces (TF2's
+				sky_dustbowl_01, whose four side VMTs both-keys-name one shared
+				"...side" texture): there the two keys AGREE, so there is nothing
+				to contradict, and the suffix test never runs.
+				*/
+				if (v && vb && ishdrkey && Q_strcasecmp(v, vb))
+				{
+					int hs, bs;
+					qboolean hdrwrong = false, basright = false;
+					for (ss = 0; ss < (int)(sizeof(skyname_suffix)/sizeof(skyname_suffix[0])); ss++)
+					{
+						for (hs = 0; hs < 6; hs++)
+						{
+							size_t sl = strlen(skyname_suffix[ss][hs]);
+							size_t vl = strlen(v);
+							if (vl >= sl && !Q_strcasecmp(v+vl-sl, skyname_suffix[ss][hs]) && hs != i)
+								hdrwrong = true;
+						}
+						for (bs = 0; bs < 6; bs++)
+						{
+							size_t sl = strlen(skyname_suffix[ss][bs]);
+							size_t bl = strlen(vb);
+							if (bl >= sl && !Q_strcasecmp(vb+bl-sl, skyname_suffix[ss][bs]) && bs == i)
+								basright = true;
+						}
+					}
+					if (hdrwrong && basright)
+					{
+						Con_DPrintf("Sky \"%s\": the %s face's hdr key names \"%s\" -- another face. Using $basetexture \"%s\".\n",
+									texturename, skyname_suffix[0][i], v, vb);
+						v = vb;
+						ishdrkey = false;
+					}
+				}
+				if (Shader_SkyVMT_Value(vmt, "basetexturetransform", vmtx, sizeof(vmtx)))
+					tscale[i] = Shader_SkyVMT_TScale(vmtx);
+				if (v && *v)
+				{
+					char stem[MAX_QPATH];
+					char *e;
+					for (e = v; *e; e++)
+						if (*e == '\\')
+							*e = '/';
+					//the value names a material-relative texture, and
+					//R_LoadHiResTexture appends the extension itself
+					if (!Q_strncasecmp(v, "materials/", 10))
+						Q_strncpyz(stem, v, sizeof(stem));
+					else
+						Q_snprintfz(stem, sizeof(stem), "materials/%s", v);
+					e = stem + strlen(stem);
+					if (e-stem > 4 && !Q_strcasecmp(e-4, ".vtf"))
+						e[-4] = 0;
+					images[i] = R_LoadHiResTexture(stem, NULL,
+						(ishdrkey?IF_HDRDECOMPRESS:IF_NOALPHA)|IF_CLAMP|IF_LOADNOW);
+					if (images[i]->width)
+						Q_strncpyz(path, stem, sizeof(path));	//so a later failure names something useful
+				}
+				BZ_Free(vmt);
+			}
+			//r_nulltex is literally NULL (client/render.h), so this must be
+			//guarded -- images[i] is only dereferenceable once something has
+			//actually loaded into it.
+			if (images[i] && images[i]->width)
+			{
+				howto[i] = 'm';
+				continue;	//the material answered; no need to guess
+			}
+
 			//nettest: HL2 ships a compressed-HDR sky face named "<skyname>_hdr<side>"
 			// (e.g. sky_day01_01_hdrrt) ALONGSIDE the LDR "<skyname><side>". The 8-bit
 			// LDR face bands; the _hdr face is RGBS-in-BGRA8 (or RGBA16F) and is smooth.
@@ -728,12 +1423,43 @@ qboolean Shader_ParseSkySides (char *shadername, char *texturename, texid_t *ima
 				if (images[i]->width)
 					break;
 			}
+			howto[i] = images[i]->width?'f':'X';
 			if (!images[i]->width)
 			{
-				Con_DPrintf("Sky \"%s\" missing texture: %s\n", shadername, path);
+				//ftesurf (P181): name the SKY and the FACE.  This used to print
+				//only the last candidate tried, which is the least informative
+				//of the 24 and is why a broken sky went undiagnosed for so long.
+				Con_DPrintf("Sky \"%s\" (%s): no image for the %s face, tried up to \"%s\"\n",
+					shadername, texturename, skyname_suffix[0][i], path);
 				images[i] = r_blackimage;
 				allokay = false;
 			}
+		}
+	}
+	/*
+	ftesurf (P181): say something only when the sky needed handling.
+
+	A plain six-VTF sky with no texture transform is the common case and is not
+	worth a line on every map.  What IS worth saying is that a face is missing
+	(the sky will have a black side and nobody will know why) or that a
+	half-height face was corrected -- because if that correction is ever wrong,
+	this line is the only place it is written down.
+	*/
+	if (*texturename && *texturename != '-')
+	{
+		qboolean notable = false;
+		for (i = 0; i < 6; i++)
+			if (howto[i] == 'X' || tscale[i] != 1)
+				notable = true;
+		//...but only once per sky.  A map load registers the sky shader three
+		//times (server, client, and the shader reload pass), and three identical
+		//lines is how a useful message turns into noise people learn to skip.
+		static char saidfor[MAX_QPATH];
+		if (notable && strcmp(saidfor, texturename))
+		{
+			Q_strncpyz(saidfor, texturename, sizeof(saidfor));
+			Con_Printf("sky \"%s\": rt,bk,lf,ft,up,dn = %s (m=material, f=filename, X=MISSING), t-scale %.2g %.2g %.2g %.2g %.2g %.2g\n",
+				texturename, howto, tscale[0],tscale[1],tscale[2],tscale[3],tscale[4],tscale[5]);
 		}
 	}
 	return allokay;
@@ -1119,7 +1845,7 @@ static void Shader_SkyParms(parsestate_t *ps, const char **ptr)
 	shader->skydome = skydome;
 
 	boxname = Shader_ParseString(ptr);
-	Shader_ParseSkySides(shader->name, boxname, skydome->farbox_textures);
+	Shader_ParseSkySides(shader->name, boxname, skydome->farbox_textures, skydome->farbox_tscale);
 
 	/*skyheight =*/ Shader_ParseFloat(shader, ptr, 512);
 
@@ -1197,6 +1923,44 @@ static void Shader_SurfaceParm (parsestate_t *ps, const char **ptr)
 		shader->flags |= SHADER_HASPALETTED;
 	else if (!Q_stricmp(token, "hastop") || !Q_stricmp(token, "hasbottom") || !Q_stricmp(token, "hastopbottom"))
 		shader->flags |= SHADER_HASTOPBOTTOM;
+
+	/*
+	FTESurf Patch 150: q3map2 COMPILE-TIME surfaceparms, recognised and ignored.
+
+	These are instructions to the map compiler -- how to light, clip and cull a
+	brush while building the bsp -- and carry no runtime meaning at all, so a
+	renderer reading a finished bsp has nothing to do with them.  Warning about
+	them is warning that a shader was written for a compiler we are not.
+
+	The hl2 plugin WRITES two of these itself (mat_vmt.c emits `surfaceparm
+	trans` and `surfaceparm alphashadow` into every generated Water shader), so
+	on a Source map the engine was warning about its own generated text -- twice
+	per map load, once per shader reload.  Silencing them here rather than at
+	that one caller also covers every Q3 shader quakers loads, which is where
+	the rest of this family comes from.
+	*/
+	else if (!Q_stricmp(token, "trans")			/* q3map2: the surface is see-through, light through it */
+		|| !Q_stricmp(token, "alphashadow")		/* q3map2: cast shadows from the alpha channel */
+		|| !Q_stricmp(token, "lightfilter")		/* q3map2: tint light passing through */
+		|| !Q_stricmp(token, "nolightmap")		/* compile-time; runtime uses the shader's own passes */
+		|| !Q_stricmp(token, "pointlight")
+		|| !Q_stricmp(token, "detail")			/* vis hint */
+		|| !Q_stricmp(token, "structural")		/* vis hint */
+		|| !Q_stricmp(token, "areaportal")
+		|| !Q_stricmp(token, "clusterportal")
+		|| !Q_stricmp(token, "donotenter")		/* bot navigation */
+		|| !Q_stricmp(token, "botclip")
+		|| !Q_stricmp(token, "nonsolid")		/* collision, decided at compile time */
+		|| !Q_stricmp(token, "playerclip")
+		|| !Q_stricmp(token, "monsterclip")
+		|| !Q_stricmp(token, "origin")
+		|| !Q_stricmp(token, "trigger")
+		|| !Q_stricmp(token, "nodrop")
+		|| !Q_stricmp(token, "antiportal")
+		|| !Q_stricmp(token, "skip")
+		|| !Q_stricmp(token, "hint"))
+		;
+
 	else
 		Con_DLPrintf(2, "Shader %s, Unknown surface parm \"%s\"\n", ps->s->name, token);	//note that there are game-specific names used to override mod surfaceflags+contents
 }
@@ -1308,10 +2072,64 @@ static void Shader_PolygonOffset (parsestate_t *ps, const char **ptr)
 	shader->flags |= SHADER_POLYGONOFFSET;	//some backends might be lazy and only allow simple values.
 }
 
+//FTESurf Patch 1251: `depthpush N` moves the surface N depth-buffer steps away from the eye (negative:
+//toward it), with no slope term (polygonoffset's -0.05 factor pulls hard at grazing angles). The hl2
+//plugin pulls opaque WindowImposter fake skies by 2 so the shell mappers put behind them never wins.
+static void Shader_DepthPush (parsestate_t *ps, const char **ptr)
+{
+	ps->s->depthpush = Shader_ParseFloat(ps->s, ptr, 0);
+}
+
+//FTESurf Patch 1721: `decalsize W H`, world units; a static decal asking PDC_SOURCESIZE takes it (cl_ents.c)
+static void Shader_DecalSize (parsestate_t *ps, const char **ptr)
+{
+	ps->s->decalsize[0] = Shader_ParseFloat(ps->s, ptr, 0);
+	ps->s->decalsize[1] = Shader_ParseFloat(ps->s, ptr, 0);
+}
+
 static void Shader_EntityMergable (parsestate_t *ps, const char **ptr)
 {
 	shader_t *shader = ps->s;
 	shader->flags |= SHADER_ENTITY_MERGABLE;
+}
+
+//FTESurf Patch 780: draw the surface's triangles as lines; see BE_SubmitMeshChain.
+static void Shader_Wireframe (parsestate_t *ps, const char **ptr)
+{
+	ps->s->wireframe = true;
+}
+
+//FTESurf Patch 1729: Source's water LOD distances (vmt/water #CHEAPLOD); see GLBE_WaterLodCheap.
+static void Shader_WaterLod (parsestate_t *ps, const char **ptr)
+{
+	char *t = Shader_ParseString(ptr);
+	float start, end;
+	if (!Q_strcasecmp(t, "map"))
+	{
+		ps->s->waterlodend = -1;
+		return;
+	}
+	start = atof(t);
+	end = Shader_ParseFloat(ps->s, ptr, 0);
+	ps->s->waterlodend = (end > start) ? end : start;
+	if (!(ps->s->waterlodend > 0))
+		ps->s->waterlodend = 0;
+}
+
+//FTESurf Patch 868: Source water without $reflectentities -- its reflection draws only the world.
+static void Shader_ReflectNoEntities (parsestate_t *ps, const char **ptr)
+{
+	ps->s->reflectnoents = true;
+}
+
+static void Shader_MaterialNoFog (parsestate_t *ps, const char **ptr)
+{
+	ps->s->materialnofog = true;
+}
+
+static void Shader_NoNameGuess (parsestate_t *ps, const char **ptr)
+{	//FTESurf Patch 1779
+	ps->s->nonameguess = true;
 }
 
 #if defined(GLQUAKE) || defined(D3DQUAKE)
@@ -1341,8 +2159,12 @@ static qboolean Shader_ParseProgramCvar(char *script, char **cvarnames, int *cva
 			script++;
 
 		out = body;
-		while (out < com_token+countof(body)-1 && *script != '\n' && !(script[0] == '/' && script[1] == '/')) 
+		//FTESurf Patch 1019: bounded by body (was com_token, an unrelated global: on a stack above it the loop
+		//copied nothing), stopped at a CR too, and trailing blanks before a // comment dropped ("0\r", "512 ").
+		while (out < body+countof(body)-1 && *script != '\n' && *script != '\r' && !(script[0] == '/' && script[1] == '/'))
 			*out++ = *script++;
+		while (out > body && (out[-1] == ' ' || out[-1] == '\t'))
+			out--;
 		*out++ = 0;
 		ref = Cvar_Get(cvarnames[0], body, 0, "GLSL Variables");
 	}
@@ -1491,7 +2313,9 @@ static struct
 	{"FOG", PERMUTATION_FOG},
 	{"FRAMEBLEND", PERMUTATION_FRAMEBLEND},
 	{"LIGHTSTYLED", PERMUTATION_LIGHTSTYLES},
-	{"VC", PERMUTATION_VC}	//nettest: baked static-prop per-vertex colour multiplier
+	{"VC", PERMUTATION_VC},	//nettest: baked static-prop per-vertex colour multiplier
+	{"INSTANCED", PERMUTATION_INSTANCED},	//FTESurf Patch 831
+	{"FAKESHADOWS", PERMUTATION_FAKESHADOWS}
 };
 #define MAXMODIFIERS 64
 
@@ -1508,14 +2332,16 @@ void VARGS Q_strlcatfz (char *dest, size_t *offset, size_t size, const char *fmt
 	va_end (argptr);
 	*offset += strlen(dest);
 }
-struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p)
+static struct programpermu_s *Shader_BeginPermutation(program_t *prog, unsigned int p, const char *raylib, qboolean temporal)
 {
 	const char *permutationdefines[3];
+	char *fragment = prog->shadertext;
+	int version = prog->shaderver;
+	qboolean created;
 	struct programpermu_s *pp;
 	size_t n, pn = 0;
 	char defines[8192];
 	size_t offset;
-	qboolean fail = false;
 
 	extern cvar_t r_glsl_pbr, gl_specular, gl_specular_power;
 	extern cvar_t r_shadows_throwfade;	//nettest: contact-shadow gap fade, injected alongside FAKESHADOWS
@@ -1526,8 +2352,6 @@ struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p)
 	extern cvar_t r_shadows_propshadows_max;	//nettest Phase-1: how many perspective prop cells the atlas carries
 	extern cvar_t r_shadows_propshadows_worldmask;	//Patch 120: halves the live cell budget -- must be mirrored below
 
-	if (~prog->supportedpermutations & p)
-		return NULL;	//o.O
 	pp = Z_Malloc(sizeof(*pp));
 	pp->permutation = p;
 	*defines = 0;
@@ -1539,15 +2363,14 @@ struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p)
 	if (r_glsl_pbr.ival)
 		Q_strlcatfz(defines, &offset, sizeof(defines), "#define PBR\n");
 #ifdef RTLIGHTS
-	if (r_fakeshadows)
+	if (p & PERMUTATION_FAKESHADOWS)
 	{
-		Q_strlcatfz(defines, &offset, sizeof(defines), "#define FAKESHADOWS\n%s",
+		Q_strlcatfz(defines, &offset, sizeof(defines), "%s",
 #ifdef GLQUAKE
 				gl_config.arb_shadow?"#define USE_ARB_SHADOW\n":
 #endif
 				"");
-		//nettest: contact-shadow gap fade constant (sys/pcf.h reads it) driven by the live
-		//cvar value; changes take effect on the next shader flush (vid_reload / r_shadows toggle).
+		// Contact-shadow gap fade used by sys/pcf.h; its cvar invalidates this constant.
 		Q_strlcatfz(defines, &offset, sizeof(defines), "#define r_shadows_throwfade %f\n", r_shadows_throwfade.value);
 		//nettest: world-space env_sun direction (toward the sun) for the model N-dot-L "sun shade"
 		//in defaultskin.glsl.  r_sun_dir is CVAR_SHADERSYSTEM so its per-map change flushes shaders
@@ -1617,22 +2440,83 @@ struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p)
 				Q_strlcatfz(defines, &offset, sizeof(defines), "#define RELIEFMAPPING\n");
 		}
 
-		if (r_deluxemapping)	//fixme: should be per-model really
+		//nettest: a shader may only take the DELUXE path if the LOADED WORLD actually HAS
+		//deluxemaps.  This is the "should be per-model really" FIXME that stood here, and it
+		//was not cosmetic.
+		//
+		//r_deluxemapping is a RENDERER CAPABILITY flag (gl_draw.c:546, straight off the cvar at
+		//renderer init), so this define was injected into every shader whose texture merely
+		//happened to carry a normalmap - map contents never entered into it.  On a map with no
+		//deluxemap lump, defaultwall.glsl:456-467 then ran
+		//        lightmaps *= 2.0 / max(0.25, deluxe.z);
+		//        lightmaps *= dot(norm, deluxe);
+		//against whatever placeholder got bound to s_deluxemap (gl_backend.c:1365 hands out
+		//missing_texture_normal when the page has no deluxe).  dot() is free to come out zero or
+		//NEGATIVE there, and a negative lightmap clamps to pure black - so a surface with a
+		//correct texture, a correctly allocated lightmap page and correct lightmap texels still
+		//rendered PURE BLACK, and only the additive rtlight pass (which has no such term) could
+		//ever put colour on it.  That is why a flashlight was the only thing that lit these
+		//surfaces, and why it appeared to depend on angle.
+		//
+		//Half-Life BSPs never carry deluxemaps at all, so on GoldSrc content this hit every world
+		//texture that had a normalmap - which in practice meant the masked '{' ones.  Diagnosed on
+		//th_ep1_01's func_door_rotating and pizza_ya_san1's {stripeh by probing the two factors
+		//separately: the raw lightmap texel and e_lmscale were both bright, while their product
+		//came out black, which only this multiply can do.
+		//
+		//Deliberately only the DEFINE is gated, not the `!!samps =DELUXE deluxemap` declaration at
+		//Com_PermuOrFloatArgument (:1688).  Suppressing the sampler too would change numsamplers,
+		//hence the synthesised pass list and every texture binding index after it; leaving it
+		//declared but unused costs one ignored uniform and keeps the pass layout byte-identical.
+		//No world for 2D/menu//loading shaders, which want no deluxe modulation either; during a renderer
+		//restart the answer is the world's from before the restart (V_WorldFreed).
+		if (r_deluxemapping && V_WorldHasDeluxe())	//Patch 883: not cl.worldmodel, which a restart leaves dangling
 			Q_strlcatfz(defines, &offset, sizeof(defines), "#define DELUXE\n");
+	}
+	if (raylib)
+	{
+		// Reuse the postprocess program's traversal and atlas decoder, not its
+		// sampler layout. Keep the ordinary material (including its GLSL version)
+		// intact for captures, RT off, or a driver that can't link this variant.
+		size_t len = strlen(raylib) + strlen(prog->shadertext) + 2;
+		fragment = BZ_Malloc(len);
+		Q_snprintfz(fragment, len, "%s\n%s", raylib, prog->shadertext);
+		Q_strlcatfz(defines, &offset, sizeof(defines), "#define FTE_MATERIAL_RAYS\n");
+		if (temporal)
+		{
+			Q_strlcatfz(defines, &offset, sizeof(defines), "#define FTE_TEMPORAL_RAYS\n");
+			if (!strncmp(prog->name, "vmt/water", 9))
+				Q_strlcatfz(defines, &offset, sizeof(defines), "#define FTE_WATER_RAYS\n");
+		}
+		version = max(version, temporal ? 430 : 130);
 	}
 	permutationdefines[pn++] = defines;
 	permutationdefines[pn++] = prog->preshade;
 	permutationdefines[pn++] = NULL;
 
-	if (!sh_config.pCreateProgram(prog, pp, prog->shaderver, permutationdefines, prog->shadertext, prog->tess?prog->shadertext:NULL, prog->tess?prog->shadertext:NULL, prog->geom?prog->shadertext:NULL, prog->shadertext, prog->warned, NULL))
-		prog->warned = fail = true;
+	created = sh_config.pCreateProgram(prog, pp, version, permutationdefines, prog->shadertext, prog->tess?prog->shadertext:NULL, prog->tess?prog->shadertext:NULL, prog->geom?prog->shadertext:NULL, fragment, prog->warned, NULL);
+	if (raylib)
+		BZ_Free(fragment);
+	if (!created)
+	{
+		prog->warned = true;
+		Z_Free(pp);
+		return NULL;
+	}
+	return pp;
+}
 
-	//extra loop to validate the programs actually linked properly.
-	//delaying it like this gives certain threaded drivers a chance to compile them all while we're messing around with other junk
-	if (!fail && sh_config.pValidateProgram && !sh_config.pValidateProgram(prog, pp, prog->warned, NULL))
-		prog->warned = fail = true;
-
-	if (!fail && sh_config.pProgAutoFields)
+static struct programpermu_s *Shader_FinishPermutation(program_t *prog, struct programpermu_s *pp)
+{
+	if (!pp)
+		return NULL;
+	if (sh_config.pValidateProgram && !sh_config.pValidateProgram(prog, pp, prog->warned, NULL))
+	{
+		prog->warned = true;
+		Z_Free(pp);
+		return NULL;
+	}
+	if (sh_config.pProgAutoFields)
 	{
 		char *cvarnames[64+1];
 		int cvartypes[64];
@@ -1649,13 +2533,55 @@ struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p)
 		cvarnames[i] = NULL; //no more
 		sh_config.pProgAutoFields(prog, pp, cvarnames, cvartypes);
 	}
-	if (fail)
-	{
-		Z_Free(pp);
-		return NULL;
-	}
 	return pp;
 }
+
+struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p)
+{
+	double start = (mapready.observing && !mapready.warming) ? Sys_DoubleTime() : 0;
+	struct programpermu_s *pp;
+	if (~prog->supportedpermutations & p)
+		return NULL;
+	pp = Shader_FinishPermutation(prog, Shader_BeginPermutation(prog, p, NULL, false));
+	MapReady_Compiled(prog, p, start, !pp);
+	return pp;
+}
+
+#include "gl_late_programs.h"
+
+#ifdef GLQUAKE
+struct programpermu_s *Shader_RayPermutation(program_t *prog, struct programpermu_s *base, const char *library, qboolean temporal)
+{
+	if (temporal)
+	{
+		if (!base->raytemporal)
+		{
+			base->raytemporal = Shader_FinishPermutation(prog, Shader_BeginPermutation(prog, base->permutation, library, true));
+			if (!base->raytemporal)
+			{
+				base->raytemporal = base;
+				Con_Printf(CON_WARNING "r_raytrace: using full rays for %s\n", prog->name);
+			}
+			else
+				Con_DPrintf("r_raytrace: temporal material %s (%x)\n", prog->name, base->permutation);
+		}
+		if (base->raytemporal != base)
+			return base->raytemporal;
+	}
+	if (!base->rayvariant)
+	{
+		base->rayvariant = Shader_FinishPermutation(prog, Shader_BeginPermutation(prog, base->permutation, library, false));
+		if (!base->rayvariant)
+		{
+			base->rayvariant = base;
+			Con_Printf(CON_WARNING "r_raytrace: keeping normal material for %s\n", prog->name);
+		}
+		else
+			Con_DPrintf("r_raytrace: material %s (%x)\n", prog->name, base->permutation);
+	}
+	return base->rayvariant;
+}
+#endif
 
 qboolean Shader_PermutationEnabled(unsigned int bit)
 {
@@ -1663,28 +2589,23 @@ qboolean Shader_PermutationEnabled(unsigned int bit)
 		return gl_load24bit.ival;
 	if (bit == PERMUTATION_BUMPMAP)
 		return r_loadbumpmapping;
+	if (bit == PERMUTATION_FAKESHADOWS)
+	{
+#ifdef RTLIGHTS
+		return Sh_CanFakeShadows();
+#else
+		return false;
+#endif
+	}
 	return true;
 }
 qboolean Com_PermuOrFloatArgument(const char *shadername, char *arg, size_t arglen, float def)
 {
 	extern cvar_t gl_specular;
-	extern cvar_t r_shadows;	//nettest: see FAKESHADOWS below
 	size_t p;
 	//load-time-only permutations...
 	if (arglen == 8 && !strncmp("SPECULAR", arg, arglen) && gl_specular.value)
 		return true;
-#ifdef RTLIGHTS
-	//nettest: also accept the CVAR intent, not just the live global.  r_fakeshadows only flips true
-	//once the shadow-settings check runs in a rendered 3D frame (gl_shadow.c), so a cold start
-	//straight into a map (+map / cl_launchintogame) parses every world program's "!!samps
-	//=FAKESHADOWS shadowmap" while the global is still false -> no s_shadowmap uniform -> when the
-	//FAKESHADOWS define later reaches the permutation (injection or !!permu force-define) the GLSL
-	//dies with C1503 "undefined variable s_shadowmap" (seen on the hl2 plugin's vmt/lightmapped).
-	//Declaring the sampler whenever fake shadows COULD enable is free: nothing binds it and all
-	//usage stays behind #ifdef FAKESHADOWS.
-	if (arglen == 11 && !strncmp("FAKESHADOWS", arg, arglen) && (r_fakeshadows || r_shadows.ival == 2))
-		return true;
-#endif
 	if ((arglen==5||arglen==6) && !strncmp("DELUXE", arg, arglen) && r_deluxemapping && Shader_PermutationEnabled(PERMUTATION_BUMPMAP))
 		return true;
 	if (arglen == 13 && !strncmp("OFFSETMAPPING", arg, arglen) && r_glsl_offsetmapping.ival)
@@ -1942,7 +2863,7 @@ static qboolean Shader_LoadPermutations(char *name, program_t *prog, char *scrip
 				else
 					strcpy(valuebuf, "0");
 				var = Cvar_Get(namebuf, valuebuf, CVAR_SHADERSYSTEM, "GLSL Variables");
-				if (var)
+				if (var && !(var->flags & CVAR_NOUNSAFEEXPAND))
 				{
 					var->flags |= CVAR_SHADERSYSTEM;
 					if (srgb)
@@ -2103,7 +3024,6 @@ static qboolean Shader_LoadPermutations(char *name, program_t *prog, char *scrip
 				if (strncmp("DELUX", script, end - script))
 				if (strncmp("OFFSETMAPPING", script, end - script))
 				if (strncmp("RELIEFMAPPING", script, end - script))
-				if (strncmp("FAKESHADOWS", script, end - script))
 				if (strncmp("NOFOG", script, end - script))			//nettest: the VMT programs declare NOFOG/AMBIENTCUBE as compile-time #defines (via #define injection), not bitmask permutations — recognise + skip like TESS/SPECULAR above
 				if (strncmp("AMBIENTCUBE", script, end - script))
 					Con_DLPrintf(2, "Unknown pemutation in glsl program %s\n", name);	//nettest: demote to developer 2 — this is about the bitmask permu table, not actual rendering, so it's spammy-but-benign
@@ -2153,12 +3073,34 @@ static qboolean Shader_LoadPermutations(char *name, program_t *prog, char *scrip
 			script++;
 	}
 	prog->shadertext = Z_StrDup(script);
+	prog->raymaterial = qrtype == QR_OPENGL && !strncmp(name, "vmt/", 4) && strstr(script, "FTE_MATERIAL_RAYS");
 
 	if (qrenderer == qrtype && ver < 150)
 		prog->tess = cantess = false;	//GL_ARB_tessellation_shader requires glsl 150(gl3.2) (or glessl 3.1). nvidia complains about layouts if you try anyway
 
+	/*
+	FTESurf Patch 266: this ORed the permutation's BIT INDEX into a MASK.
+
+	`nopermutation` is a bitmask -- the line directly below it uses
+	PERMUTATION_SKELETAL, the (1u<<BIT) form, and is the proof of intent.
+	PERMUTATION_BIT_FOG is the enum member, which with SKELETALMODELS defined
+	sits at index 5 (shader.h: BUMPMAP, FULLBRIGHT, UPPERLOWER, REFLECTCUBEMASK,
+	SKELETAL, FOG).  So `|= 5` set bits 0 and 2 -- PERMUTATION_BUMPMAP and
+	PERMUTATION_UPPERLOWER -- and never once touched PERMUTATION_FOG, which is 32.
+
+	`r_fog_permutation 0` therefore did not disable fog permutations at all.  It
+	stripped normal mapping and upper/lower skins from every program built while
+	it was 0, silently, and the cvar carries CVAR_SHADERSYSTEM so that rebuild
+	happens the moment you set it.
+
+	This matters beyond the bug: r_fog_permutation 0 is the control anyone
+	reaches for to ask "is this surface missing fog because of the permutation
+	path", and it has been answering a different question.  Any earlier
+	measurement in this file's patch record that used it was measuring BUMP and
+	UPPERLOWER coming off, not fog.
+	*/
 	if (!r_fog_permutation.ival)
-		nopermutation |= PERMUTATION_BIT_FOG;
+		nopermutation |= PERMUTATION_FOG;
 	if (!sh_config.max_gpu_bones)
 		nopermutation |= PERMUTATION_SKELETAL;
 
@@ -2169,6 +3111,9 @@ static qboolean Shader_LoadPermutations(char *name, program_t *prog, char *scrip
 	if (prog->defaulttextures & ((1u<<S_DELUXEMAP1) | (1u<<S_DELUXEMAP2) | (1u<<S_DELUXEMAP3)))
 		prog->defaulttextures |=((1u<<S_DELUXEMAP1) | (1u<<S_DELUXEMAP2) | (1u<<S_DELUXEMAP3));
 #endif
+
+	if (qrtype == QR_OPENGL && strstr(name, "=MP_"))
+		Q_strlcatfz(prescript, &offset, sizeof(prescript), "%s", SHAREDTINTS_DEFINES);	//P2760
 
 	for (end = *name?strchr(name+1, '#'):NULL; end && *end; )
 	{
@@ -2273,10 +3218,22 @@ static sgeneric_t *sgenerics;
 static struct sbuiltin_s sbuiltins[] =
 {
 #include "r_bishaders.h"
+#ifdef VKQUAKE
+#include "r_vmtvulkan.h"
+#endif
 	{QR_NONE}
 };
+static qboolean Shader_HasBuiltin(int qrtype, const char *name)
+{
+	const struct sbuiltin_s *progs;
+	for (progs = sbuiltins; *progs->name; progs++)
+		if (progs->qrtype == qrtype && !strcmp(progs->name, name))
+			return true;
+	return false;
+}
 void Shader_UnloadProg(program_t *prog)
 {
+	Shader_LateDrop(prog);	//FTESurf Patch 2821
 	if (sh_config.pDeleteProg)
 		sh_config.pDeleteProg(prog);
 
@@ -2287,9 +3244,12 @@ void Shader_UnloadProg(program_t *prog)
 
 	Z_Free(prog);
 }
+unsigned int shader_genericepoch = 1;	//FTESurf Patch 2940
 static void Shader_FlushGenerics(void)
 {
 	sgeneric_t *g;
+	if (!++shader_genericepoch)
+		shader_genericepoch = 1;
 	while (sgenerics)
 	{
 		g = sgenerics;
@@ -2313,6 +3273,8 @@ static void Shader_LoadGeneric(sgeneric_t *g, int qrtype)
 	char *h;
 
 	g->failed = true;
+	g->prog.stockglsldepth = false;
+	g->prog.stockvkprogram = false;
 
 	TRACE(("Loading program %s...\n", g->name));
 
@@ -2321,6 +3283,11 @@ static void Shader_LoadGeneric(sgeneric_t *g, int qrtype)
 	h = strchr(basicname+1, '#');
 	if (h)
 		*h = '\0';
+
+	//Vulkan's rtlight always binds a depth-compare shadow map. Light programs without #PCF (surface overrides
+	//such as rtlight#NOBUMP or rtlight#MASK) use its variant without that binding.
+	if (qrtype == QR_VULKAN && !strcmp(basicname, "rtlight") && !Com_FloatArgument(g->name, "PCF", 3, 0))
+		Q_strncpyz(basicname, "rtlight_unshadowed", sizeof(basicname));
 
 	if (strchr(basicname, '/') || strchr(basicname, '.'))
 	{	//explicit path
@@ -2402,6 +3369,8 @@ static void Shader_LoadGeneric(sgeneric_t *g, int qrtype)
 
 					if (g->failed)
 						continue;
+					g->prog.stockglsldepth = progs == sbuiltins && qrtype == QR_OPENGL && !strcmp(g->name, "depthonly");
+					g->prog.stockvkprogram = progs == sbuiltins && qrtype == QR_VULKAN;
 
 					return;
 				}
@@ -2445,6 +3414,23 @@ program_t *Shader_FindGeneric(char *name, int qrtype)
 	g->prog.refs++;
 	return &g->prog;
 }
+// A program the renderer cannot load is dropped silently (Shader_FindGeneric returns NULL); list them.
+void Shader_ProgramList_f(void)
+{
+	sgeneric_t *g;
+	qboolean all = !Q_strcasecmp(Cmd_Argv(1), "all");
+	int loaded = 0, failed = 0;
+	for (g = sgenerics; g; g = g->next)
+	{
+		if (g->failed)
+			failed++;
+		else
+			loaded++;
+		if (all || g->failed)
+			Con_Printf("%s %s\n", g->failed ? "unavailable" : "loaded     ", g->name);
+	}
+	Con_Printf("programs: %i loaded, %i unavailable on this renderer\n", loaded, failed);
+}
 static void Shader_ReloadGenerics(void)
 {
 	sgeneric_t *g;
@@ -2467,6 +3453,11 @@ void Shader_WriteOutGenerics_f(void)
 {
 	int i;
 	char *name;
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
 	for (i = 0; *sbuiltins[i].name; i++)
 	{
 		name = NULL;
@@ -2547,6 +3538,17 @@ struct shader_field_names_s shader_unif_names[] =
 	{"m_invviewprojection",		SP_M_INVVIEWPROJECTION},//inverted vp matrix
 	{"m_invmodelviewprojection",SP_M_INVMODELVIEWPROJECTION},//inverted mvp matrix.
 	{"m_invmodelview",			SP_M_INVMODELVIEW},//inverted mv matrix.
+	{"m_capturefix",			SP_M_CAPTUREFIX},//FTESurf Patch 1245: clip space to a reused capture's
+	{"m_capturefixrefl",		SP_M_CAPTUREFIXREFL},//FTESurf Patch 1474: the reflection's
+	{"m_captureshift",		SP_M_CAPTURESHIFT},//FTESurf Patch 1475
+	{"m_captureshiftrefl",		SP_M_CAPTURESHIFTREFL},
+	{"m_capturedepthrefl",		SP_M_CAPTUREDEPTHREFL},
+	{"m_taareproj",			SP_M_TAAREPROJ},	//FTESurf Patch 2183
+	{"e_taaparams",			SP_E_TAAPARAMS},
+	{"m_taareprojfar",		SP_M_TAAREPROJFAR},
+	{"m_speedblur",			SP_M_SPEEDBLUR},	//FTESurf Patch 2276
+	{"e_speedblur",			SP_E_SPEEDBLUR},
+	{"e_latewarp",			SP_E_LATEWARP},	//FTESurf Patch 2278
 /**///m_modelinv
 
 	/*viewer properties*/
@@ -2572,13 +3574,14 @@ struct shader_field_names_s shader_unif_names[] =
 	//ON PURPOSE.  GLSlang_ProgAutoFields binds by a literal glGetUniformLocation call per row -- there is no
 	//glGetActiveUniform enumeration and no name normalisation -- and drivers disagree about which spelling
 	//of an array uniform's element 0 resolves (the spec permits querying either; real drivers return -1 for
-	//one of them).  Registering both guarantees a hit.  If a driver resolves BOTH, we simply get two parm
-	//entries with the same handle and type, so the upload runs twice with identical data: wasteful by a few
-	//microseconds, never wrong.  DO NOT "clean this up" to a single row.
+	//one of them).  Keep both rows together: if BOTH resolve to the same location, GLSlang_ProgAutoFields
+	//records the pair as one upload (Patch 2362).
 /**/{"l_fakeshadowmatrix[0]",	SP_FAKESHADOWMATRIX},
 /**/{"l_fakeshadowmatrix",		SP_FAKESHADOWMATRIX},
 /**/{"l_fakeshadowcell[0]",		SP_FAKESHADOWCELL},
 /**/{"l_fakeshadowcell",		SP_FAKESHADOWCELL},
+/**/{"l_fakeshadowworld[0]",	SP_FAKESHADOWWORLD},	//FTESurf Patch 1762
+/**/{"l_fakeshadowworld",		SP_FAKESHADOWWORLD},
 /**/{"l_fakeshadowinfo[0]",		SP_FAKESHADOWINFO},
 /**/{"l_fakeshadowinfo",		SP_FAKESHADOWINFO},
 /**/{"e_uppercolour",			SP_E_TOPCOLOURS},	//q1 player colours
@@ -2586,6 +3589,10 @@ struct shader_field_names_s shader_unif_names[] =
 /**/{"e_light_dir",				SP_E_L_DIR},		//lightgrid light dir. dotproducts should be clamped to 0-1.
 /**/{"e_light_mul",				SP_E_L_MUL},		//lightgrid light scaler.
 /**/{"e_light_ambient",			SP_E_L_AMBIENT},	//lightgrid light value for the unlit side.
+/**/{"e_light_ambientcube[0]",	SP_E_L_AMBIENTCUBE},	//FTESurf Patch 268 C: Source's six-face ambient cube, world axes, +x -x +y -y +z -z
+/**/{"e_light_ambientcube",		SP_E_L_AMBIENTCUBE},
+/**/{"e_srclight[0]",			SP_E_SRCLIGHT},		//FTESurf Patch 1919: Source's lighting state, layout at entity_t::srclight
+/**/{"e_srclight",				SP_E_SRCLIGHT},
 
 	{"s_colour",				SP_S_COLOUR},	//the rgbgen/alphagen stuff. obviously doesn't work with per-vertex ones.
 
@@ -2596,7 +3603,13 @@ struct shader_field_names_s shader_unif_names[] =
 /**/{"l_lightposition",			SP_LIGHTPOSITION},	//light position in modelspace
 	{"l_lightdirection",		SP_LIGHTDIRECTION},	//light direction in modelspace (ortho lights only, instead of position)
 /**/{"l_lightcolourscale",		SP_LIGHTCOLOURSCALE},//ambient/diffuse/specular scalers
+	{"l_sourceattn",			SP_LIGHTSOURCEATTN},	//FTESurf Patch 2189: Source falloff c, l, q, 4/r (0: none)
+	{"l_sourcegroup_count", SP_SOURCEGROUPCOUNT},
+	{"l_sourcegroup_pos[0]", SP_SOURCEGROUPPOS},
+	{"l_sourcegroup_rgb[0]", SP_SOURCEGROUPRGB},
+	{"l_sourcegroup_attn[0]", SP_SOURCEGROUPATTN},	//FTESurf Patch 2189
 /**/{"l_cubematrix",			SP_LIGHTCUBEMATRIX},//matrix used to control the rtlight's cubemap projection
+/**/{"l_cubeworld",				SP_LIGHTCUBEWORLD},	//FTESurf Patch 1732: the projection alone, world space (INSTANCED props)
 /**/{"l_shadowmapproj",			SP_LIGHTSHADOWMAPPROJ},	//compacted projection matrix for shadowmaps
 /**/{"l_shadowmapscale",		SP_LIGHTSHADOWMAPSCALE},//should probably use a samplerRect instead...
 
@@ -2690,6 +3703,11 @@ static void Shader_SLProgramName (shader_t *shader, shaderpass_t *pass, const ch
 			Q_snprintfz(newname, sizeof(newname), "%s%s", Shader_ParseExactString(ptr), hash);
 			newprog = Shader_FindGeneric(newname, qrtype);
 		}
+		else if (qrtype == QR_OPENGL || qrtype == QR_VULKAN)
+		{	//P2760
+			char shared[1024];
+			newprog = Shader_FindGeneric((char*)Shader_ShareTints(shader, Shader_ParseExactString(ptr), shared, sizeof(shared)), qrtype);
+		}
 		else
 			newprog = Shader_FindGeneric(Shader_ParseExactString(ptr), qrtype);
 	}
@@ -2740,12 +3758,61 @@ static void Shader_HLSL11ProgramName (parsestate_t *ps, const char **ptr)
 }
 
 static void Shaderpass_BlendFunc (parsestate_t *ps, const char **ptr);
+/*
+FTESurf Patch 219: progblendfunc was a SILENT NO-OP without a program.
+
+The directive is named for a program and its effect is on a PASS -- its own table
+entry says so: "actually just overrides the first subpasses' blendmode".  Guarding
+it on ps->s->prog therefore threw the blend away for every shader that has passes
+and no top-level program, and threw it away QUIETLY: no warning, no fallback, and
+a shader that reads as translucent everywhere you look at it.
+
+That is the whole of "surf_kitsune has no transparent surfaces".  Its nine
+GRIDS/GRID_* materials are authored `$translucent 0 $selfillum 1 $alpha 0.75`, and
+by the time they reach here the hl2 plugin has resolved them entirely correctly --
+measured, from the plugin's own diagnostic:
+
+    [vmt] grids/grid_red: alpha 0.750 translucent 1 additive 0 animpass 0
+                          blendfunc src_alpha one_minus_src_alpha
+
+so the VMT side emits `progblendfunc src_alpha one_minus_src_alpha` and this
+function silently dropped it.  With no blend bits on pass 0, Shader_Finish's
+"all passes have blendfuncs" test (:6330-6342) fails, the program branch is taken
+instead, and that branch derives no blend sort AND force-enables depthwrite
+(:6418-6423).  The finished shader:
+
+    [shader] grids/grid_red   sort 5 prog 0 passes 1 bits0 0x10000
+
+sort 5 is SHADER_SORT_OPAQUE where 11 is SHADER_SORT_BLEND.  Opaque, depth-writing,
+and 75% alpha never applied.
+
+Why it looked map-specific: the materials that DO blend on other maps -- water,
+Refract glass, LightmappedGeneric -- emit a top-level `program`, so they had a prog
+and passed the guard.  Only the pass-based arms lost their blend, which is why the
+report was "other maps do, this one does not".
+
+Gate on having a pass instead, which is the thing actually written to.  `prog` is
+kept in the condition so a program shader with no counted passes behaves exactly as
+it did rather than silently changing.
+*/
 static void Shader_ProgBlendFunc (parsestate_t *ps, const char **ptr)
 {
-	if (ps->s->prog)
+	if (ps->s->prog || ps->s->numpasses)
 	{
 		ps->pass = ps->s->passes;
+		//FTESurf Patch 266: aiming at passes[0] is not enough on its own --
+		//Shaderpass_BlendFunc redirects away from a pass that has sub-passes, and a
+		//pass-level `program` gives pass 0 sub-passes.  See the comment there.
+		ps->blendfunc_nonextbundle = true;
 		Shaderpass_BlendFunc(ps, ptr);
+		// A completed opaque pass may have acquired an implicit depth write
+		// before progblendfunc turned it translucent. Keep authored masks only.
+		if (!ps->pass0_explicitdepthwrite &&
+			(ps->pass->shaderbits & SBITS_BLEND_BITS) &&
+			(ps->pass->shaderbits & SBITS_BLEND_BITS) !=
+			(SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ZERO))
+			ps->pass->shaderbits &= ~SBITS_MISC_DEPTHWRITE;
+		ps->blendfunc_nonextbundle = false;
 		ps->pass = NULL;
 	}
 }
@@ -2754,6 +3821,23 @@ static void Shader_ReflectCube(parsestate_t *ps, const char **ptr)
 {
 	char *token = Shader_ParseSensString(ptr);
 	unsigned int flags = Shader_SetImageFlags (ps, ps->pass, &token, IF_TEXTYPE_CUBE);
+	// Named Source probes must request the same image variant as VBSP_LoadCubemaps.
+	if (!Q_strnicmp(token, "$ldrcube:", 9))
+	{
+		token += 9;
+		flags |= IF_LDRCUBEFALLBACK;
+	}
+	//FTESurf Patch 268 B: the sentinel spelling.  `reflectcube "$envcubemap"` means
+	//"reflect whatever baked cubemap the BATCH carries" -- the hl2 plugin emits it
+	//for a literal $envmap "env_cubemap", which names no file.  Without this the
+	//token would reach R_LoadHiResTexture, fail, and land in defaulttextures as a
+	//TEX_FAILED image that the TEXLOADED gate ignores.  Tested after
+	//Shader_SetImageFlags so a $nearest:/$cube: prefix spelling still matches.
+	if (!Q_stricmp(token, "$envcubemap"))
+	{
+		ps->s->defaulttextures->reflectcube = r_envcubemap_tex;
+		return;
+	}
 	ps->s->defaulttextures->reflectcube = Shader_FindImage(ps, token, flags);
 }
 static void Shader_ReflectMask(parsestate_t *ps, const char **ptr)
@@ -2767,6 +3851,14 @@ static void Shader_DiffuseMap(parsestate_t *ps, const char **ptr)
 {
 	char *token = Shader_ParseSensString(ptr);
 	unsigned int flags = Shader_SetImageFlags (ps, ps->pass, &token, 0);
+	// An explicit diffusemap (notably a Source VMT) binds the skin before
+	// Mod_LoadAliasShaders builds its default textures. Honour explicit linear
+	// sampling and leave world, UI, cubemap and render-target filtering alone.
+	if (ps->s->model && ps->s->model->type == mod_alias && !(flags & (IF_LINEAR|IF_RENDERTARGET|IF_TEXTYPEMASK)))
+	{
+		extern unsigned int Mod_PlayerSkinFilter(const model_t *mod);
+		flags |= Mod_PlayerSkinFilter(ps->s->model);
+	}
 	ps->s->defaulttextures->base = Shader_FindImage(ps, token, flags);
 
 	Q_strncpyz(ps->s->defaulttextures->mapname, token, sizeof(ps->s->defaulttextures->mapname));
@@ -2883,6 +3975,41 @@ static void Shader_PortalFBOScale(parsestate_t *ps, const char **ptr)
 	shader_t *shader = ps->s;
 	shader->portalfboscale = Shader_ParseFloat(shader, ptr, 0);
 	shader->portalfboscale = max(shader->portalfboscale, 0);
+}
+/*
+  FTESurf Patch 210: render this portal's far view INTO A TEXTURE, and let the
+  surface paint itself with it, instead of painting the far view over the whole
+  screen and masking it back off.
+
+  The engine already knows how to do this -- SHADER_HASPORTAL, "reflection image
+  is actually a portal rather than a simple reflection", complete with the
+  GL_DEPTH_CLAMP handling for the near clip plane intersecting the aperture
+  (gl_backend.c) -- but the flag had exactly one way in: `dp_camera`, which drags
+  the whole DarkPlaces altwater program along with it (fresnel, ripples,
+  normalmap sampling, and a refraction TINT that defaults to BLACK because
+  dp_camera never parses one).  None of that is wanted for a doorway.  So the
+  capability gets its own keyword and the material supplies its own program.
+
+  Pair it with a `map $refraction` pass, which is what actually sets
+  SHADER_HASREFRACT; the flag's own comment in shader.h requires that pairing and
+  GLBE_GenerateBatchTextures only reaches the portal branch through it.
+
+  r_portalfbo 0 turns the material back into the Patch 206-208 one WITHOUT
+  needing a second copy of the file: SHADER_NODRAW is tested in
+  GLBE_SubmitMeshesSortList before anything else, so the pass never runs and the
+  aperture behaves exactly like the zero-pass shader it replaced -- recursed in
+  place by GLBE_SubmitMeshesPortals and masked off afterwards -- while this
+  material still declares one pass for the FBO route to use when it is on.  That
+  matters because the two designs fail differently and the old one is the only
+  way to see the original symptom again.
+*/
+static void Shader_PortalFBO(parsestate_t *ps, const char **ptr)
+{
+	extern cvar_t r_portalfbo;
+	if (r_portalfbo.ival)
+		ps->s->flags |= SHADER_HASPORTAL;
+	else
+		ps->s->flags |= SHADER_NODRAW;
 }
 
 static void Shader_DP_Camera(parsestate_t *ps, const char **ptr)
@@ -3110,11 +4237,18 @@ static shaderkey_t shaderkeys[] =
 	{"entitymergable",		Shader_EntityMergable,		Q3},
 
 	//fte extensions
+	{"depthpush",			Shader_DepthPush,			"fte"},	//FTESurf Patch 1251
+	{"decalsize",			Shader_DecalSize,			"fte"},	//FTESurf Patch 1721
 	{"clutter",				Shader_ClutterParms,		"fte"},
 	{"deferredlight",		Shader_Deferredlight,		"fte"},	//(sort = prelight)
 //	{"lpp_light",			Shader_Deferredlight,		"fte"},	//(sort = prelight)
 	{"affine",				Shader_Affine,				"fte"},	//some hardware is horribly slow, and can benefit from certain hints.
 	{"fullrate",			Shader_FullRate,			"fte"},	//blocks half-rate shading on this surface.
+	{"wireframe",			Shader_Wireframe,			"fte"},	//FTESurf Patch 780: triangles as lines, for Source's Wireframe (GL only)
+	{"reflectnoentities",	Shader_ReflectNoEntities,	"fte"},	//FTESurf Patch 868: fte_reflectnoentities
+	{"waterlod",			Shader_WaterLod,			"fte"},	//FTESurf Patch 1729: fte_waterlod
+	{"materialnofog",		Shader_MaterialNoFog,		"fte"},
+	{"nonameguess",			Shader_NoNameGuess,			"fte"},	//FTESurf Patch 1779
 
 	{"bemode",				Shader_BEMode,				"fte"},
 
@@ -3130,6 +4264,7 @@ static shaderkey_t shaderkeys[] =
 	{"thicknessmap",		Shader_ThicknessMap,		"fte"},
 
 	{"portalfboscale",		Shader_PortalFBOScale,		"fte"},	//portal/mirror/refraction/reflection FBOs are resized by this scale
+	{"portalfbo",			Shader_PortalFBO,			"fte"},	//FTESurf Patch 210: draw the portal's view as a texture on the aperture, not over the screen. needs a $refraction pass.
 	{"basefactor",			Shader_FactorBase,			"fte"},	//material scalers for glsl
 	{"specularfactor",		Shader_FactorSpec,			"fte"},	//material scalers for glsl
 	{"fullbrightfactor",	Shader_FactorEmit,			"fte"},	//material scalers for glsl
@@ -3304,6 +4439,11 @@ static qboolean Shaderpass_MapGen (parsestate_t *ps, shaderpass_t *pass, char *t
 		pass->texgen = T_GEN_CURRENTRENDER;
 		shader->flags |= SHADER_HASCURRENTRENDER;
 	}
+	else if (!Q_stricmp (tname, "$currentdepth"))
+	{	//FTESurf Patch 1020: screen-space water's depth, beside $currentrender
+		pass->texgen = T_GEN_CURRENTDEPTH;
+		shader->flags |= SHADER_HASCURRENTRENDER;
+	}
 	else if (!Q_stricmp (tname, "$sourcecolour"))
 	{
 		pass->texgen = T_GEN_SOURCECOLOUR;
@@ -3335,8 +4475,13 @@ static qboolean Shaderpass_MapGen (parsestate_t *ps, shaderpass_t *pass, char *t
 	}
 	else if (!Q_stricmp (tname, "$refractiondepth"))
 	{
-		shader->flags |= SHADER_HASREFRACT;
+		shader->flags |= SHADER_HASREFRACT|SHADER_HASREFRACTDEPTH;
 		pass->texgen = T_GEN_REFRACTIONDEPTH;
+	}
+	else if (!Q_stricmp (tname, "$reflectiondepth"))	//FTESurf Patch 1475
+	{
+		shader->flags |= SHADER_HASREFLECT;
+		pass->texgen = T_GEN_REFLECTIONDEPTH;
 	}
 	else if (!Q_stricmp (tname, "$ripplemap"))
 	{
@@ -3707,6 +4852,11 @@ static void Shaderpass_SLProgramName (shader_t *shader, shaderpass_t *pass, cons
 		Q_snprintfz(newname, sizeof(newname), "%s%s", Shader_ParseExactString(ptr), hash);
 		pass->prog = Shader_FindGeneric(newname, qrtype);
 	}
+	else if (qrtype == QR_OPENGL || qrtype == QR_VULKAN)
+	{	//P2760
+		char shared[1024];
+		pass->prog = Shader_FindGeneric((char*)Shader_ShareTints(shader, Shader_ParseExactString(ptr), shared, sizeof(shared)), qrtype);
+	}
 	else
 		pass->prog = Shader_FindGeneric(Shader_ParseExactString(ptr), qrtype);
 }
@@ -3906,7 +5056,50 @@ static void Shaderpass_BlendFunc (parsestate_t *ps, const char **ptr)
 	shaderpass_t *pass = ps->pass;
 	char		*token;
 
-	if (pass->numMergedPasses>1)
+	/*
+	FTESurf Patch 266: this redirect is right for `blendfunc` and wrong for
+	`progblendfunc`.
+
+	Inside a pass block, a `blendfunc` written after several `map` lines belongs
+	to the LAST bundle, which is what this moves it to.  But Shader_ProgBlendFunc
+	delegates here in order to write pass 0 specifically -- the keyword table's
+	own entry for progblendfunc says "actually just overrides the first
+	subpasses' blendmode" -- and this redirect silently moved that write
+	somewhere else.
+
+	It only fires when pass 0 already has sub-passes, which for a generated VMT
+	material means the material's class emitted its `program` INSIDE a pass
+	rather than at top level: Shader_FixupProgPasses then inflates
+	passes[0].numMergedPasses to numsamplers plus one per declared default
+	texture, and s->numpasses with it.  mat_vmt.c's VertexlitGeneric arm is such
+	a class and vmt/vertexlit has six, so the blend landed on passes[5].
+
+	Pass 0 then kept no blend bits, the blend/sort scan below reads only LEADER
+	passes, and the shader fell through to the default SHADER_SORT_OPAQUE with
+	depthwrite force-enabled.  Measured on surf_boreas, where the same material
+	name exists as two files -- the world one is LightmappedGeneric and emits a
+	top-level program, the model one is VertexlitGeneric and emits a pass-level
+	one:
+
+	    [shader] maps/surf_boreas/.../ice_transparent_13140_-9344_13440
+	                                            sort 11 prog 1 passes 1 bits0 0x10065
+	    [shader] project_tendies/models/ice_transparent.vmt
+	                                            sort  5 prog 0 passes 6 bits0 0x10000
+
+	0x10065 is DEPTHWRITE|DSTBLEND_ONE_MINUS_SRC_ALPHA|SRCBLEND_SRC_ALPHA and
+	0x10000 is DEPTHWRITE alone.  That is the reported "the ramp's ice panes have
+	no transparency applied like they should have", and it is every
+	$translucent/$additive VertexlitGeneric material in the library -- 330 of
+	4198 (7.9%) across 23% of maps in a 146-map sample.
+
+	It is also why only the blend went missing while the program still ran: only
+	a LEADER pass's shaderbits ever reach GL blend state (BE_RenderMeshProgram
+	sends them once), so bits parked on a sub-pass are inert.
+
+	Third patch on this one directive -- 195 stopped it being emitted twice, 219
+	fixed its guard, this fixes where it lands.
+	*/
+	if (pass->numMergedPasses>1 && !ps->blendfunc_nonextbundle)
 		pass = ps->s->passes+ps->s->numpasses-1;	//nextbundle stuff.
 
 	//reset to defaults
@@ -3997,6 +5190,8 @@ static void Shaderpass_DepthWrite (parsestate_t *ps, const char **ptr)
 	shaderpass_t *pass = ps->pass;
 	shader->flags |= SHADER_DEPTHWRITE;
 	pass->shaderbits |= SBITS_MISC_DEPTHWRITE;
+	if (pass == shader->passes)
+		ps->pass0_explicitdepthwrite = true;
 }
 
 static void Shaderpass_NoDepthTest (parsestate_t *ps, const char **ptr)
@@ -4188,6 +5383,8 @@ static void Shaderpass_TcGen (parsestate_t *ps, const char **ptr)
 		pass->tcgen = TC_GEN_LIGHTMAP;
 	} else if ( !Q_stricmp (token, "environment") ) {
 		pass->tcgen = TC_GEN_ENVIRONMENT;
+	} else if ( !Q_stricmp (token, "chrome") ) {	//nettest: GoldSrc studio chrome
+		pass->tcgen = TC_GEN_CHROME;
 	} else if ( !Q_stricmp (token, "fireriseenv") ) {	//from RTCW
 		pass->tcgen = TC_GEN_ENVIRONMENT;	//FIXME: not supported
 	} else if ( !Q_stricmp (token, "vector") )
@@ -4530,16 +5727,51 @@ qboolean Shader_Init (void)
 	}
 	
 	if (!qrenderer)
+	{
 		r_whiteimage = r_nulltex;
+		r_envcubemap_tex = r_nulltex;	//FTESurf Patch 268 B: no renderer, no sentinel (and never a stale pointer into a destroyed image list)
+	}
 	else
 	{
 		memset(wibuf, 0xff, sizeof(wibuf));
 		r_whiteimage = R_LoadTexture("$whiteimage", 4, 4, TF_RGBA32, wibuf, IF_NOMIPMAP|IF_NOPICMIP|IF_NEAREST|IF_NOGAMMA|IF_NOPURGE);
 		memset(wibuf, 0, sizeof(wibuf));
 		r_blackimage = R_LoadTexture("$blackimage", 4, 4, TF_RGBA32, wibuf, IF_NOMIPMAP|IF_NOPICMIP|IF_NEAREST|IF_NOGAMMA|IF_NOPURGE);
+
+		/*
+		FTESurf Patch 268 B: the $envcubemap sentinel, created beside the other two
+		builtin images.  R_LoadTexture cannot make a CUBE, so this follows the cube
+		precedent in vk_init.c:2219-2227 instead: create, then upload 1x1x6.
+
+		Image_Upload sets tex->status = TEX_LOADED synchronously (image.c:15229),
+		which is the whole point -- TEXLOADED is what the permutation gate tests,
+		and D3D9 binds this cube for real.
+
+		FindTexture FIRST: Shader_Init runs again on vid_restart and
+		Image_CreateTexture happily makes duplicates (image.c:14973).  Re-uploading
+		an existing one is harmless (the "nothing changed" early-out only applies
+		when data is NULL) and re-arms TEX_LOADED after a renderer restart.
+		*/
+		{
+			//The flag set is spelled IDENTICALLY in all three calls.  Find and
+			//Create must agree or a vid_restart makes a second image; and the
+			//stored flags must match the upload's, or (under a VID_SRGBAWARE
+			//context) Image_CreateTexture_Internal stamps IF_SRGB on an image whose
+			//data was converted without it, and the "neutral grey" that
+			//r_reflectcube_nosky 1 binds stops being 0.502.
+			unsigned int greycube[6] = {0xff808080,0xff808080,0xff808080,0xff808080,0xff808080,0xff808080};	//RGBA8 little-endian: 128,128,128,255 per face
+			unsigned int cubeflags = IF_NEAREST|IF_NOMIPMAP|IF_NOPICMIP|IF_NOGAMMA|IF_NOSRGB|IF_TEXTYPE_CUBE|IF_NOPURGE;
+			r_envcubemap_tex = Image_FindTexture("$envcubemap", NULL, cubeflags);
+			if (!r_envcubemap_tex)
+				r_envcubemap_tex = Image_CreateTexture("$envcubemap", NULL, cubeflags);
+			if (r_envcubemap_tex)
+				Image_Upload(r_envcubemap_tex, TF_RGBA32, greycube, NULL, 1, 1, 6, cubeflags);
+		}
 	}
 
 	Shader_NeedReload(true);
+	Shader_NeedReload(false);	//Patch 1267: everything, not only what predates a filesystem change
+	shader_reload_why = "Shader_Init";
 	Shader_DoReload();
 	return true;
 }
@@ -4794,6 +6026,7 @@ static void Shader_Reset(parsestate_t *ps)
 
 	s->remapto = s;
 	s->id = id;
+	Shader_StampParse(id);	//Patch 1267
 	s->width = w;
 	s->height = h;
 	s->model = mod;
@@ -4822,11 +6055,771 @@ static void Shader_Regenerate(parsestate_t *ps, const char *shortname)
 		ps->s->generator(ps, shortname, ps->s->genargs);
 }
 
+static void MapReady_Model(model_t *mod, const char *name)
+{
+	if (!name || !*name)
+		return;
+	mapready.models++;
+	if (!mod || mod->loadstate == MLS_NOTLOADED)
+		mapready.modelunrequested++;
+	else if (mod->loadstate == MLS_FAILED)
+		mapready.modelfailed++;
+	else if (mod->loadstate != MLS_LOADED)
+		mapready.modelpending++;
+}
+
+extern int mod_numknown;	//gl_model.c; mod_known is in merged.h
+static void MapReady_Resources(void)
+{
+	int i;
+	mapready.models = mapready.modelpending = mapready.modelfailed = mapready.modelunrequested = 0;
+	for (i = 0; i < MAX_PRECACHE_MODELS; i++)
+		MapReady_Model(cl.model_precache[i], cl.model_name[i]);
+	for (i = 0; i < MAX_CSMODELS; i++)
+		MapReady_Model(cl.model_csqcprecache[i], cl.model_csqcname[i]);
+	for (i = 0; i < MAX_VWEP_MODELS; i++)
+		MapReady_Model(cl.model_precache_vwep[i], cl.model_name_vwep[i]);
+	//FTESurf Patch 1501: and any other model already asked for -- the hl2 plugin's static props, which register
+	//their materials when they finish; first drawn after activation, their programs were never warmed
+	mapready.otherpending = 0;
+	for (i = 0; mod_known && i < mod_numknown; i++)
+		if (mod_known[i].loadstate == MLS_LOADING)
+			mapready.otherpending++;
+	Image_Readiness(&mapready.images, &mapready.imagepending, &mapready.imagefailed, &mapready.imageunrequested);
+}
+
+static void MapReady_KeepAlive(void)
+{	//FTESurf Patch 1442: the warm-up runs inside one frame, after Shader_DoReload (cold cache: 0.64 s on a 9900K)
+#if defined(_WIN32) && !defined(FTE_SDL) && !defined(WINRT)
+	static double last;
+	double now = Sys_DoubleTime();
+	if (now - last >= 0.25)
+	{
+		last = now;
+		Sys_KeepAlive();
+	}
+#endif
+}
+
+// Only at activation, between compiles or jobs. Priority includes the route;
+// hits in later passes count as available, not another compile.
+static void MapReady_Progress(const char *phase)
+{
+	double now = Sys_DoubleTime();
+	if (now < mapready.nextprogress)
+		return;
+	mapready.nextprogress = now + 0.25;
+	SCR_ShaderPrep(phase, mapready.prioritycompiled + mapready.compiled + mapready.wholecompiled +
+		mapready.fogcompiled + mapready.predcompiled, now - mapready.epoch);
+}
+
+static void MapReady_Drain(double deadline, double otherdeadline)	//Patch 1501: other models wait to otherdeadline
+{
+	for (;;)
+	{
+		MapReady_KeepAlive();
+		MapReady_Resources();
+		if (!mapready.modelpending && !mapready.imagepending && (!mapready.otherpending || Sys_DoubleTime() >= otherdeadline))
+			break;
+		if (Sys_DoubleTime() >= deadline)
+		{
+			mapready.budgethit = true;
+			break;
+		}
+		MapReady_Progress("resources");
+		// COM_HasWork omits executing workers. Poll actual resource states instead.
+		// One completion per deadline check; never an unbounded full worker sync.
+		if (!COM_DoWork(0, false))
+			Sys_Sleep(0.001);
+	}
+}
+
+static int QDECL MapReady_ComparePrograms(const void *a, const void *b)
+{
+	quintptr_t x = (quintptr_t)*(program_t *const *)a;
+	quintptr_t y = (quintptr_t)*(program_t *const *)b;
+	return (x > y) - (x < y);
+}
+
+void R_MapReadyInfo_f(void)
+{
+	const char *state = mapready.invalidated ? "invalidated" :
+		(mapready.latecompiles || mapready.lateimages) ? "late-work" : mapready.state;
+	Con_Printf("mapready: %s activation %s time %.3f budget-hit %i overflow %i\n",
+		state ? state : "not-started", mapready.state ? mapready.state : "not-started",
+		mapready.seconds, mapready.budgethit, mapready.overflow);
+	Con_Printf("mapready: programs %i unavailable %i eligible %i available %i compiled %i failed %i pending %i\n",
+		mapready.programs, mapready.unavailable, mapready.eligible, mapready.available, mapready.compiled, mapready.failed, mapready.pending);
+	if (mapready.routepriority)
+		Con_Printf("mapready: route preparation entries %i compiled %i pending %i (included in map priority)\n",
+			mapready.routeentries, mapready.routecompiled, mapready.routepending);
+	if (mapready.priority)
+		Con_Printf("mapready: map priority %i missing %i available %i compiled %i failed %i pending %i\n",
+			mapready.priority, mapready.prioritymissing, mapready.priorityavailable, mapready.prioritycompiled,
+			mapready.priorityfailed, mapready.prioritypending);
+	Con_Printf("mapready: whole programs %i eligible %i available %i compiled %i failed %i pending %i\n", mapready.whole,	//Patch 1574
+		mapready.wholeeligible, mapready.wholeavailable, mapready.wholecompiled, mapready.wholefailed, mapready.wholepending);
+	Con_Printf("mapready: fog variants fogged %i programs %i eligible %i available %i compiled %i failed %i pending %i\n",	//Patch 1578
+		mapready.fogged, mapready.fog, mapready.fogeligible, mapready.fogavailable, mapready.fogcompiled, mapready.fogfailed, mapready.fogpending);
+	Con_Printf("mapready: material permutations %i eligible %i available %i compiled %i failed %i pending %i\n",	//Patch 2220
+		mapready.pred, mapready.predeligible, mapready.predavailable, mapready.predcompiled, mapready.predfailed, mapready.predpending);
+	Con_Printf("mapready: prop permutations %i eligible %i available %i compiled %i failed %i pending %i\n",	//Patch 2232
+		mapready.prop, mapready.propeligible, mapready.propavailable, mapready.propcompiled, mapready.propfailed, mapready.proppending);
+	Con_Printf("mapready: other requested models still loading %i\n", mapready.otherpending);	//FTESurf Patch 1501
+	Con_Printf("mapready: activation models %i pending %i failed %i unrequested %i images %i pending %i failed %i unrequested %i\n",
+		mapready.models, mapready.modelpending, mapready.modelfailed, mapready.modelunrequested,
+		mapready.images, mapready.imagepending, mapready.imagefailed, mapready.imageunrequested);
+	Con_Printf("mapready: late compiles %u failed %u ms %.3f last %s perm %u\n", mapready.latecompiles, mapready.latefailed,
+		mapready.lateseconds*1000, mapready.lastprogram, mapready.lastperm);
+	Con_Printf("mapready: late image completions %u failed %u upload-ms %.3f last %s\n",
+		mapready.lateimages, mapready.lateimagefailed, mapready.lateimageseconds*1000, mapready.lastimage);
+#ifdef GLQUAKE
+	if (qrenderer == QR_OPENGL)
+	{
+		void GLBE_CaptureTargets_Info(void);
+		GLBE_CaptureTargets_Info();	//FTESurf Patch 1575
+	}
+#endif
+	if (mapready.trace)
+		Con_Printf("mapready trace: now %.6f\n", Sys_DoubleTime() - mapready.epoch);
+	Con_Printf("mapready: closure excludes future registrations, render targets other than the main view's water captures, audio, driver first-draw and route coverage; NOT timer admission\n");
+}
+
+//one permutation of an active program at activation: counted, compiled unless already there or past the budget
+//pass 0 is the list; 1 (Patch 1574, small programs whole) and 2 (Patch 1578, fog variants) are speculative and counted
+//apart, so the listed closure (ready-closure) means what it did
+#define MAPREADY_COUNT(n) (*(pass == 4 ? &mapready.prop##n : pass == 3 ? &mapready.pred##n : pass == 2 ? &mapready.fog##n : pass ? &mapready.whole##n : &mapready.n))++
+// The driver can link several programs at once. Keep unfinished links private:
+// checking link status or looking up uniforms waits for that program. Finish the
+// batch before a loading-screen redraw, a new pass, or returning to the game.
+#define MAPREADY_PRIORITY 5
+typedef struct {
+	unsigned int count, limit;
+	struct {
+		program_t *prog;
+		struct programpermu_s *variant;
+		unsigned int perm;
+		int pass;
+	} links[8];
+} mapready_batch_t;
+
+static void MapReady_FinishBatch(mapready_batch_t *batch)
+{
+	unsigned int i;
+	for (i = 0; i < batch->count; i++)
+	{
+		program_t *prog = batch->links[i].prog;
+		unsigned int p = batch->links[i].perm;
+		int pass = batch->links[i].pass;
+		struct programpermu_s *variant;
+		MapReady_KeepAlive();
+		variant = Shader_FinishPermutation(prog, batch->links[i].variant);
+		if (pass == MAPREADY_PRIORITY)
+		{
+			if (variant) mapready.prioritycompiled++;
+			else mapready.priorityfailed++; // ordinary passes may retry
+		}
+		else if (variant)
+			MAPREADY_COUNT(compiled);
+		else
+		{
+			variant = prog->permu[0];
+			MAPREADY_COUNT(failed);
+		}
+		prog->permu[p] = variant;
+	}
+	batch->count = 0;
+}
+
+static void MapReady_Submit(mapready_batch_t *batch, program_t *prog, unsigned int p, int pass)
+{
+	unsigned int i = batch->count++;
+	MapReady_KeepAlive();
+	batch->links[i].prog = prog;
+	batch->links[i].perm = p;
+	batch->links[i].pass = pass;
+	batch->links[i].variant = (~prog->supportedpermutations & p) ? NULL : Shader_BeginPermutation(prog, p, NULL, false);
+	if (batch->count >= batch->limit || (pass != 4 && Sys_DoubleTime() >= mapready.nextprogress))	//no redraw among the props
+		MapReady_FinishBatch(batch);
+}
+
+static void MapReady_WarmPerm(mapready_batch_t *batch, program_t *prog, unsigned int p, unsigned int *seen, double deadline, int pass)
+{
+	unsigned int i;
+	if (!p || (seen[p >> 5] & (1u << (p & 31))))
+		return;
+	seen[p >> 5] |= 1u << (p & 31);
+	MAPREADY_COUNT(eligible);
+	// Distinct materials can request the same still-linking permutation.
+	if (!prog->permu[p] && pass >= 3)
+		for (i = 0; i < batch->count; i++)
+			if (batch->links[i].prog == prog && batch->links[i].perm == p)
+			{
+				MAPREADY_COUNT(available);
+				return;
+			}
+	if (prog->permu[p])
+	{
+		if (prog->permu[p] == prog->permu[0])
+			MAPREADY_COUNT(failed);
+		else
+			MAPREADY_COUNT(available);
+		return;
+	}
+	if (Sys_DoubleTime() >= deadline)
+	{
+		mapready.budgethit = true;
+		MAPREADY_COUNT(pending);
+		return;
+	}
+	MapReady_Submit(batch, prog, p, pass);
+	if (!batch->count && pass != 4 && !mapready.propdeadline)
+		MapReady_Progress(pass == 2 ? "fog" : pass == 3 ? "materials" : "effects");
+}
+#undef MAPREADY_COUNT
+// The versioned, loose per-map list only prioritizes work on existing GL
+// programs. Never load a program named by the list or use package overrides.
+// The general sweeps still get time from the same existing soft deadline.
+#define MAPREADY_PRIORITY_ENTRIES 256	//FTESurf Patch 1907: was 64; bhop_canals draws ~130 the shipped seed misses on a cold cache
+#define MAPREADY_PRIORITY_BYTES (32*1024)
+static program_t *MapReady_PriorityLookup(program_t **programs, unsigned int count, const char *name, unsigned int p)
+{
+	program_t *match = NULL, *prog;
+	unsigned int i;
+	for (i = 0; i < count; i++)
+	{
+		prog = programs[i];
+		if (prog == match || !prog->name || !prog->permu[0] || (p & ~prog->supportedpermutations) || strcmp(prog->name, name))
+			continue;
+		if (match)
+			return NULL; // inline programs can share a name without sharing their source
+		match = prog;
+	}
+	return match;
+}
+// Reject a malformed route list before letting it replace ordinary map priority.
+static qboolean MapReady_ValidRoute(const char *line, const char *header)
+{
+	const char *nl, *last, *name;
+	char *end;
+	unsigned int entries = 0;
+	unsigned long value;
+	size_t len = strlen(header);
+	if (strncmp(line, header, len))
+		return false;
+	line += len;
+	if (*line == '\r')
+		line++;
+	if (*line++ != '\n')
+		return false;
+	for (; *line; line = nl + 1)
+	{
+		nl = strchr(line, '\n');
+		if (!nl || ++entries > MAPREADY_PRIORITY_ENTRIES || !isxdigit((unsigned char)*line))
+			return false;
+		value = strtoul(line, &end, 16);
+		if (end >= nl || *end != ' ' || !value || value >= PERMUTATIONS)
+			return false;
+		last = nl[-1] == '\r' ? nl - 1 : nl;
+		name = end + 1;
+		if (name >= last || last - name > 511)
+			return false;
+		for (; name < last; name++)
+			if ((unsigned char)*name < '!' || (unsigned char)*name > '~')
+				return false;
+	}
+	return entries != 0;
+}
+
+static qboolean MapReady_Priority(mapready_batch_t *batch, program_t **programs, unsigned int count, double deadline, qboolean route)
+{
+	struct { unsigned int perm; const char *name; } tried[MAPREADY_PRIORITY_ENTRIES];
+	char stem[MAX_QPATH], path[MAX_QPATH+32], header[128], *buf, *line, *nl, *name, *end;
+	unsigned int i, p, ntried = 0;	// P2141: per list; mapready.priority sums the route and map lists
+	unsigned long value;
+	qofs_t len;
+	vfsfile_t *f;
+	program_t *prog;
+	double now = Sys_DoubleTime();
+	if (!cl.worldmodel || now >= deadline)
+		return false;
+	COM_FileBase(cl.worldmodel->name, stem, sizeof(stem));
+	if (!*stem || strspn(stem, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != strlen(stem))
+		return false;
+	Q_snprintfz(path, sizeof(path), "maps/%s.bsp", stem);
+	if (strcmp(path, cl.worldmodel->name))
+		return false; // avoid same-stem entries for a model or BSP in another directory
+	Q_snprintfz(path, sizeof(path), "glsl/%s/%s.txt", route ? "maproute" : "mapwarm", stem);
+	f = FS_OpenVFS(path, "rb", FS_GAMEONLY);
+	if (!f)
+		return false;
+	len = VFS_GETLEN(f);
+	if (len <= 0 || len > MAPREADY_PRIORITY_BYTES)
+	{
+		VFS_CLOSE(f);
+		return false;
+	}
+	buf = BZ_Malloc(len + 1);
+	if (VFS_READ(f, buf, len) != (int)len || memchr(buf, 0, len))
+	{
+		VFS_CLOSE(f);
+		BZ_Free(buf);
+		return false;
+	}
+	VFS_CLOSE(f);
+	buf[len] = 0;
+	GLSLWarm_Header(header, sizeof(header));
+	if (route)
+	{
+		if (!MapReady_ValidRoute(buf, header) || Sys_DoubleTime() >= deadline)
+		{
+			BZ_Free(buf);
+			return false;
+		}
+	}
+	else
+		deadline = now + (deadline - now) * 0.6;
+	for (line = buf; ntried < MAPREADY_PRIORITY_ENTRIES && (nl = strchr(line, '\n')); line = nl)
+	{
+		if (nl > line && nl[-1] == '\r') nl[-1] = 0;
+		*nl++ = 0;
+		if (line == buf)
+		{
+			if (strcmp(line, header)) break;
+			continue;
+		}
+		if (!isxdigit((unsigned char)*line))
+			continue;
+		value = strtoul(line, &end, 16);
+		if (*end != ' ' || !end[1] || !value || value >= PERMUTATIONS)
+			continue;
+		p = value;
+		name = end + 1;
+		Shader_ShareTintsList(name);	//P2760
+		for (i = 0; i < ntried; i++)
+			if (tried[i].perm == p && !strcmp(tried[i].name, name))
+				break;
+		if (i < ntried)
+			continue;
+		tried[i].perm = p;
+		tried[i].name = name;
+		ntried++;
+		mapready.priority++;
+		prog = MapReady_PriorityLookup(programs, count, name, p);
+		if (!prog)
+			mapready.prioritymissing++;
+		else if (prog->permu[p])
+		{
+			if (prog->permu[p] == prog->permu[0]) mapready.priorityfailed++;
+			else mapready.priorityavailable++;
+		}
+		else if (Sys_DoubleTime() >= deadline)
+			mapready.prioritypending++;
+		else
+			MapReady_Submit(batch, prog, p, MAPREADY_PRIORITY);
+		if (!batch->count)
+			MapReady_Progress(route ? "route" : "map");
+	}
+	MapReady_FinishBatch(batch);
+	BZ_Free(buf);
+	return ntried != 0;
+}
+//FTESurf Patch 1578: whether this map can draw PERMUTATION_FOG (one site, gl_backend.c). A Source world always can: its
+//fog controllers switch on later (SetFogController; 26 maps start on a disabled one) and its water fogs the view without
+//one (gl_rmain.c's fallback). Otherwise any fog now; non-zero, as the renderer tests (a negative linear end still fogs).
+static qboolean MapReady_Fogged(void)
+{
+	int t;
+	if (cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP))
+		return true;
+	for (t = 0; t < FOGTYPE_COUNT; t++)
+		if (cl.fog[t].density)
+			return true;
+	return false;
+}
+/*FTESurf Patch 2220: the permutation each material in use will be drawn with, read off its own textures as
+  BE_RenderMeshProgram reads them (bump, fullbright, shirt/pants overlays, the cubemap reflection under r_reflectcube and
+  r_envcubemap's sentinel rule), with or without fog (withfog; the second call skips materials fog never touches). The learned
+  list names programs by their material parameters (vmt/lightmapped#ENVTINT=0.8...), so on a map not played before it
+  knows none of them, and each of these compiled mid-run on first sight: ~80 ms cold apiece (a scan of the installed
+  maps: vmt/lightmapped bump+cubemask, vmt/vertexlit bump, bump+fullbright). A driver that has them cached answers in
+  ~0.1 ms. Mesh bits (skeletal, frame blend, lightstyles, per-vertex light, instancing) and textures a model's skin
+  brings at draw time are the batch's, not the material's, and stay to the list.*/
+static unsigned int MapReady_TexBits(const texnums_t *tn)
+{
+	extern cvar_t r_reflectcube, r_envcubemap;
+	unsigned int tp = 0;
+	if (TEXLOADED(tn->bump))
+		tp |= PERMUTATION_BUMPMAP;
+	if (TEXLOADED(tn->fullbright))
+		tp |= PERMUTATION_FULLBRIGHT;
+	if (TEXLOADED(tn->loweroverlay) || TEXLOADED(tn->upperoverlay))
+		tp |= PERMUTATION_UPPERLOWER;
+	if ((TEXLOADED(tn->reflectcube) || TEXLOADED(tn->reflectmask)) && r_reflectcube.ival &&
+		(r_envcubemap.ival || !(r_envcubemap_tex && tn->reflectcube == r_envcubemap_tex && !TEXLOADED(tn->reflectmask))))
+		tp |= PERMUTATION_REFLECTCUBEMASK;
+	return tp;
+}
+static void MapReady_Predict(mapready_batch_t *batch, double deadline, qboolean withfog, qboolean secondary, unsigned int shadowbit, qboolean shadowonly)
+{
+	unsigned int seen[(PERMUTATIONS + 31) / 32];
+	unsigned int i, j, tp, perm;
+	shader_t *s;
+	program_t *prog;
+	for (i = 0; i < (unsigned int)r_numshaders; i++)
+	{
+		s = r_shaders[i];
+		if (!s || s->uses <= 0 || !s->defaulttextures)
+			continue;
+		tp = MapReady_TexBits(s->defaulttextures);
+		if (s->materialnofog || (s->usageflags & SUF_2D))
+		{
+			if (secondary)
+				continue;	//never fogged: the first call had it
+		}
+		else if (withfog)
+			tp |= PERMUTATION_FOG;
+		for (j = 0; j <= (unsigned int)s->numpasses && j <= SHADER_PASS_MAX; j++)
+		{
+			prog = j ? s->passes[j-1].prog : s->prog;
+			if (!prog || !prog->name || !prog->permu[0] ||
+				(shadowonly && !(prog->supportedpermutations & PERMUTATION_FAKESHADOWS)))
+				continue;
+			perm = (tp | shadowbit) & prog->supportedpermutations;
+			if (!perm)
+				continue;	//permutation 0: compiled with the program
+			mapready.pred++;
+			memset(seen, 0, sizeof(seen));
+			MapReady_WarmPerm(batch, prog, perm, seen, deadline, 3);
+			if (mapready.trace)
+				Con_Printf("mapready trace: predict%s %x of %x %s for %s\n", secondary ? " (second)" : "",
+					perm, prog->supportedpermutations, prog->name, s->name);
+		}
+	}
+	MapReady_FinishBatch(batch);
+}
+/*FTESurf Patch 2821: and what the material alone cannot say, whether a model draws it with its bones. Every skin of every
+  model the server, the client game and the players' weapons have named: a ragdoll or a player first met in play compiled
+  its skinned permutation there (bhop_canals: vmt/vertexlit 0x10 and 0x18, up to 93 ms cold). The server's also as a run of
+  copies: several crates or panels of one model are drawn as one (0x200 and 0x209 there).*/
+typedef struct {
+	mapready_batch_t *batch;
+	double deadline;
+	unsigned int bits;	//fog and shadow mode
+	unsigned int run;	//PERMUTATION_INSTANCED where copies are drawn as one
+} mapready_models_t;
+static void MapReady_ModelShader(void *ctx, shader_t *s, qboolean skeletal)
+{
+	mapready_models_t *m = ctx;
+	unsigned int seen[(PERMUTATIONS + 31) / 32], tp, j, perm;
+	program_t *prog;
+	if (!s->defaulttextures)
+		return;
+	tp = m->bits | MapReady_TexBits(s->defaulttextures) | (skeletal ? PERMUTATION_SKELETAL : 0);
+	if (s->materialnofog)
+		tp &= ~PERMUTATION_FOG;
+	for (j = 0; j <= (unsigned int)s->numpasses && j <= SHADER_PASS_MAX; j++)
+	{
+		prog = j ? s->passes[j-1].prog : s->prog;
+		if (!prog || !prog->name || !prog->permu[0])
+			continue;
+		perm = tp & prog->supportedpermutations;
+		mapready.pred++;
+		memset(seen, 0, sizeof(seen));
+		MapReady_WarmPerm(m->batch, prog, perm, seen, m->deadline, 3);	//0: compiled with the program
+		MapReady_WarmPerm(m->batch, prog, perm | (m->run & prog->supportedpermutations), seen, m->deadline, 3);
+		if (mapready.trace)
+			Con_Printf("mapready trace: model %x of %x %s for %s\n", perm, prog->supportedpermutations, prog->name, s->name);
+	}
+}
+static void MapReady_PredictModels(mapready_batch_t *batch, double deadline, unsigned int bits)
+{
+	void R_GAlias_ModelShaders(model_t *mod, void (*cb)(void *ctx, shader_t *s, qboolean skeletal), void *ctx);
+	extern cvar_t r_instancing;
+	mapready_models_t m = {batch, deadline, bits, r_instancing.ival ? PERMUTATION_INSTANCED : 0};
+	int i;
+	for (i = 0; i < MAX_PRECACHE_MODELS; i++)
+		R_GAlias_ModelShaders(cl.model_precache[i], MapReady_ModelShader, &m);
+	m.run = 0;
+	for (i = 0; i < MAX_CSMODELS; i++)
+		R_GAlias_ModelShaders(cl.model_csqcprecache[i], MapReady_ModelShader, &m);
+	for (i = 0; i < MAX_VWEP_MODELS; i++)
+		R_GAlias_ModelShaders(cl.model_precache_vwep[i], MapReady_ModelShader, &m);
+	MapReady_FinishBatch(batch);
+}
+/*FTESurf Patch 2232: a static prop as the hl2 plugin lights it in its first frame (FTESurfMapReady/1): each surface's
+  material with the batch bits BE_RenderMeshProgram adds for it -- baked per-vertex light (PERMUTATION_VC) and, for a model
+  placed more than once, the instanced run (PERMUTATION_INSTANCED) -- and this frame's fog. These were what was left of a
+  first visit's mid-run compiles after Patch 2220 (surf_olivia: vmt/vertexlit 0x121, 0x321, 0x220). Up to
+  r_mapready_predict seconds per map; counted apart from late compiles.*/
+static mapready_batch_t mapready_props;	//FTESurf Patch 2821: finished before the world is drawn (GLSLWarm_PredictEntity)
+static void GLSLWarm_PropShader(void *ctx, shader_t *s, texnums_t *skin)
+{
+	unsigned int seen[(PERMUTATIONS + 31) / 32];
+	unsigned int bits = *(unsigned int*)ctx, tp, j, perm;
+	program_t *prog;
+	tp = bits | MapReady_TexBits(skin ? skin : s->defaulttextures);
+#ifdef RTLIGHTS
+	if (r_fakeshadows)
+		tp |= PERMUTATION_FAKESHADOWS;
+#endif
+	if (r_refdef.globalfog.density && !s->materialnofog)
+		tp |= PERMUTATION_FOG;
+	for (j = 0; j <= (unsigned int)s->numpasses && j <= SHADER_PASS_MAX; j++)
+	{
+		prog = j ? s->passes[j-1].prog : s->prog;
+		if (!prog || !prog->name || !prog->permu[0])
+			continue;
+		perm = tp & prog->supportedpermutations;
+		memset(seen, 0, sizeof(seen));
+		if (perm)
+		{
+			mapready.prop++;
+			MapReady_WarmPerm(&mapready_props, prog, perm, seen, mapready.propdeadline, 4);
+			if (mapready.trace)
+				Con_Printf("mapready trace: prop %x of %x %s for %s\n", perm, prog->supportedpermutations,
+					prog->name, s->name);
+		}
+		// The material prediction lacks the VC/instancing bits of the actual prop.
+		if ((prog->supportedpermutations & PERMUTATION_FAKESHADOWS) && Sys_DoubleTime() < mapready.propdeadline)
+			MapReady_WarmPerm(&mapready_props, prog, perm ^ PERMUTATION_FAKESHADOWS, seen, mapready.propdeadline, 3);
+	}
+}
+#define PLUGMAPREADY_VC			1	//plugins/plugin.h, FTESurfMapReady/1
+#define PLUGMAPREADY_INSTANCED	2
+#define PLUGMAPREADY_MORE		4	//FTESurf Patch 2821: others follow, then a NULL one: the driver may build several at once
+void QDECL GLSLWarm_PredictEntity(entity_t *ent, unsigned int flags)
+{
+	void R_GAlias_EntityShaders(entity_t *e, void (*cb)(void *ctx, shader_t *s, texnums_t *skin), void *ctx);
+	unsigned int bits = ((flags & PLUGMAPREADY_VC) ? PERMUTATION_VC : 0) | ((flags & PLUGMAPREADY_INSTANCED) ? PERMUTATION_INSTANCED : 0);
+	qboolean warming = mapready.warming;
+	if (!ent && mapready_props.count && Sys_IsMainThread())
+	{	//FTESurf Patch 2821: the last prop was named
+		mapready.warming = true;
+		MapReady_FinishBatch(&mapready_props);
+		mapready.warming = warming;
+	}
+	if (!ent || qrenderer != QR_OPENGL || !r_glsl_warm.ival || r_mapready_predict.value <= 0 || !Sys_IsMainThread())
+		return;
+#ifdef GLQUAKE
+	mapready_props.limit = ((flags & PLUGMAPREADY_MORE) && gl_config.arb_parallel_shader_compile) ? countof(mapready_props.links) : 1;
+#endif
+	if (!mapready.propdeadline)
+		mapready.propdeadline = Sys_DoubleTime() + bound(0, r_mapready_predict.value, 10);
+	mapready.warming = true;	//not late compiles: these are the prediction's own
+	R_GAlias_EntityShaders(ent, GLSLWarm_PropShader, &bits);
+	mapready.warming = warming;
+}
+
+//FTESurf Patch 1574: a program declaring at most this many permutation bits warms every combination of them
+#define GLSLWARM_WHOLE_BITS 3
+// CL_MakeActive: bounded known closure, not a universal loading/residency promise.
+void GLSLWarm_MapActive(void)
+{
+	unsigned int i, j, perm;
+	int count = 0, capacity;
+	mapready_batch_t batch = {.limit = 1};
+	unsigned int seen[(PERMUTATIONS + 31) / 32];
+	shader_t *s;
+	program_t *prog, **programs;
+	glslwarm_t *w;
+	double start = Sys_DoubleTime();
+	double deadline = start + bound(0, r_mapready_budget.value, 10);
+	double pdeadline = deadline + bound(0, r_mapready_predict.value, 10), listdeadline = deadline;	//FTESurf Patch 2821
+	qboolean airfog;
+	unsigned int shadowbit = 0;
+	memset(&mapready, 0, sizeof(mapready));
+	mapready.trace = !!COM_CheckParm("-mapreadytrace");
+	mapready.epoch = start;
+	mapready.state = "incomplete";
+	mapready.warming = true;
+	MapReady_Resources();
+	if (!r_glsl_warm.ival || qrenderer != QR_OPENGL || !r_shaders)
+		mapready.state = !r_glsl_warm.ival ? "disabled" : "unsupported";
+	else
+	{
+#ifdef GLQUAKE
+		if (gl_config.arb_parallel_shader_compile)
+			batch.limit = countof(batch.links);
+#endif
+		mapready.nextprogress = start + 0.25;
+		SCR_ShaderPrep("start", 0, 0);
+		GLSLWarm_Load();
+		MapReady_Drain(deadline, start + (deadline - start) * 0.5);	//Patch 1501: props get half; the rest stays the compiles'
+		capacity = min(r_numshaders, 32768) * (SHADER_PASS_MAX + 1);
+		programs = malloc(max(1, capacity) * sizeof(*programs));
+		if (!programs)
+			mapready.overflow = true;
+		else
+		{
+			for (i = 0; i < r_numshaders; i++)
+			{
+				s = r_shaders[i];
+				if (!s || s->uses <= 0)
+					continue;
+				for (j = 0; j <= (unsigned int)s->numpasses && j <= SHADER_PASS_MAX; j++)
+				{
+					prog = j ? s->passes[j-1].prog : s->prog;
+					if (!prog)
+						continue;
+					if (count == capacity)
+					{
+						mapready.overflow = true;
+						break;
+					}
+					programs[count++] = prog;
+				}
+				if (mapready.overflow)
+					break;
+			}
+			qsort(programs, count, sizeof(*programs), MapReady_ComparePrograms);
+			// P2125: extra time applies only to the route list, not the general sweeps. P2141: then the map list as well,
+			// which still holds entries the route lacks; what the route compiled counts as available there.
+			if (r_mapready_routeprepare.value > 0)
+			{
+				mapready.routepriority = MapReady_Priority(&batch, programs, count,
+					start + bound(0, r_mapready_routeprepare.value, 20), true);
+				mapready.routeentries = mapready.priority;
+				mapready.routecompiled = mapready.prioritycompiled;
+				mapready.routepending = mapready.prioritypending;
+			}
+			MapReady_Priority(&batch, programs, count, deadline, false);
+			if (!glslwarm_mem)	//no list: nothing known to close over; set after the walk above, which stops at overflow
+				mapready.overflow = true;
+			mapready.fogged = MapReady_Fogged();
+			airfog = mapready.fogged && cl.fog[FOGTYPE_AIR].density;
+#ifdef RTLIGHTS
+			if (r_fakeshadows)
+				shadowbit = PERMUTATION_FAKESHADOWS;
+#endif
+			/*FTESurf Patch 2821: what this map's models and materials will be drawn with comes before the learned list, which
+			  is every map's: on an empty driver cache the list alone outran the time (bhop_canals: 252 permutations left).
+			  The time this takes is given back to the passes below, so all of them end when they did.*/
+			if (r_mapready_predict.value > 0)
+			{
+				double now = Sys_DoubleTime();
+				MapReady_PredictModels(&batch, pdeadline, shadowbit | (airfog ? PERMUTATION_FOG : 0));
+				MapReady_Predict(&batch, pdeadline, airfog, false, shadowbit, false);
+				listdeadline = min(pdeadline, deadline + (Sys_DoubleTime() - now));
+			}
+			for (i = 0; i < (unsigned int)count; i++)
+			{
+				prog = programs[i];
+				if (i && prog == programs[i-1])
+					continue;
+				mapready.programs++;
+				if (!prog->name || !prog->permu[0])
+				{
+					mapready.unavailable++;
+					continue;
+				}
+				w = glslwarm_mem ? Hash_Get(&glslwarm_hash, prog->name) : NULL;
+				if (!w)
+					continue;
+				memset(seen, 0, sizeof(seen));
+				for (perm = 1; perm < PERMUTATIONS; perm++)
+					if (w->bits[perm >> 5] & (1u << (perm & 31)))
+						MapReady_WarmPerm(&batch, prog, perm & prog->supportedpermutations, seen, listdeadline, 0);
+			}
+			MapReady_FinishBatch(&batch);
+			/*FTESurf Patch 1574: then, with what is left of the budget, every combination of each small program's bits.
+			  A water material's defines are part of its program's name, so on a map not played before no list knows its
+			  water, which compiled mid-run on first sight (38 ms cold a permutation); and a program only ever drawn at
+			  permutation 0 is never listed (GLSLWarm_Add). Water, sky and sprites declare 1-3 bits; world and model
+			  programs up to 8, left to the list.*/
+			for (i = 0; i < (unsigned int)count; i++)
+			{
+				unsigned int sp, sub, bits = 0;
+				prog = programs[i];
+				if ((i && prog == programs[i-1]) || !prog->name || !prog->permu[0])
+					continue;
+				sp = prog->supportedpermutations;
+				for (sub = sp; sub; sub &= sub - 1)
+					bits++;
+				if (!sp || bits > GLSLWARM_WHOLE_BITS)
+					continue;
+				mapready.whole++;
+				memset(seen, 0, sizeof(seen));
+				for (sub = sp; sub; sub = (sub - 1) & sp)
+					MapReady_WarmPerm(&batch, prog, sub, seen, listdeadline, 1);
+			}
+			MapReady_FinishBatch(&batch);
+			/*FTESurf Patch 1578: last, where fog can be drawn, the other fog variant of each listed permutation of the larger
+			  programs (fogged if listed without, and the reverse: no-fog surfaces and fog switched off), and the fog-only
+			  one (permutation 0 is never listed). The list is every map's, so a permutation seen only unfogged compiled
+			  mid-run on a fogged map's first play (surf_null: vmt/vertexlit 0x128/0x328, vmt/refract 0x20, 10-16 ms each).
+			  cl.fog holds the map's fog by now: a Cbuf_Execute runs between CSQC_WorldLoaded's localcmd and activation.*/
+			for (i = 0; mapready.fogged && i < (unsigned int)count; i++)
+			{
+				unsigned int sp, sub, bits = 0;
+				prog = programs[i];
+				if ((i && prog == programs[i-1]) || !prog->name || !prog->permu[0])
+					continue;
+				sp = prog->supportedpermutations;
+				for (sub = sp; sub; sub &= sub - 1)
+					bits++;
+				if (!(sp & PERMUTATION_FOG) || bits <= GLSLWARM_WHOLE_BITS)
+					continue;	//no fog, or every combination warmed above
+				mapready.fog++;
+				memset(seen, 0, sizeof(seen));
+				MapReady_WarmPerm(&batch, prog, PERMUTATION_FOG, seen, listdeadline, 2);
+				w = glslwarm_mem ? Hash_Get(&glslwarm_hash, prog->name) : NULL;
+				for (perm = 1; w && perm < PERMUTATIONS; perm++)
+					if (w->bits[perm >> 5] & (1u << (perm & 31)))
+						MapReady_WarmPerm(&batch, prog, (perm & sp) ^ PERMUTATION_FOG, seen, listdeadline, 2);
+			}
+			MapReady_FinishBatch(&batch);
+			/*FTESurf Patch 2220 (2821: the first of these now runs before the lists): the permutation each material in
+			  use will be drawn with (MapReady_Predict), in
+			  r_mapready_predict seconds of their own beyond the budget the passes above share: on a first visit the material
+			  programs alone outrun 6 s (bhop_uncanny: 89 compiles, ~80 ms each, so the 4 hitches of a 20 s roam stayed at 6 s
+			  and went at 10 s). First as the main view draws them now -- with fog only if the map's air fog is on at
+			  activation (a Source map counts as fogged above for its water, but bhop_uncanny's controller starts off and
+			  every miss was unfogged) -- then, where fog can be drawn, the other way (water fog, the 3D sky and the captures).*/
+			if (r_mapready_predict.value > 0)
+			{
+				if (mapready.fogged)
+					MapReady_Predict(&batch, pdeadline, !airfog, true, shadowbit, false);
+				// Warm the other shadow mode only with time left in the existing budget.
+				if (Sys_DoubleTime() < pdeadline && Shader_PermutationEnabled(PERMUTATION_FAKESHADOWS))
+					MapReady_Predict(&batch, pdeadline, airfog, false, shadowbit ^ PERMUTATION_FAKESHADOWS, true);
+			}
+			// Diagnostic only, after the compile passes so printing cannot spend
+			// the budget that selected the ready permutations.
+			if (mapready.trace)
+			{
+				for (i = 0; i < (unsigned int)count; i++)
+				{
+					prog = programs[i];
+					if ((i && prog == programs[i-1]) || !prog->name)
+						continue;
+					Con_Printf("mapready trace: active %x %s\n", prog->supportedpermutations, prog->name);
+				}
+			}
+		}
+		free(programs);
+		MapReady_Drain(deadline, 0);	//a prop finishing now is past the shader walk anyway
+		if (!mapready.overflow && !mapready.unavailable && !mapready.failed && !mapready.pending && !mapready.otherpending &&
+			!mapready.modelpending && !mapready.modelfailed && !mapready.modelunrequested &&
+			!mapready.imagepending && !mapready.imagefailed && !mapready.imageunrequested)
+			mapready.state = "ready-closure";
+		SCR_ShaderPrepDone(Sys_DoubleTime() - start);
+	}
+	mapready.seconds = Sys_DoubleTime() - start;
+	mapready.invalidated = shader_reload_needed;
+	mapready.warming = false;
+	mapready.observing = true;
+	GLSLWarm_Save(); // loading boundary only, never late-work telemetry
+	Shader_LateMapActive();	//FTESurf Patch 2821
+	Con_DPrintf("mapready: %s compiled %i pending %i failed %i in %.1fms%s\n", mapready.state,
+		mapready.compiled, mapready.pending, mapready.failed, mapready.seconds*1000, mapready.budgethit ? " (budget)" : "");
+}
 void Shader_Shutdown (void)
 {
 	int i;
 	shader_t *shader;
 
+	GLSLWarm_Save();	//FTESurf Patch 1277
 	if (!r_shaders)
 		return;	/*nothing needs freeing yet*/
 	for (i = 0; i < r_numshaders; i++)
@@ -4958,6 +6951,28 @@ static void Shader_FixupProgPasses(parsestate_t *ps, shaderpass_t *pass)
 	cin_t *cin = R_ShaderGetCinematic(shader);
 #endif
 
+#ifdef VKQUAKE
+	// Source #FRAMES carries a pass-local $2darray. Pick its Vulkan program
+	// before the base program's diffuse/upper metadata rewrites this pass.
+	if (qrenderer == QR_VULKAN && pass->texgen == T_GEN_SINGLEMAP && TEXVALID(pass->anim_frames[0]) &&
+			(pass->anim_frames[0]->flags & IF_TEXTYPEMASK) == IF_TEXTYPE_2D_ARRAY &&
+			pass->prog->name && !strncmp(pass->prog->name, "vmt/twotexture#", 15) &&
+			Q_strcasestr(pass->prog->name, "#FRAMES"))
+	{
+		char name[512];
+		if (strlen(pass->prog->name) < sizeof(name) - 6)
+		{
+			program_t *variant;
+			Q_snprintfz(name, sizeof(name), "vmt/twotextureframes%s", pass->prog->name + 14);
+			variant = Shader_FindGeneric(name, QR_VULKAN);
+			if (variant)
+			{
+				Shader_ReleaseGeneric(pass->prog);
+				pass->prog = variant;
+			}
+		}
+	}
+#endif
 	//if the glsl doesn't specify all samplers, just trim them.
 	pass->numMergedPasses = pass->prog->numsamplers;
 
@@ -5482,6 +7497,32 @@ static const char *Shader_AlphaMaskProgArgs(shader_t *s)
 			return "#MASK=0.5#MASKLT=1";	//ignore the eq part.
 		}
 	}
+
+	//nettest: a shader can carry its alpha test ONLY in its program args, with no pass and no
+	//alphafunc at all - and the GoldSrc '{' world shader is exactly that shape:
+	//    "{ fte_program defaultwall#MASK=0.666#MASKLT }"      (Shader_DefaultBSPQ1, below)
+	//Reading passes[0] alone therefore returned "" for EVERY masked GoldSrc world texture, so
+	//neither the depthonly nor the rtlight override was ever given a mask for them. The visible
+	//consequence was that a flashlight lit up the keyed-out holes of grates, ladders and
+	//func_illusionary ladders: the additive rtlight pass had no discard, so it deposited light
+	//across the whole quad. Studio models were unaffected and did work, because HLSHADER_MASKED
+	//writes a real "alphaFunc GE128" pass - which is exactly why the same fix landed on models
+	//and not on brushes, and why the two were reported separately.
+	//
+	//Recover the values from the program name instead. Rebuilt from the parsed numbers rather
+	//than returned as a substring, so that unrelated args (#usemods, which sets calcgens) cannot
+	//leak into the override's program name and change its behaviour.
+	if (s->prog && s->prog->name && strchr(s->prog->name, '#'))
+	{
+		float m = Com_FloatArgument(s->prog->name, "MASK", 4, -1);
+		if (m >= 0)
+		{	//"MASK" cannot match "MASKLT": Com_FloatArgument requires the next char to be
+			//'=', '#' or NUL, and MASKLT's is 'L', so the two are read independently.
+			if (Com_FloatArgument(s->prog->name, "MASKLT", 6, 0) != 0)
+				return va("#MASK=%g#MASKLT=1", m);
+			return va("#MASK=%g", m);
+		}
+	}
 	return "";
 }
 
@@ -5665,6 +7706,25 @@ static void Shader_Programify (parsestate_t *ps)
 	}
 }
 
+//FTESurf Patch 3025: what r_halfrate shades once per 2x2 pixels: the materials that cost the most and change the least from
+//one pixel to the next. It was everything but text: the menus, the HUD and every full screen effect too, so the whole
+//picture went coarse. Holes (fences, leaves) stay sharp, their outline is made by the shader.
+static qboolean Shader_HalfRatePass (const shader_t *s, const shaderpass_t *pass)
+{
+	static const char *const progs[] = {"vmt/lightmapped", "vmt/transition", "vmt/vertexlit", "vmt/water", "vmt/wateranim"};
+	const program_t *p = s->prog ? s->prog : pass->prog;
+	size_t i, len;
+	if (!p || !p->name || (s->usageflags & SUF_2D) || (pass->shaderbits & SBITS_ATEST_BITS) || strstr(p->name, "#MASK"))
+		return false;
+	for (i = 0; i < countof(progs); i++)
+	{
+		len = strlen(progs[i]);
+		if (!Q_strncasecmp(p->name, progs[i], len) && (!p->name[len] || p->name[len] == '#'))
+			return true;
+	}
+	return false;
+}
+
 static void Shader_Finish (parsestate_t *ps)
 {
 	shader_t *s = ps->s;
@@ -5711,7 +7771,35 @@ static void Shader_Finish (parsestate_t *ps)
 		pass = &s->passes[s->numpasses++];
 		pass->tcgen = TC_GEN_BASE;
 		pass->texgen = T_GEN_DIFFUSE;
-		pass->shaderbits |= SBITS_MISC_DEPTHWRITE;
+		/*
+		FTESurf Patch 300: AN ADDITIVE SURFACE MUST NOT WRITE DEPTH, and this was
+		the one shape in the shader system where it did.
+
+		A real pass earns depthwrite by being opaque -- Shader_EndPass grants it
+		only when the blend is `ONE ZERO` (:5732-5736).  This back-fill, for a
+		top-level `program` with no pass block of its own, granted it
+		unconditionally.  The bits it is granting it ON TOP OF are not empty:
+		Shader_ProgBlendFunc aims at passes[0] before numpasses exists
+		(:3150-3162), so by the time we get here `progblendfunc add` has already
+		written SRCBLEND_ONE|DSTBLEND_ONE, and the `|=` below preserved it.  The
+		result was an additive surface that also stamped the depth buffer --
+		which, since SHADER_SORT_ADDITIVE draws after opaque, means every glow
+		occluded the glows and blended surfaces drawn behind it.
+
+		Reached today by vmt/emissive (Patch 250 -- mine, and it has had this
+		since it shipped), and it is what Patch 300 would have inflicted on the
+		1,659 additive UnlitGeneric and 838 additive Sprite materials it moves
+		onto a program.  The CSQC sprite draws are immune and always were:
+		BEF_FORCEADDITIVE clears SBITS_MISC_DEPTHWRITE outright
+		(gl_backend.c:3289-3293), which is exactly why the reported artefact was
+		a fog colour and not a depth hole.
+
+		Ordinary transparency has the same rule: alpha-zero label pixels must
+		not stamp square depth holes into later translucent portal doors.
+		*/
+		if (!(pass->shaderbits & SBITS_BLEND_BITS) ||
+			(pass->shaderbits & SBITS_BLEND_BITS) == (SBITS_SRCBLEND_ONE|SBITS_DSTBLEND_ZERO))
+			pass->shaderbits |= SBITS_MISC_DEPTHWRITE;
 		pass->rgbgen = RGB_GEN_IDENTITY;
 		pass->alphagen = ALPHA_GEN_IDENTITY;
 		pass->numMergedPasses = 1;
@@ -5980,7 +8068,8 @@ done:;
 				s->sort = SHADER_SORT_OPAQUE;
 			else if (maskpass == -1)
 			{
-				if (s->numpasses && s->passes[0].blendmode == PBM_ADD)
+				if (s->numpasses && (s->passes[0].blendmode == PBM_ADD ||	//FTESurf Patch 783: and additive with alpha
+				    (s->passes[0].shaderbits&SBITS_BLEND_BITS) == (SBITS_SRCBLEND_SRC_ALPHA|SBITS_DSTBLEND_ONE)))
 					s->sort = SHADER_SORT_ADDITIVE;
 				else
 					s->sort = SHADER_SORT_BLEND;
@@ -6049,16 +8138,45 @@ done:;
 			s->sort = SHADER_SORT_OPAQUE;
 	}
 
+	/*
+	FTESurf: REPORT THE FINISHED SORT.
+
+	A material can be correctly marked translucent, be handed a correct #ALPHA and
+	emit a correct progblendfunc, and still be drawn opaque -- because whether it
+	BLENDS is decided here, from the pass bits, and the program branch above
+	(:6412-6423) derives no blend sort at all and force-enables depthwrite.
+	surf_kitsune's grids report `alpha 0.750 translucent 1 blendfunc
+	src_alpha one_minus_src_alpha` from the VMT side and render solid, and there was
+	no way to see which of those two halves was lying.  Static reading of this
+	function said three times that the sort "should" come out SHADER_SORT_BLEND;
+	this prints what it actually is.
+
+	SHADER_SORT_BLEND is 11 and SHADER_SORT_OPAQUE is 5 in the enum at
+	gl_model.h:36-57, so the answer is readable without a decoder ring.
+	*/
+	if (developer.ival)
+		Con_DPrintf("[shader] %-44s sort %2i prog %i passes %i bits0 %#x\n",
+			s->name, s->sort, s->prog?1:0, s->numpasses,
+			s->numpasses ? (unsigned)s->passes[0].shaderbits : 0u);
+
 	if ((s->flags & SHADER_SKY) && (s->flags & SHADER_DEPTHWRITE))
 	{
 		s->flags &= ~SHADER_DEPTHWRITE;
 	}
 
+	//nettest: both per-shader overrides below need the alpha-mask args, so derive them once.
+	//COPIED into a local rather than held as the returned pointer: the program-name branch of
+	//Shader_AlphaMaskProgArgs returns a va() buffer, and the rtlight loop below calls va() once
+	//per lighting mode, which would recycle that buffer out from under us mid-loop.
+	{
+	char mask[64];
+	qboolean tess = (s->prog && s->prog->tess);
+	Q_strncpyz(mask, Shader_AlphaMaskProgArgs(s), sizeof(mask));
+
 	if (!s->bemoverrides[bemoverride_depthonly])
 	{
-		const char *mask = Shader_AlphaMaskProgArgs(s);
-		if (*mask || (s->prog&&s->prog->tess))
-			s->bemoverrides[bemoverride_depthonly] = R_RegisterShader(va("depthonly%s%s", mask, (s->prog&&s->prog->tess)?"#TESS":""), SUF_NONE, 
+		if (*mask || tess)
+			s->bemoverrides[bemoverride_depthonly] = R_RegisterShader(va("depthonly%s%s", mask, tess?"#TESS":""), SUF_NONE,
 				"{\n"
 					"program depthonly\n"
 					"{\n"
@@ -6068,7 +8186,22 @@ done:;
 					"}\n"
 				"}\n");
 	}
-	if (!s->bemoverrides[LSHADER_STANDARD] && (s->prog&&s->prog->tess))
+	//nettest: the RTLIGHT pass needs the mask for exactly the reason the depth pass did, and
+	//never got it - this used to register overrides only for tessellated shaders, so an
+	//alpha-tested surface lit by a dlight (the flashlight, muzzle flashes, explosions) got a
+	//plain `rtlight` program with no discard.  The additive pass then deposited light across
+	//the WHOLE quad, including the texels the base pass keys out.
+	//
+	//That leak was invisible for as long as the keyed-out texels were pure black, because
+	//adding light to black adds nothing you can see.  Both halves of this patch give those
+	//texels a real colour - the wad decoder now keeps the GoldSrc key colour, and
+	//Image_BleedTransparentRGB fills studio skins with neighbouring colour - so the leak
+	//became visible the moment they were fixed: a blue hue on keyed brush faces (the key
+	//colour is usually 0,0,255) and a smear of leaf colour across foliage cards, both only
+	//under a dlight and worst at a grazing angle where the light covers most of the surface.
+	//Registering with `mask` makes the rtlight program compile its MASK permutation, which
+	//rtlight.glsl now discards on, so the light stops where the surface does.
+	if (!s->bemoverrides[LSHADER_STANDARD] && (tess || *mask))
 	{
 		int mode;
 		for (mode = 0; mode < LSHADER_MODES; mode++)
@@ -6077,17 +8210,18 @@ done:;
 				continue;
 			if (s->bemoverrides[mode])
 				continue;
-			s->bemoverrides[mode] = R_RegisterShader(va("rtlight%s%s%s%s#TESS", 
+			s->bemoverrides[mode] = R_RegisterShader(va("rtlight%s%s%s%s%s%s",
 																(mode & LSHADER_SMAP)?"#PCF":"",
 																(mode & LSHADER_SPOT)?"#SPOT":"",
 																(mode & LSHADER_CUBE)?"#CUBE":"",
 #ifdef GLQUAKE
-																(qrenderer == QR_OPENGL && gl_config.arb_shadow && (mode & (LSHADER_SMAP|LSHADER_SPOT)))?"#USE_ARB_SHADOW":""
+																(qrenderer == QR_OPENGL && gl_config.arb_shadow && (mode & (LSHADER_SMAP|LSHADER_SPOT)))?"#USE_ARB_SHADOW":"",
 #else
-																""
+																"",
 #endif
-																)
-														, s->usageflags, 
+																mask,
+																tess?"#TESS":"")
+														, s->usageflags,
 				"{\n"
 					"program rtlight\n"
 					"{\n"
@@ -6097,6 +8231,7 @@ done:;
 					"}\n"
 				"}\n");
 		}
+	}
 	}
 
 	if (!s->prog && sh_config.progs_supported && (r_forceprogramify.ival || (ps->parseflags & SPF_PROGRAMIFY)))
@@ -6242,7 +8377,13 @@ done:;
 		{
 			pass = &s->passes[i];
 			if (pass->prog)
+			{	//FTESurf Patch 2764: its further maps are samplers of the same draw, not passes. Taken for passes, Source's Refract (three
+				//maps) went through the CPU on Vulkan, each vertex, each frame: surf_trick_xmasjungle's icicles, 0.9 ms
+				if (!pass->numtcmods && pass->tcgen == TC_GEN_BASE && (Shader_PassOneColour(pass) ||
+					((pass->rgbgen == RGB_GEN_VERTEX_LIGHTING || pass->rgbgen == RGB_GEN_VERTEX_EXACT) && pass->alphagen == ALPHA_GEN_VERTEX)))
+					i += max(1, pass->numMergedPasses) - 1;
 				continue;
+			}
 			if (pass->numtcmods || (s->passes[i].tcgen != TC_GEN_BASE && s->passes[i].tcgen != TC_GEN_LIGHTMAP) || !(s->passes[i].flags & SHADER_PASS_NOCOLORARRAY))
 			{
 				s->flags |= SHADER_NEEDSARRAYS;
@@ -6269,12 +8410,10 @@ done:;
 		}
 	}
 
-	if (!r_halfrate.ival)
+	for (i = 0; i < s->numpasses; i++)
 	{
-		for (i = 0; i < s->numpasses; i++)
-		{
+		if (!r_halfrate.ival || !Shader_HalfRatePass(s, &s->passes[i]))
 			s->passes[i].shaderbits |= SBITS_MISC_FULLRATE;
-		}
 	}
 }
 /*
@@ -6353,7 +8492,9 @@ void QDECL R_BuildDefaultTexnums(texnums_t *src, shader_t *shader, unsigned int 
 		*h = 0;
 	if (*imagename == '/' || strchr(imagename, ':'))
 	{	//this is not security. this is anti-spam for the verbose security in the filesystem code.
-		Con_Printf("Warning: shader has absolute path: %s\n", shader->name);
+		if (!(shader->generator == Shader_Default2D && shader->genargs &&
+			(!strncmp(shader->genargs, "https://", 8) || !strncmp(shader->genargs, "http://", 7))))
+			Con_Printf("Warning: shader has absolute path: %s\n", shader->name);
 		*imagename = 0;
 	}
 
@@ -6482,7 +8623,9 @@ void QDECL R_BuildDefaultTexnums(texnums_t *src, shader_t *shader, unsigned int 
 		if (!TEXVALID(tex->fullbright))
 		{
 			extern cvar_t r_fb_bmodels;
-			if ((shader->flags & SHADER_HASFULLBRIGHT) && r_fb_bmodels.value && gl_load24bit.value)
+			//FTESurf Patch 1779: not for a material that names its own textures -- HL2's lamppost03a_glow (the lens's
+			//own material) was found for lamppost03a's pole and added its white disc over the pole's UVs.
+			if ((shader->flags & SHADER_HASFULLBRIGHT) && r_fb_bmodels.value && gl_load24bit.value && !shader->nonameguess)
 			{
 				if (!TEXVALID(tex->fullbright) && *mapname)
 					tex->fullbright = R_LoadHiResTexture(va("%s_luma:%s_glow", mapname, mapname), NULL, imageflags);
@@ -7350,7 +9493,7 @@ void Shader_DefaultBSPQ1(parsestate_t *ps, const char *shortname, const void *ar
 			Z_Free(s->skydome);
 			s->skydome = (skydome_t *)Z_Malloc(sizeof(skydome_t));
 
-			okay = Shader_ParseSkySides(shortname, "", s->skydome->farbox_textures);
+			okay = Shader_ParseSkySides(shortname, "", s->skydome->farbox_textures, s->skydome->farbox_tscale);
 			s->flags |= SHADER_SKY|SHADER_NODLIGHT;
 			s->sort = SHADER_SORT_SKY;
 
@@ -7386,6 +9529,12 @@ void Shader_DefaultBSPQ1(parsestate_t *ps, const char *shortname, const void *ar
 	{
 		/*alpha test*/
 		if (sh_config.progs_supported)
+			//NOTE: this shader deliberately has no passes, and that is NOT the reason masked
+			//world surfaces render black - A/B tested. Adding "{ map $diffuse }" here to match
+			//Shader_DefaultBSPLM changes nothing: with or without it these shaders report
+			//SHADER_HASLIGHTMAP set and 3 passes, identical to an ordinary wall, because the
+			//passes are synthesised from the program's declared samplers at :6245 rather than
+			//from the script. Recorded so the same idea is not tried a third time.
 			builtin = (
 				"{\n"
 					"fte_program defaultwall#MASK=0.666#MASKLT\n"
@@ -7609,16 +9758,31 @@ void Shader_DefaultSkinShell(parsestate_t *ps, const char *shortname, const void
 		"}\n"
 		);
 }
-void Shader_Default2D(parsestate_t *ps, const char *shortname, const void *genargs)
+//FTESurf Patch 1739: the image flags Shader_Default2D loads a pic with, for code that makes a pic's texture itself
+//(pr_menu.c steam_libraryimage) -- Image_FindTexture matches IF_PREMULTIPLYALPHA, so they must agree.
+qboolean Shader_2DPicPremul(void)
 {
-	shader_t *s = ps->s;
-	if (Shader_ParseShader(ps, "default2d"))
-		return;
-	if (sh_config.progs_supported && qrenderer != QR_DIRECT3D9
+	return sh_config.progs_supported && qrenderer != QR_DIRECT3D9
 #ifdef HAVE_LEGACY
 			&& !dpcompat_nopremulpics.ival
 #endif
-	)
+			;
+}
+void Shader_Default2D(parsestate_t *ps, const char *shortname, const void *genargs)
+{
+	shader_t *s = ps->s;
+	const char *picname = s->name;
+	const char *subdirs = genargs;
+	// Shader keys normalize slashes, but https:// is a transport identity, not
+	// a filesystem path. R_RegisterPic carries its original bytes separately.
+	if (subdirs && (!strncmp(subdirs, "https://", 8) || !strncmp(subdirs, "http://", 7)))
+	{
+		picname = subdirs;
+		subdirs = NULL;
+	}
+	if (picname == s->name && Shader_ParseShader(ps, "default2d"))
+		return;
+	if (Shader_2DPicPremul())
 	{
 		//hexen2 needs premultiplied alpha to avoid looking ugly
 		//but that results in problems where things are drawn with alpha not 0, so scale vertex colour by alpha in the fragment program
@@ -7634,7 +9798,7 @@ void Shader_Default2D(parsestate_t *ps, const char *shortname, const void *genar
 				"sort additive\n"
 			"}\n"
 			);
-		TEXASSIGN(s->defaulttextures->base, R_LoadHiResTexture(s->name, genargs, IF_PREMULTIPLYALPHA|IF_UIPIC|IF_NOPICMIP|IF_NOMIPMAP|IF_CLAMP|IF_HIGHPRIORITY));
+		TEXASSIGN(s->defaulttextures->base, R_LoadHiResTexture(picname, subdirs, IF_PREMULTIPLYALPHA|IF_UIPIC|IF_NOPICMIP|IF_NOMIPMAP|IF_CLAMP|IF_HIGHPRIORITY));
 	}
 	else
 	{
@@ -7651,7 +9815,7 @@ void Shader_Default2D(parsestate_t *ps, const char *shortname, const void *genar
 				"sort additive\n"
 			"}\n"
 			);
-		TEXASSIGN(s->defaulttextures->base, R_LoadHiResTexture(s->name, genargs, IF_UIPIC|IF_NOPICMIP|IF_NOMIPMAP|IF_CLAMP|IF_HIGHPRIORITY));
+		TEXASSIGN(s->defaulttextures->base, R_LoadHiResTexture(picname, subdirs, IF_UIPIC|IF_NOPICMIP|IF_NOMIPMAP|IF_CLAMP|IF_HIGHPRIORITY));
 	}
 }
 void Shader_PolygonShader(struct shaderparsestate_s *ps, const char *shortname, const void *args)
@@ -7843,6 +10007,34 @@ static qboolean Shader_ParseShader(parsestate_t *ps, const char *parsename)
 			char shaderfile[MAX_QPATH];
 			if (!*token)
 			{
+				//nettest: an external material loader must NOT be allowed to claim a
+				//Q1/HL/Q2 BSP world texture merely because the bare names collide.
+				//
+				//The cod plugin (plug_load cod) registers builtin TOOL materials for
+				//names like "black" - and GoldSrc maps use exactly those names for
+				//ordinary world brushwork.  th_ep1_00's func_wall *92, the only brush
+				//sealing the starting room, is textured "black", so it silently picked
+				//up cod's
+				//    { program tools  map $diffuse
+				//      blendfunc src_alpha one_minus_src_alpha }
+				//instead of the BSP default wall shader.  That sorts SHADER_SORT_BLEND,
+				//so the wall never wrote depth: it rendered as a black film that
+				//occluded nothing, and the entire intro diorama behind it - including
+				//the translucent window panes - drew straight through the wall.
+				//Diagnosed by dumping both shaders with `r_showshader`: the hijacked
+				//one had no SHADER_HASLIGHTMAP, which no real BSP wall shader lacks.
+				//
+				//These formats are loaded natively and never need a plugin's material,
+				//so consulting the loaders for them can only ever do harm.  Shaders
+				//with no model (2D, CSQC, plugin-owned content) are unaffected.
+				qboolean allowmaterialloaders = true;
+				if (ps->s->model)
+					if (ps->s->model->fromgame == fg_quake ||
+						ps->s->model->fromgame == fg_halflife ||
+						ps->s->model->fromgame == fg_quake2)
+						allowmaterialloaders = false;
+
+				if (allowmaterialloaders)
 				for (i = 0; i < materialloader_count; i++)
 				{
 					if (materialloader[i].funcs->ReadMaterial(ps, parsename, Shader_LoadMaterialString))
@@ -7885,6 +10077,8 @@ static qboolean Shader_ParseShader(parsestate_t *ps, const char *parsename)
 			}
 
 			Shader_Reset(ps);
+			if (ps->s->id < shader_parsegen_max)
+				shader_parsegen[ps->s->id].script = true;	//Patch 1267
 
 			Shader_ReadShader(ps, file, sourcefile);
 
@@ -8301,11 +10495,13 @@ static char *Shader_DecomposeSubPass(char *o, shader_t *s, shaderpass_t *p, qboo
 	case T_GEN_TRANSMISSION:	Shader_DecomposeSubPassMap(o, s, "map $transmission", s->defaulttextures[0].transmission); break;
 	case T_GEN_THICKNESS:		Shader_DecomposeSubPassMap(o, s, "map $thickness", s->defaulttextures[0].thickness); break;
 	case T_GEN_CURRENTRENDER:	sprintf(o, "map $currentrender "); break;
+	case T_GEN_CURRENTDEPTH:	sprintf(o, "map $currentdepth"); break;
 	case T_GEN_SOURCECOLOUR:	sprintf(o, "map $sourcecolour"); break;
 	case T_GEN_SOURCEDEPTH:		sprintf(o, "map $sourcedepth"); break;
 	case T_GEN_REFLECTION:		sprintf(o, "map $reflection"); break;
 	case T_GEN_REFRACTION:		sprintf(o, "map $refraction"); break;
 	case T_GEN_REFRACTIONDEPTH:	sprintf(o, "map $refractiondepth"); break;
+	case T_GEN_REFLECTIONDEPTH:	sprintf(o, "map $reflectiondepth"); break;
 	case T_GEN_RIPPLEMAP:		sprintf(o, "map $ripplemap"); break;
 	case T_GEN_SOURCECUBE:		sprintf(o, "map $sourcecube"); break;
 	case T_GEN_GBUFFERCASE:		sprintf(o, "map $gbuffer%i ",p->texgen-T_GEN_GBUFFER0); break;
@@ -8415,6 +10611,8 @@ char *Shader_GetShaderBody(shader_t *s, char *fname, size_t fnamesize)
 			resort = true;
 	}
 
+	if (parsename || s->generator)
+		r_shadergeneration++;	//FTESurf Patch 1905: re-parsed in place, its flags may have changed (review)
 	if (resort)
 	{
 		Mod_ResortShaders();
@@ -8529,6 +10727,67 @@ void Shader_ShaderList_f(void)
 	}
 }
 
+//nettest: print the RESOLVED passes of a shader - what it actually ended up with,
+//not what the script said.
+//
+//A '{' masked bsp texture is generated by Shader_DefaultBSPQ1 (:7448) as a PASSLESS
+//`fte_program defaultwall#MASK...#MASKLT`, while an ordinary wall goes through
+//Shader_DefaultBSPLM (:6954) and carries a real `{ map $diffuse }`.  In both cases
+//the fte_program handler throws the script passes away and synthesises one pass per
+//declared sampler (:6245), setting texgen from prog->defaulttextures but NEVER
+//setting tcgen - so a synthesised lightmap pass keeps tcgen 0 (TC_GEN_BASE) instead
+//of TC_GEN_LIGHTMAP.  Whether that matters depends on which draw path the batch
+//takes, and there is no way to tell by reading the script.  So print texgen/tcgen
+//per pass and diff the masked shader against the ordinary one beside it.
+void Shader_ShaderPasses_f(void)
+{
+	static const char *tcgennames[] = {"BASE","LIGHTMAP","ENVIRONMENT","DOTPRODUCT","VECTOR",
+		"NORMAL","SVECTOR","TVECTOR","SKYBOX","WOBBLESKY","REFLECT","CHROME","UNSPECIFIED"};
+	const char *want = Cmd_Argv(1);
+	unsigned int i;
+	int j, shown = 0;
+
+	if (!*want)
+	{
+		Con_Printf("r_shaderpasses <shader name substring>\n"
+		           "  e.g. r_shaderpasses {stripeh   /   r_shaderpasses nm_metal8\n");
+		return;
+	}
+
+	for (i = 0; i < r_numshaders; i++)
+	{
+		shader_t *s = r_shaders[i];
+		if (!s || !strstr(s->name, want))
+			continue;
+		shown++;
+		Con_Printf("^2%s^7  flags=0x%x%s%s  sort=%i  passes=%i  prog=%s  depthpush=%g\n",
+			s->name, s->flags,
+			(s->flags & SHADER_HASLIGHTMAP)?" HASLIGHTMAP":" ^1noLIGHTMAP^7",
+			(s->flags & SHADER_HASDIFFUSE)?" HASDIFFUSE":"",
+			s->sort, s->numpasses,
+			(s->prog && s->prog->name)?s->prog->name:"<none>", s->depthpush);
+		if (s->defaulttextures)
+			Con_Printf("    images: diffuse=%s lower=%s fullbright=%s\n",
+				s->defaulttextures->base?s->defaulttextures->base->ident:"<none>",
+				s->defaulttextures->loweroverlay?s->defaulttextures->loweroverlay->ident:"<none>",
+				s->defaulttextures->fullbright?s->defaulttextures->fullbright->ident:"<none>");
+		for (j = 0; j < s->numpasses; j++)
+		{
+			shaderpass_t *p = &s->passes[j];
+			Con_Printf("    pass %i: texgen=%-3i tcgen=%-3i(%s)%s shaderbits=0x%x prog=%s merged=%u\n",
+				j, (int)p->texgen, (int)p->tcgen,
+				((unsigned)p->tcgen < countof(tcgennames))?tcgennames[p->tcgen]:"?",
+				(p->texgen == T_GEN_LIGHTMAP && p->tcgen != TC_GEN_LIGHTMAP)?
+					" ^1<-- LIGHTMAP SAMPLER WITH NON-LIGHTMAP TCGEN^7":"",
+				(unsigned)p->shaderbits,
+				(p->prog && p->prog->name)?p->prog->name:"<none>",
+				(unsigned)p->numMergedPasses);
+		}
+	}
+	if (!shown)
+		Con_Printf("no loaded shader matches \"%s\"\n", want);
+}
+
 void Shader_TouchTexnums(texnums_t *t)
 {
 	if (t->base)
@@ -8575,6 +10834,33 @@ void Shader_TouchTextures(void)
 		for (j = 0; j < max(1,s->numdefaulttextures); j++)
 			Shader_TouchTexnums(&s->defaulttextures[j]);
 	}
+	{	//FTESurf Patch 1548: and the sky in use's box faces (gl_warp.c)
+		void R_TouchForcedSky(void);
+		R_TouchForcedSky();
+	}
+}
+
+/*
+  nettest Patch 141.  WHO ASKED, so the map-load cost can be attributed.
+
+  Shader_DoReload is called from six places and its timing print could not say
+  which one it was, which made "why does this run twice per map load" a matter
+  of reading call graphs.  Callers set this immediately before calling; it is
+  advisory only and never read for anything but the message.
+*/
+const char *shader_reload_why = "?";
+
+//Patch 1267: whether the scripts define a shader under a name its reparse tries.
+static qboolean Shader_HasScript(const char *cleanname, const char *shortname)
+{
+	if (sh_config.shadernamefmt)
+	{
+		char drivername[MAX_QPATH];
+		Q_snprintfz(drivername, sizeof(drivername), sh_config.shadernamefmt, cleanname);
+		if (Shader_LocateSource(drivername, NULL, NULL, NULL, NULL))
+			return true;
+	}
+	return Shader_LocateSource(cleanname, NULL, NULL, NULL, NULL) || Shader_LocateSource(shortname, NULL, NULL, NULL, NULL);
 }
 
 void Shader_DoReload(void)
@@ -8592,6 +10878,27 @@ void Shader_DoReload(void)
 		return;
 	if (!r_shaders)
 		return;	//err, not ready yet
+
+	/*
+	FTESurf Build 7: this function is a leading suspect for the map-load time and
+	nobody had ever measured it.  Both arms are O(everything), and neither says so:
+
+	  - the RESCAN arm walks FOUR COM_EnumerateFiles patterns across every mounted
+	    package.  With Momentum + CS:S + HL2 + CS:GO + TF2 that is several hundred
+	    thousand file entries, four times.
+	  - the RELOAD arm below walks every shader that has ever been created in this
+	    process and re-parses each one's source -- which for a Source map means
+	    re-reading and re-parsing its .vmt out of a VPK.  That is why the console
+	    shows the same materials being parsed on every map change, including
+	    materials belonging to maps that are not being loaded.
+
+	So: time both, and count what the reload arm actually did.  Developer-gated,
+	one clock read otherwise.
+	*/
+	double t0 = Sys_DoubleTime();
+	unsigned int reparsed = 0, regenerated = 0, live = 0, skipped = 0;
+	qboolean rescanned = shader_rescan_needed;
+	qboolean targeted = shader_rescan_needed && !shader_reload_full;	//Patch 1267
 
 	if (shader_rescan_needed)
 	{
@@ -8616,6 +10923,8 @@ void Shader_DoReload(void)
 			return;
 		Con_DPrintf("Reloading shaders\n");
 	}
+	Shader_LateMapActive();	//FTESurf Patch 2821
+	r_shadergeneration++;	//Patch 1905: below the every-frame early return (GLSCR_UpdateScreen calls this each frame)
 	shader_reload_needed = false;
 	R2D_ImageColours(1,1,1,1);
 	TRACE(("Reloading generics\n"));
@@ -8626,37 +10935,49 @@ void Shader_DoReload(void)
 		s = r_shaders[i];
 		if (!s || !s->uses)
 			continue;
+		live++;
 		ps.s = s;
 		ps.saveshaderbody = NULL;
+		oldsort = s->sort;
 
 		strcpy(cleanname, s->name);
 		argsstart = *cleanname?strchr(cleanname+1, '#'):NULL;
 		if (argsstart)
 			*argsstart = 0;
 		COM_StripExtension (cleanname, shortname, sizeof(shortname));
+		if (targeted && s->id < shader_parsegen_max && shader_parsegen[s->id].gen == shader_fsgen
+			&& !shader_parsegen[s->id].script && !Shader_HasScript(cleanname, shortname))
+		{
+			skipped++;	//Patch 1267: parsed after the last filesystem change
+			continue;
+		}
 		TRACE(("reparsing %s\n", s->name));
 		if (ruleset_allow_shaders.ival && !(s->usageflags & SUR_FORCEFALLBACK))
 		{
+			reparsed++;
 			if (sh_config.shadernamefmt)
 			{
 				char drivername[MAX_QPATH];
 				Q_snprintfz(drivername, sizeof(drivername), sh_config.shadernamefmt, cleanname);
 				if (Shader_ParseShader(&ps, drivername))
-					continue;
+					goto sortcheck;
 			}
 			if (Shader_ParseShader(&ps, cleanname))
-				continue;
+				goto sortcheck;
 			if (strcmp(cleanname, shortname))
 				if (Shader_ParseShader(&ps, shortname))
-					continue;
+					goto sortcheck;
 		}
 		if (s->generator)
 		{
-			oldsort = s->sort;
+			regenerated++;
 			Shader_Regenerate(&ps, shortname);
-			if (s->sort != oldsort)
-				resort = true;
 		}
+	sortcheck:
+		//Material loaders and shader files can change sort too. Their early
+		//continues left live water/glass batches in the old world bucket.
+		if (s->sort != oldsort)
+			resort = true;
 	}
 
 	TRACE(("Resorting shaders\n"));
@@ -8665,12 +10986,43 @@ void Shader_DoReload(void)
 	{
 		Mod_ResortShaders();
 	}
+
+	if (developer.ival)
+		Con_Printf("^5shaders^7 %6.0fms  %s from %s, %u live of %u ever: %u reparsed, %u regenerated, %u parsed since the files changed\n",
+			(Sys_DoubleTime() - t0) * 1000, rescanned?"RESCAN+reload":"reload",
+			shader_reload_why, live, (unsigned)r_numshaders, reparsed, regenerated, skipped);
+	shader_reload_full = false;
 }
+
+/*
+  nettest Patch 141.  WHO RAISED THE FLAG.
+
+  Shader_DoReload re-parses EVERY live shader whenever this has been called even
+  once, so a single CVAR_SHADERSYSTEM cvar changing after a map has loaded costs
+  a full re-parse of the map's whole material set on the next frame -- measured
+  at 599ms for 197 shaders on kz_bhop_yonkoma, one second after the identical
+  692ms reload CL_MakeActive had just done.
+
+  There is no way to tell from the reload itself what asked for it, so callers
+  leave their reason here.  developer 2, because on a busy frame this can fire
+  more than once and the point is to catch the ones that fire per map load.
+*/
+const char *shader_needreload_why = "?";
 
 void Shader_NeedReload(qboolean rescanfs)
 {
+	if (mapready.observing && !mapready.warming)
+		mapready.invalidated = true;
+	if (!shader_reload_needed && developer.ival >= 2)
+		Con_DPrintf("^5shaders^7 reload requested by %s%s\n",
+			shader_needreload_why, rescanfs?" (+filesystem rescan)":"");
 	if (rescanfs)
+	{
 		shader_rescan_needed = true;
+		shader_fsgen++;	//Patch 1267
+	}
+	else
+		shader_reload_full = true;
 	shader_reload_needed = true;
 }
 
@@ -8934,6 +11286,8 @@ int R_GetShaderSizes(shader_t *shader, int *width, int *height, qboolean blockti
 shader_t *R_RegisterPic (const char *name, const char *subdirs)
 {
 	shader_t *shader;
+	if (!strncmp(name, "https://", 8) || !strncmp(name, "http://", 7))
+		subdirs = name;
 	shader = R_LoadShader (NULL, name, SUF_2D, Shader_Default2D, subdirs);
 	return shader;
 }

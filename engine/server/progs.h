@@ -111,6 +111,7 @@ extern globalptrs_t *pr_global_ptrs;
 
 extern pubprogfuncs_t *svprogfuncs;	//instance
 extern progparms_t svprogparms;
+extern qcgcstats_t sv_qcgcstats;	//FTESurf P2080 (pr_cmds.c)
 extern progsnum_t svmainprogs;
 extern progsnum_t clmainprogs;
 #define	HLEDICT_FROM_AREA(l) STRUCT_FROM_LINK(l,hledict_t,area)

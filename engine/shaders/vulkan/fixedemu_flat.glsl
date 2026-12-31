@@ -1,4 +1,7 @@
+!!permu FOG
 !!samps 1
+!!cvarb r_fog_linear=false
+!!cvarb r_fog_exp2=false
 
 layout(constant_id = 0) const int alphatest = 4;
 
@@ -8,6 +11,8 @@ layout(constant_id = 0) const int alphatest = 4;
 //its really not meant to do anything special.
 
 #include "sys/defs.h"
+#define FOG_PROGLESS	// P2181: GL draws these passes with fixed-function fog
+#include "sys/fog.h"
 
 layout(location=0) varying vec2 tc;
 
@@ -45,6 +50,7 @@ void main ()
 		if (fc.a >= 0.5)
 			discard;
 	}
-	gl_FragColor = fc;
+	// Emulate compatibility GL fog on RGB only; coverage comes from the pass.
+	gl_FragColor = vec4(fog3(fc.rgb), fc.a);
 }
 #endif

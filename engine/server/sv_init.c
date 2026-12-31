@@ -19,6 +19,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 
 #include "quakedef.h"
+#include "fs.h"
 #include "pr_common.h"
 #ifdef SQL
 #include "sv_sql.h"
@@ -28,6 +29,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #endif
 
 #ifndef CLIENTONLY
+#include "sv_held_session.h"
 extern int			total_loading_size, current_loading_size, loading_stage;
 char *T_GetString(int num);
 
@@ -47,6 +49,107 @@ extern cvar_t	sv_cheats;
 extern cvar_t	sv_bigcoords;
 extern cvar_t	sv_gamespeed;
 extern cvar_t	sv_csqc_progname;
+/*FTESurf Patch 2787: the client script this server advertises, as a gzip file: 1.7 MB instead of 8.2, once per player and
+  update. Packed from the very bytes whose checksum goes into the serverinfo; "*csprogsgz" appears there once it is ready. A
+  client that knows the key asks for csprogs.dat.gz (SV_BeginDownload_f), any other for csprogs.dat as before.
+  It has a thread of its own, begun once the map is up: on a loader thread the map load waited 0.4 seconds for it.*/
+static struct
+{
+	unsigned int sum;	//of the plain bytes
+	size_t rawlen;
+	qbyte *raw;	//still to pack
+	qbyte *data;	//NULL: not packed (yet)
+	size_t len;
+	unsigned int job;
+} sv_csqcpack;
+#ifdef MULTITHREAD
+typedef struct
+{
+	void *thread;
+	unsigned int job;
+	qbyte *raw, *data;
+	size_t rawlen, len;
+} csqcpackjob_t;
+static void SV_CSQCPack_Done(void *ctx, void *data, size_t a, size_t b)
+{
+	csqcpackjob_t *j = ctx;
+	Sys_WaitOnThread(j->thread);
+	BZ_Free(j->raw);
+	if (j->job == sv_csqcpack.job && j->data)
+	{
+		sv_csqcpack.data = j->data;
+		sv_csqcpack.len = j->len;
+		InfoBuf_SetValueForStarKey(&svs.info, "*csprogsgz", va("0x%x", (unsigned int)j->len));
+	}
+	else if (j->data)
+		BZ_Free(j->data);	//another file since
+	Z_Free(j);
+}
+static int SV_CSQCPack_Thread(void *arg)
+{
+	static const volatile qboolean never = false;
+	csqcpackjob_t *j = arg;
+	j->data = FS_GZ_Pack(j->raw, j->rawlen, &j->len, &never);
+	COM_AddWork(WG_MAIN, SV_CSQCPack_Done, j, NULL, 0, 0);
+	return 0;
+}
+#endif
+static void SV_CSQCPack_Start(void)
+{
+#ifdef MULTITHREAD
+	csqcpackjob_t *j;
+	if (!sv_csqcpack.raw)
+		return;
+	j = Z_Malloc(sizeof(*j));
+	j->job = sv_csqcpack.job;
+	j->raw = sv_csqcpack.raw;
+	j->rawlen = sv_csqcpack.rawlen;
+	sv_csqcpack.raw = NULL;
+	j->thread = Sys_CreateThread("csqcpack", SV_CSQCPack_Thread, j, THREADP_IDLE, 0);
+	if (!j->thread)
+	{
+		BZ_Free(j->raw);
+		Z_Free(j);
+	}
+#endif
+}
+static void SV_CSQCPack(const void *file, size_t len, unsigned int sum)
+{
+	if (file && sv_csqcpack.data && sv_csqcpack.sum == sum && sv_csqcpack.rawlen == len)
+	{	//the last map's
+		InfoBuf_SetValueForStarKey(&svs.info, "*csprogsgz", va("0x%x", (unsigned int)sv_csqcpack.len));
+		return;
+	}
+	InfoBuf_SetValueForStarKey(&svs.info, "*csprogsgz", "");
+	if (sv_csqcpack.data)
+		BZ_Free(sv_csqcpack.data);
+	if (sv_csqcpack.raw)
+		BZ_Free(sv_csqcpack.raw);
+	sv_csqcpack.data = sv_csqcpack.raw = NULL;
+	sv_csqcpack.job++;
+#ifdef MULTITHREAD
+	if (!file || !isDedicated)
+		return;
+	sv_csqcpack.sum = sum;
+	sv_csqcpack.rawlen = len;
+	sv_csqcpack.raw = BZ_Malloc(len);
+	memcpy(sv_csqcpack.raw, file, len);
+#endif
+}
+vfsfile_t *SV_CSQCPack_Open(void)
+{
+	vfsfile_t *f = sv_csqcpack.data?FS_OpenTemp():NULL;
+	if (f && VFS_WRITE(f, sv_csqcpack.data, sv_csqcpack.len) != sv_csqcpack.len)
+	{
+		VFS_CLOSE(f);
+		return NULL;
+	}
+	if (f)
+		VFS_SEEK(f, 0);
+	return f;
+}
+
+char sv_csqc_sha256[65];	/*P1090: the csprogs this map served, lowercase hex; "" for none*/
 extern cvar_t	sv_calcphs;
 extern cvar_t	sv_playerslots, maxclients, maxspectators;
 extern cvar_t	sv_nqplayerphysics; //auto setting needs updating on map changes
@@ -273,7 +376,9 @@ void SVQ1_CreateBaseline (void)
 			if (!svent->baseline.modelindex)
 				svent->baseline.modelindex = playermodel;
 		}
-		svent->baseline.modelindex&=255;	//FIXME
+		//FTESurf Patch 2953: the whole index. This kept its low byte, so on a map with more than 255 models (surf_olivia) a prop's
+		//baseline named another model: what the client prepares from baselines while loading was prepared for the wrong one.
+		//SV_SendClientPrespawnInfo writes what each protocol can hold.
 
 		if (!svent->baseline.modelindex)
 		{
@@ -499,6 +604,10 @@ void SV_CalcPHS (void)
 	vcount = 0;
 	for (i=0 ; i<num ; i++, scan+=rowbytes)
 	{
+#ifndef SERVERONLY
+		if (!(i & 31))
+			SCR_LoadingPump();	//FTESurf Patch 1244: surf_eternity spends 1.7 s here hosting
+#endif
 		buf.buffer = scan;
 		model->funcs.ClusterPVS(model, i, &buf, PVM_REPLACE);
 		if (i == 0)
@@ -543,6 +652,10 @@ void SV_CalcPHS (void)
 	dest = (unsigned *)model->phs;
 	for (i=0 ; i<num ; i++, dest += rowwords, scan += rowbytes)
 	{
+#ifndef SERVERONLY
+		if (!(i & 31))
+			SCR_LoadingPump();	//FTESurf Patch 1244: surf_eternity spends 1.7 s here hosting
+#endif
 		memcpy (dest, scan, rowbytes);
 		for (j=0 ; j<rowbytes ; j++)
 		{
@@ -679,6 +792,7 @@ void SV_UpdateMaxPlayers(int newmax)
 	if (newmax != svs.allocated_client_slots)
 	{
 		client_t *old = svs.clients;
+		SV_HeldSessionDropAll();
 		for (i = newmax; i < svs.allocated_client_slots; i++)
 		{
 			if (svs.clients[i].state)
@@ -769,10 +883,12 @@ void SV_SetupNetworkBuffers(qboolean bigcoords)
 
 	sv.reliable_datagram.maxsize = sizeof(sv.reliable_datagram_buf);
 	sv.reliable_datagram.data = sv.reliable_datagram_buf;
+	sv.reliable_datagram.allowoverflow = true;
 	sv.reliable_datagram.prim = svs.netprim;
 
 	sv.multicast.maxsize = sizeof(sv.multicast_buf);
 	sv.multicast.data = sv.multicast_buf;
+	sv.multicast.allowoverflow = true;
 	sv.multicast.prim = svs.netprim;
 
 #ifdef NQPROT
@@ -783,10 +899,12 @@ void SV_SetupNetworkBuffers(qboolean bigcoords)
 
 	sv.nqreliable_datagram.maxsize = sizeof(sv.nqreliable_datagram_buf);
 	sv.nqreliable_datagram.data = sv.nqreliable_datagram_buf;
+	sv.nqreliable_datagram.allowoverflow = true;
 	sv.nqreliable_datagram.prim = svs.netprim;
 
 	sv.nqmulticast.maxsize = sizeof(sv.nqmulticast_buf);
 	sv.nqmulticast.data = sv.nqmulticast_buf;
+	sv.nqmulticast.allowoverflow = true;
 	sv.nqmulticast.prim = svs.netprim;
 #endif
 
@@ -839,6 +957,7 @@ This is only called from the SV_Map_f() function.
 void SV_SpawnServer (const char *server, const char *startspot, qboolean noents, qboolean usecinematic, int playerslots)
 {
 	extern cvar_t allow_download_refpackages;
+	extern cvar_t fs_maploadhash;	//ftesurf (P180), lives in fs.c
 	func_t f;
 	const char *file, *csprogsname;
 
@@ -965,6 +1084,33 @@ void SV_SpawnServer (const char *server, const char *startspot, qboolean noents,
 	#define SCR_SetLoadingFile(s)
 #endif
 
+	/*
+	FTESurf Patch 224: decide THIS map's movement ruleset, as early as the map
+	name allows.
+
+	Every later reader has to see the final values, and they are further apart
+	than they look:
+
+	  the two settle frames below run StartFrame, which reaches the gamecode's
+	    own once-per-map init -- and that LATCHES pm_ticrate into the run timer
+	    (src/server/sv_timer.qc, fs_t_tick).  Applied any later and the timer
+	    converts this map's ticks with the previous map's rate.
+	  SV_SetMoveVars / SV_ReportMoveVars read the cvars into movevars.
+	  SV_New_f writes movevars into each client's serverdata message, which is
+	    the whole of what a client predicts with.
+
+	Before Cvar_ApplyLatches on purpose, so a ruleset that sets a CVAR_MAPLATCH
+	cvar takes effect on THIS map rather than the next one.  sv.state is still
+	ss_dead here, so Patch 170's per-cvar callback returns early and does not
+	fight the values being installed; SV_LockMovementVars later in this function
+	is what makes them stick.
+
+	FTESurf Patch 1656: FS_AutoUnmountStale first, so the previous map's packs (a GoldSrc map's Half-Life
+	folders, raised above the Source games) are gone before SV_MapIsGoldSrc reads this map's BSP header.
+	*/
+	FS_AutoUnmountStale();
+	SV_ApplyGamemode(svs.name);
+
 	Cvar_ApplyLatches(CVAR_MAPLATCH, false);
 
 //work out the gamespeed
@@ -974,8 +1120,63 @@ void SV_SpawnServer (const char *server, const char *startspot, qboolean noents,
 					//NQ uses 1, QW uses 0. Awkward.
 	sv.starttime = Sys_DoubleTime();
 
+	FS_LoadStats_Begin();	//ftesurf (P180): bracket from here, because the line below is where it goes wrong
 	COM_FlushTempoaryPacks();
 
+	/*
+	ftesurf (P180): rebuild the filesystem name hash HERE, not only in SV_Map_f.
+
+	COM_FlushTempoaryPacks above drops the PREVIOUS map's embedded pakfile, and in
+	doing so calls FS_FlushFSHashFull -- which does not actually flush anything, it
+	just sets com_fschanged.  com_fschanged is cleared in exactly one place in the
+	engine (FS_RebuildFSHash, fs.c), reachable only from COM_FlushFSCache, and on the
+	map path that already ran back in SV_Map_f -- BEFORE this function.  Nothing
+	clears it again until the NEXT map load.
+
+	So from this line until the end of the map load -- which is to say for
+	Mod_ForName below and every .vmt, .vtf and .mdl it pulls in -- the hashed lookup
+	at FS_FLocateFile is disabled and every single lookup falls into the linear walk
+	that asks each archive in turn to strcmp its entire file list.  With CS:S + HL2 +
+	Momentum that is ~67k comparisons per lookup; with an automounted TF2 or CS:GO on
+	top it is 215k-349k.  A Source map does thousands of lookups.
+
+	It only bites when a temporary pack was actually dropped, i.e. when the PREVIOUS
+	map had an embedded pakfile -- which is nearly every Source map.  That is exactly
+	why the first map of a session loads fine and the second one crawls.
+
+	The rebuild is O(total files) once, which is strictly better than O(total files)
+	thousands of times.  It also calls FS_FlushFSHashReally, which nulls the buckets
+	that COM_FlushTempoaryPacks just freed out from under the hash -- those otherwise
+	stay linked, and the next incremental BuildHash (the map's own pakfile, or an
+	fs_automount) walks them via FS_AddFileHashUnsafe.  That is the Patch 27 crash
+	signature, and it is reachable today.
+
+	FS_RehashIfStale rather than COM_FlushFSCache on purpose: the latter polls every
+	searchpath for external changes first, and one directory answering "changed"
+	forces a full rebuild we did not need.  Measured at +1.5s on a cold map whose
+	hash was already valid.  We are not looking for external edits, we are repairing
+	an invalidation we just caused two lines up.
+
+	The cvar is an escape hatch and an A/B handle, not a preference: set it to 0 to
+	get the old behaviour back and measure the difference with fs_loadstats.
+	*/
+	/* ftesurf (P184): give back the asset packs the PREVIOUS map needed and this one
+	does not, before the rehash below rather than after, so the rebuild and then the
+	whole asset phase both walk the smaller index.
+
+	This is deliberately here and not in FS_AutoMountForMap, where the mounting side
+	lives.  That runs from SV_Map_f BEFORE the COM_FCheckExists loop that decides
+	whether the map exists at all, so dropping there meant a mistyped `map` name
+	unmounted the packs of the map you were still playing and nothing put them back.
+	SV_SpawnServer is only reached once the load is committed.  (P1656: now called above SV_ApplyGamemode.) */
+
+	if (fs_maploadhash.ival)
+		FS_RehashIfStale();
+
+	FS_LoadStats_Phase("retire packs / repair hash");
+
+	//FTESurf Patch 2301: clients may predict smooth noclip with their own userinfo ncsmooth (SV_ClientNoclipSpeed)
+	InfoBuf_SetStarKey(&svs.info, "*ncsmooth", "1");
 	if (sv_cheats.ival)
 	{
 		sv_allow_cheats = true;
@@ -1106,8 +1307,15 @@ void SV_SpawnServer (const char *server, const char *startspot, qboolean noents,
 			Sys_Error("\"%s\" is not a bsp model\n", sv.modelname);
 		else if (!Mod_GetEntitiesString(sv.world.worldmodel))
 			Sys_Error("\"%s\" has no entity data\n", sv.modelname);
+		//FTESurf Patch 1748: a mismatched plugin would silently record 15 on far brushes (review)
+		if ((sv.world.worldmodel->engineflags & MDLF_SOURCEBSP) && !sv.world.worldmodel->farfixknown)
+			Con_Printf(CON_WARNING "%s: the hl2 plugin predates mover 16 -- brushes far from the origin collide and record as mover 15; ship the plugin with this engine\n", sv.modelname);
+		//FTESurf Patch 2150: likewise, scaled static props would collide at scale 1 and the map record mover 18
+		else if ((sv.world.worldmodel->engineflags & MDLF_SOURCEBSP) && !sv.world.worldmodel->scaledknown)
+			Con_Printf(CON_WARNING "%s: the hl2 plugin predates mover 19 -- static props placed at a scale collide at scale 1 and record as mover 18; ship the plugin with this engine\n", sv.modelname);
 	}
 
+	FS_LoadStats_Phase("world model");
 	sv.state = ss_dead;
 
 	//make sure our map's package is loaded.
@@ -1163,14 +1371,25 @@ void SV_SpawnServer (const char *server, const char *startspot, qboolean noents,
 		file = COM_LoadTempFile(csprogsname, 0, &fsz);
 	else
 		file = NULL;
+	sv_csqc_sha256[0] = 0;
 	if (file)
 	{
 		char text[64];
+		/*P1090: the served bytes' sha256, for tasrev_sign (cl_receipt.c): the cvar that named
+		  them is any CSQC's to change afterwards*/
+		if (!isDedicated)	//FTESurf Patch 2778: only a client asks
+		{
+			qbyte digest[32];
+			CalcHash(&hash_sha2_256, digest, sizeof(digest), file, fsz);
+			Base16_EncodeBlock((const char*)digest, sizeof(digest), (qbyte*)sv_csqc_sha256, sizeof(sv_csqc_sha256));
+			sv_csqc_sha256[64] = 0;
+		}
 		sv.csqcchecksum = CalcHashInt(&hash_md4, file, fsz);
 		sprintf(text, "0x%x", sv.csqcchecksum);
 		InfoBuf_SetValueForStarKey(&svs.info, "*csprogs", text);
 		sprintf(text, "0x%x", (unsigned int)fsz);
 		InfoBuf_SetValueForStarKey(&svs.info, "*csprogssize", text);
+		SV_CSQCPack(strcmp(csprogsname, "csprogs.dat")?NULL:file, fsz, sv.csqcchecksum);
 		if (strcmp(csprogsname, "csprogs.dat"))
 			InfoBuf_SetValueForStarKey(&svs.info, "*csprogsname", csprogsname);
 		else
@@ -1178,7 +1397,30 @@ void SV_SpawnServer (const char *server, const char *startspot, qboolean noents,
 	}
 	else
 	{
+		/*
+		  ftesurf (P282): the server half of the silent HUD loss.
+
+		  Publishing "" here tells every connecting client "this server has no
+		  client gamecode", and the client then never even opens its OWN copy --
+		  see CSQC_Init's csqc_nogameaccess branch. For a game whose entire HUD is
+		  CSQC that means the player gets the engine's status bar instead, with
+		  nothing said on either side.
+
+		  This runs inside SV_SpawnServer, i.e. on EVERY map load. So a deploy
+		  that is not atomic -- an scp landing while a rotation happens to be
+		  changing map -- reads a half-written file, publishes "", and recovers
+		  on the next map. "Sometimes, and it depends on the map" is exactly what
+		  that looks like from the player's side.
+
+		  Only the could-not-read case is reported. A server deliberately running
+		  without CSQC has an empty sv_csqc_progname and is not a misconfiguration.
+		*/
+		if (*csprogsname)
+			Con_Printf(CON_ERROR"csprogs: \"%s\" could not be read -- connecting clients "
+					   "will get NO client gamecode (and so no HUD) until this is fixed.\n",
+					   csprogsname);
 		sv.csqcchecksum = 0;
+		SV_CSQCPack(NULL, 0, 0);
 		InfoBuf_SetValueForStarKey(&svs.info, "*csprogs", "");
 		InfoBuf_SetValueForStarKey(&svs.info, "*csprogssize", "");
 		InfoBuf_SetValueForStarKey(&svs.info, "*csprogsname", "");
@@ -1195,6 +1437,7 @@ void SV_SpawnServer (const char *server, const char *startspot, qboolean noents,
 	}
 
 	sv.state = ss_loading;
+	SV_MoverTrialBegin();	//Patch 3042
 
 MSV_OpenUserDatabase();
 
@@ -1375,6 +1618,16 @@ MSV_OpenUserDatabase();
 		svs.clients[i].edict = NULL;
 		svs.clients[i].name = svs.clients[i].namebuf;
 		svs.clients[i].team = svs.clients[i].teambuf;
+		/*FTESurf Patch 325: the mover-tick counter is PER MAP, not per connection.
+		  client_t is memset at connect, so leaving this to run would carry it
+		  across every map a lobby cycles through -- and the value is published to
+		  QC as a 32-bit float, exact only to 2^24 ticks (69.9 h at 0.015, 46.6 h
+		  at 0.010).  Past that it quantises rather than stops, biasing every run
+		  silently, which is worse than a counter that visibly dies.  Resetting
+		  here costs nothing: QC re-latches per run and the edicts are respawned
+		  anyway, so no run can straddle this.*/
+		svs.clients[i].movetickcount = 0;
+		svs.clients[i].portalx = 0;	//FTESurf Patch 346: same float ceiling, same reset
 		InfoSync_Clear(&svs.clients[i].infosync);	//we'll mark all the info as dirty at some point while connecting.
 	}
 
@@ -1603,6 +1856,7 @@ MSV_OpenUserDatabase();
 		file = Mod_GetEntitiesString(sv.world.worldmodel);
 	if (!file)
 		file = "";
+	SV_SelectPortalMover(file);
 
 	switch(svs.gametype)
 	{
@@ -1703,6 +1957,7 @@ MSV_OpenUserDatabase();
 	SVQ2_BuildBaselines();
 #endif
 
+	FS_LoadStats_Phase("gamecode / entities / signon");
 	SV_FlushSignon(true);
 
 	// all spawning is completed, any further precache statements
@@ -1718,6 +1973,9 @@ MSV_OpenUserDatabase();
 	InfoBuf_SetValueForKey (&svs.info, "map", svs.name);
 	if (sv.allocated_client_slots != 1)
 		Con_TPrintf ("Server spawned.\n");	//misc filenotfounds can be misleading.
+#ifdef PEXT_CSQC
+	SV_CSQCPack_Start();
+#endif
 
 	if (!startspot)
 	{
@@ -1841,8 +2099,25 @@ MSV_OpenUserDatabase();
 
 	SSV_UpdateAddresses();
 
+	//FTESurf Patch 170: restore the movement ruleset before the authoritative
+	//refresh below reads it, so a map always starts on this game's numbers
+	//however the previous one ended.  Inert unless the game asked for it.
+	SV_LockMovementVars();
+
+	//FTESurf Patch 313: publish the lock predicate AFTER the restore above and
+	//after the gamemode/per-map overrides are in, because *ruleset's `off`
+	//field is a census against SV_MovementCanonical and both of those move it.
+	//The spawn write is the one that matters most: it is the only one that can
+	//report an off-canonical value nobody set during the run, which is exactly
+	//the state an unlocked ruleset inherits from the config it was started with.
+	SV_PublishRuleset();
+
 	//some mods stuffcmd these, and it would be a shame if they didn't work. we still need the earlier call in case the mod does extra stuff.
 	SV_SetMoveVars();
+
+	//FTESurf Patch 133: report AFTER the authoritative refresh, and only here --
+	//SV_SetMoveVars is called twice per spawn and used to print from inside.
+	SV_ReportMoveVars();
 
 	sv.starttime = Sys_DoubleTime() - sv.time;
 #ifdef SAVEDGAMES
@@ -1854,10 +2129,21 @@ MSV_OpenUserDatabase();
 	Con_ClearNotify();
 #endif
 
+	if (svs.gametype == GT_PROGS && svprogfuncs->PrewarmGC)
+	{	//FTESurf Patch 2745: the first collection copies the whole VM (bhop_canals: 31 MB, 11 ms): here and not in the first run.
+		//An empty lobby server can leave it, and the memory, until it is needed.
+		for (i = 0; i < sv.allocated_client_slots && svs.clients[i].state < cs_connected; i++)
+			;
+		if (!isDedicated || i < sv.allocated_client_slots)
+			svprogfuncs->PrewarmGC(svprogfuncs);
+	}
+
 #ifdef __GLIBC__
 	if (isDedicated)
 		malloc_trim(0);
 #endif
+
+	FS_LoadStats_End(sv.modelname);	//ftesurf (P180)
 }
 
 #endif

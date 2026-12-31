@@ -576,6 +576,7 @@ void QCBUILTIN PF_cl_addprogs (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	else
 	{
 		newp = PR_LoadProgs(prinst, s);
+		CL_PortalFieldsReset();	//FTESurf Patch 1905: an added progs can replace the field table (even a failed load)
 		if (newp >= 0)
 			PR_ProgsAdded(prinst, newp, s);
 	}
@@ -1049,10 +1050,155 @@ void QCBUILTIN PF_cl_clipboard_get(pubprogfuncs_t *prinst, struct globalvars_s *
 	clipboardtype_t cliptype = G_FLOAT(OFS_PARM0);
 	Sys_Clipboard_PasteText(cliptype, PF_cl_clipboard_got, prinst);
 }*/
+/*
+  FTESurf Patch 667: WHAT OF A CLIPBOARD A TEXT FIELD IS GIVEN, for both VMs'
+  paste (pr_csqc.c PF_cs_clipboard_get, pr_menu.c PF_m_clipboard_paste): its
+  first line that holds anything, at most `max` characters of it, a tab as a
+  space, and no control code, no bad sequence, and none of the private codes
+  this engine draws its own glyphs for.  -> how many were written to `out`.
+*/
+int CL_PasteLine(const char *utf8, unsigned int *out, int max)
+{
+	unsigned int c;
+	int error, n = 0;
+
+	while (utf8 && *utf8 && n < max)
+	{
+		c = utf8_decode(&error, utf8, &utf8);
+		if (c == '\r' || c == '\n')
+		{
+			if (n)
+				break;
+			continue;
+		}
+		if (c == '\t')
+			c = ' ';
+		if (error || c < ' ' || c == 0x7f || (c >= 0xe000 && c <= 0xf8ff))
+			continue;
+		out[n++] = c;
+	}
+	return n;
+}
+/* P939: paste without an extra dialog. Both callers retain their native real
+   chord and one-per-press budget. Deliver outside either VM's execution, with
+   the original VM stamp; teardown cancels pending and queued responses. */
+#define CL_PASTE_MAX 256
+typedef void (*pastegive_t)(const unsigned int *text, int chars, unsigned int vm);
+typedef struct
+{
+	pastegive_t give;
+	unsigned int vm;
+	int chars;
+	unsigned int text[CL_PASTE_MAX];
+} pasteanswer_t;
+static pasteanswer_t *cl_paste_ready;
+static unsigned int cl_paste_asked;
+static pastegive_t cl_paste_give;
+static unsigned int cl_paste_vm;
+
+/*After input dispatch, outside either VM. Empty/editor calls keep a caller's
+  CPU-only group; release its owner only when an answer actually enters code.*/
+void CL_Paste_FlushGuarded(void (*beforegive)(void *), void *ctx)
+{
+	pasteanswer_t answer, *p;
+
+#ifdef TEXTEDITOR
+	if (editormodal)
+		return;	/*Renderer tails may run while the script debugger is paused.*/
+#endif
+	if (!(p = cl_paste_ready))
+		return;
+	cl_paste_ready = NULL;
+	answer = *p;
+	memset(p, 0, sizeof(*p));
+	Z_Free(p);
+	if (beforegive)
+		beforegive(ctx);
+	answer.give(answer.text, answer.chars, answer.vm);
+	memset(&answer, 0, sizeof(answer));
+}
+void CL_Paste_Flush(void)
+{
+	CL_Paste_FlushGuarded(NULL, NULL);
+}
+/* Existing render-tail fallback for asynchronous answers without further input. */
+void CL_Paste_DrawLast(void)
+{
+	CL_Paste_Flush();
+}
+static void CL_Paste_Got(void *ctx, const char *utf8)
+{
+	pasteanswer_t *p;
+	pastegive_t give = cl_paste_give;
+
+	if ((unsigned int)(size_t)ctx != cl_paste_asked || !give)
+		return;
+	cl_paste_give = NULL;
+	if (cl_paste_ready)
+		return;
+	p = Z_Malloc(sizeof(*p));
+	p->chars = CL_PasteLine(utf8, p->text, CL_PASTE_MAX);
+	if (!p->chars)
+	{
+		Z_Free(p);
+		return;
+	}
+	p->give = give;
+	p->vm = cl_paste_vm;
+	cl_paste_ready = p;
+}
+/* The caller has already spent its real-key paste budget. */
+void CL_PasteAsk(pastegive_t give, unsigned int vm)
+{
+	if (!give || cl_paste_ready)
+		return;
+	cl_paste_give = give;
+	cl_paste_vm = vm;
+	Sys_Clipboard_PasteText(CBT_CLIPBOARD, CL_Paste_Got, (void*)(size_t)++cl_paste_asked);
+}
+/* NULL drops all responses on native disconnect, including the surviving menu. */
+void CL_PasteDrop(pastegive_t give)
+{
+	if (!give || cl_paste_give == give)
+	{
+		cl_paste_give = NULL;
+		cl_paste_vm = 0;
+		cl_paste_asked++;
+	}
+	if (cl_paste_ready && (!give || cl_paste_ready->give == give))
+	{
+		memset(cl_paste_ready, 0, sizeof(*cl_paste_ready));
+		Z_Free(cl_paste_ready);
+		cl_paste_ready = NULL;
+	}
+}
+
+extern char *cl_csqcclipboard[2];	//FTESurf: keys.c (Key_ConsolePaste)
 void QCBUILTIN PF_cl_clipboard_set(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	clipboardtype_t cliptype = G_FLOAT(OFS_PARM0);
 	const char *str = PR_GetStringOfs(prinst, OFS_PARM1);
+#ifdef CSQC_DAT
+	extern world_t csqc_world;
+	char **last;
+	if (cliptype != CBT_SELECTION)
+		cliptype = CBT_CLIPBOARD;
+	last = &cl_csqcclipboard[cliptype];	//the system may keep the two apart, so each has its own
+	Z_Free(*last);
+	*last = NULL;
+	if (prinst == csqc_world.progs)
+	{	//written out again a character at a time, so the system's own conversion can't make other text of it
+		size_t size = strlen(str)*3 + 8, o = 0;
+		int error;
+		unsigned int c;
+		char *clean = Z_Malloc(size);
+		while (*str && (c = unicode_decode(&error, str, &str, false)) != 0)
+			o += utf8_encode(clean+o, c, size-1-o);
+		clean[o] = 0;
+		*last = clean;
+		str = clean;
+	}
+#endif
 	Sys_SaveClipboard(cliptype, str);
 }
 
@@ -1416,10 +1562,13 @@ const char *PF_cl_serverkey_internal(const char *keyname)
 			ret = "connecting";
 	}
 	else if (!strcmp(keyname, "loadstate"))
-	{
+	{	//FTESurf Patch 1258 review: not va() -- a gamecode loading screen reads this from inside a loading
+		//pump, whose interrupted caller may hold va() strings
+		static char lsbuf[MAX_QPATH+48];
 		extern int			total_loading_size, current_loading_size, loading_stage;
 		extern char			levelshotname[MAX_QPATH];
-		ret = va("%i %u %u \"%s\"", loading_stage, current_loading_size, total_loading_size, levelshotname);
+		Q_snprintfz(lsbuf, sizeof(lsbuf), "%i %u %u \"%s\"", loading_stage, current_loading_size, total_loading_size, levelshotname);
+		ret = lsbuf;
 	}
 	else if (!strcmp(keyname, "transferring"))
 	{
@@ -1437,14 +1586,16 @@ const char *PF_cl_serverkey_internal(const char *keyname)
 			ret = "";	//nothing being downloaded right now
 		else
 		{
+			static char dlbuf[MAX_OSPATH*2+128];	//not va(), as "loadstate"
 			unsigned int fcount;
 			qofs_t tsize;
 			qboolean sizeextra;
 			CL_GetDownloadSizes(&fcount, &tsize, &sizeextra);
 			if (cls.download)	//downloading something
-				ret = va("%u %g %u \"%s\" \"%s\" %g %i %g %g", fcount, (float)tsize, sizeextra?1u:0u, cls.download->localname, cls.download->remotename, cls.download->percent, cls.download->rate, (float)cls.download->completedbytes, (float)cls.download->size);
+				Q_snprintfz(dlbuf, sizeof(dlbuf), "%u %g %u \"%s\" \"%s\" %g %i %g %g", fcount, (float)tsize, sizeextra?1u:0u, cls.download->localname, cls.download->remotename, cls.download->percent, cls.download->rate, (float)cls.download->completedbytes, (float)cls.download->size);
 			else	//not downloading anything right now
-				ret = va("%u %g %u", fcount, (float)tsize, sizeextra?1u:0u);
+				Q_snprintfz(dlbuf, sizeof(dlbuf), "%u %g %u", fcount, (float)tsize, sizeextra?1u:0u);
+			ret = dlbuf;
 		}
 	}
 	else if (!strcmp(keyname, "pausestate"))
