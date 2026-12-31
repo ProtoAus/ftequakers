@@ -8,7 +8,7 @@
 #include "sv_held_clock.h"
 
 _Static_assert(sizeof(float) == 4 && FLT_RADIX == 2 && FLT_MANT_DIG == 24 &&
-	FLT_MAX_EXP == 128 && FLT_EVAL_METHOD == 0, "held clock requires binary32 evaluation");
+	FLT_MAX_EXP == 128 && (FLT_EVAL_METHOD == 0 || FLT_EVAL_METHOD == 16), "held clock requires binary32 evaluation");
 
 static float Held_Min(float a, float b) { return a < b ? a : b; }
 static float Held_Max(float a, float b) { return a > b ? a : b; }

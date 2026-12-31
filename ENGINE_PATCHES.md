@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3062 — CMake on processors with half floats (sv_held_clock.c)
+
+**Problem.** The CMake build takes everything the building machine's processor can do. On one with half floats (AVX512-FP16, some of GitHub's machines) sv_held_clock.c refused to compile, so the same commit passed the test on one machine and failed it on the next.
+
+**Change.** The check at the top of the file also accepts what GCC reports there (FLT_EVAL_METHOD 16). It means that half floats stay half floats; ordinary floats are still computed as ordinary floats, which is what the file needs.
+
+**Verified.** The file compiled with GCC 16 for such a processor: refused before, now accepted, and the machine code is the same as with the half floats switched off. For the processors the game is built for, the machine code is the same before and after. The whole CMake build was not run on such a machine; the test on GitHub does that when it gets one.
+
 ## Patch 3061 — CMake in Debug and with older compilers (plugin.c, iqm/util.h)
 
 **Problem.** After Patch 3059 the project's own CMake test on GitHub still stopped in two places that did not show on this PC. GCC 15 did not know placement `new` in iqm/util.h, which GCC 16 gets from another header. In a Debug build the server did not link: five functions of plugin.c that pass a plugin's input on to the client were in it, too.
