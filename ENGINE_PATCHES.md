@@ -1,5 +1,21 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3067 — Surf Adviser: one practice tip after each ramp (client QC only: cl_adviser.qc, cl_adviser_stats.qc, cl_adviser_gap.qc, cl_compare.qc, cl_describe.qc, cl_hudedit.qc, cl_lines.qc, cl_trail.qc, cl_watch.qc; default.cfg)
+
+**Problem.** The Comparison window shows how far behind a run is, not what was done differently. On the hardest bonuses all good runs look nearly alike, so what they share is worth telling.
+
+**Change.** `hud_compare_adviser 1` (off by default) matches each ramp you rode with the same ramp in up to 8 loaded finishes of the same port and style, by place and direction, and names what cost you most.
+- Measured per ramp: launch, air gain and time, entry speed, energy lost at the board and on the ride, backturn, steadiness, exit speed and angle, ducking, and the height you will have where the reference meets the next ramp.
+- With 4 or more finishes each limit is 1.5 times their own range, never above the fixed limit and never below what one tick changes. Below 4 the fixed limits stand.
+- `hud_compare_report 1` shows the numbers, `hud_compare_gap 1` an estimate of the next gap, `compare adviser` prints the last rides.
+- Only complete finishes count: no flag but the nonce and multi-session bits. Recordings and what the game sends are unchanged. The engine commit is these notes.
+
+**Verified (1 Jan, Linux).**
+- `tools/test_surf_adviser.py` passes and fails on each of 12 deliberate faults; `tools/test_reccheck.py` passes 158 cases. qwprogs.dat and menu.dat are byte for byte those of P3066.
+- Five KSF finishes of surf_medley_fix bonus 4: the slowest, judged by the other four, gets a tip on one of six ramps. The same run changed to leave ramp 3 with 15 u/s less vertical speed is named; with fixed limits it takes 30.
+- The client of 0.2.25 with this client QC and a scripted player on the first ramp of Medley bonus 4: the tips match what it did.
+- Not verified: a person playing a whole bonus, the gap estimate in the game, Windows. On 33 staged maps with logged failures the tighter limits tell failed from passed tries no better than the fixed ones.
+
 ## Patch 3066 — A run continued from a save keeps its recording on the website (server QC only: sv_lobby.qc, sv_timer.qc)
 
 **Problem.** A run continued from a save is recorded into the saved run's file, and that file's header names the saved run. The recorder keeps the id of the run in hand when the save was loaded (`rec_rec_rid`), and the finish posted that one. The website compares the two, finds another run and drops the recording: the time stands, with no replay and nothing to check. It happened whenever another recorded run was in hand at the load, after a map change or a lobby restart too. With no run in hand the finish carried no id, and the website linked it.
