@@ -4,11 +4,15 @@
 !!permu SKELETAL
 !!samps reflectcube
 !!samps =BASE diffuse
+!!samps =ANIMRATE anim:2DArray=0
 !!samps =DETAILMASK upper
 !!samps =ENVFROMMASK reflectmask
 
 #include "sys/defs.h"
 
+#ifdef ANIMRATE	//P3073: vmt/unlitreflectanim, the same with a flipbook for its base (the Makefile builds it from here)
+#define BASE
+#endif
 #ifndef ENVTINT
 #define ENVTINT 1.0,1.0,1.0
 #endif
@@ -103,7 +107,11 @@ void main()
 	float alpha = float(ALPHA);
 #ifdef BASE
 	vec2 btc = tex_c + e_time * vec2(SCROLL);
+#ifdef ANIMRATE
+	vec4 base = texture(s_anim, vec3(btc, mod(e_time * float(ANIMRATE), float(textureSize(s_anim, 0).z))));	//the frame as vmt/animated picks it
+#else
 	vec4 base = texture2D(s_diffuse, btc);
+#endif
 #ifdef DETAILMASK
 	//$detailblendmode 9: the detail picture's alpha cuts into the base's, as much as $detailblendfactor says
 	base.a = mix(base.a, base.a * texture2D(s_upper, (tex_c + e_time * vec2(DETAILSCROLL)) * float(DETAILSCALE)).a, float(DETAILBLEND));	//the scroll is scaled too

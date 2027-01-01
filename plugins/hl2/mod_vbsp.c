@@ -5869,6 +5869,20 @@ static void VBSP_LDRBasis(const qbyte *flat, float col[3][3])
 			col[b][c] = M_SRGBToLinear(min(1, k * col[b][c]), 1.0);
 	}
 }
+/*P3073: the same in linear light, for a map with HDR light: the basis maps keep their shares and average to the flat map.
+  Left as they are they average 0.75 of it on surf_interference, and its floors stood out dark against the flat-lit portals.*/
+static void VBSP_HDRBasis(const qbyte *flat, float col[3][3])
+{
+	float sc = ldexp(1.0f, (signed char)flat[3]), sum, k;
+	int b, c;
+	for (c = 0; c < 3; c++)
+	{
+		sum = col[0][c] + col[1][c] + col[2][c];
+		k = sum > 0 ? 3 * flat[c] * sc / sum : 0;
+		for (b = 0; b < 3; b++)
+			col[b][c] *= k;
+	}
+}
 static void QDECL VBSP_RNMJob(void *ctx, int worker, int idx)
 {
 	const vbsp_luxfaces_t *p = ctx;
@@ -5905,6 +5919,8 @@ static void QDECL VBSP_RNMJob(void *ctx, int worker, int idx)
 				}
 				if (vmt_ldrlight)
 					VBSP_LDRBasis(prv->lightraw + blk + 4*i, col);
+				else
+					VBSP_HDRBasis(prv->lightraw + blk + 4*i, col);
 				for (b = 0; b < 3; b++)
 				{
 					l = 0.2126f*col[b][0] + 0.7152f*col[b][1] + 0.0722f*col[b][2];

@@ -34,6 +34,8 @@
 !!argb bumpcube=0
 !!argb ambientcube=0
 !!argi tints=0
+!!argi selfmix=0
+!!arg3f selftint=1.0 1.0 1.0
 
 // Source VertexLitGeneric after GL plugins/hl2/glsl/vmt/vertexlit.glsl: diffuse,
 // static instance bake (VC), directional light on the half-Lambert fold,
@@ -250,6 +252,16 @@ vec3 SourcePropAddLinear(vec3 rgb, vec3 spec)
 	return pow(pow(max(rgb, vec3(0.0)), vec3(2.2)) + spec, vec3(1.0 / 2.2));
 }
 
+// P3073: the base texture in $selfillumtint takes the light's place as far as the mask says, in linear light.
+vec3 SelfGlow(vec3 lit, vec2 tc, float keep)
+{
+	vec4 g = texture2D(s_fullbright, tc);
+	vec3 mask = (arg_selfmix == 2 ? g.rgb : vec3(g.a)) * keep;
+	if (arg_selfmix == 2)
+		g.rgb = texture2D(s_diffuse, tc).rgb;
+	g.rgb = pow(g.rgb * e_unlit_exposure, vec3(2.2)) * arg_selftint;
+	return pow(mix(pow(max(lit, vec3(0.0)), vec3(2.2)), g.rgb, mask), vec3(1.0 / 2.2));
+}
 void main()
 {
 	vec4 base;
@@ -384,7 +396,9 @@ void main()
 	if (REFLECTCUBEMASK && arg_envsrcpost)
 		rgb = SourcePropAddLinear(rgb, spec * pow(e_unlit_exposure, 2.2));
 #endif
-	if (FULLBRIGHT)
+	if (FULLBRIGHT && arg_selfmix != 0)
+		rgb = SelfGlow(rgb, basetc, 1.0);
+	else if (FULLBRIGHT)
 	{	// $selfillum: the mask is the self-illum map's alpha
 		vec4 glow = texture2D(s_fullbright, basetc);
 		rgb += glow.rgb * glow.a;

@@ -1430,6 +1430,8 @@ typedef struct
 	char additive_oneone;	//FTESurf Patch 783: Source's pass is ONE ONE whatever the alpha (emissive)
 	char vmtclass[32];	//FTESurf Patch 783: the Source shader class, before an arm rewrites `type`
 	char selfillum;
+	char selfillumtint_set;	//P3073
+	float selfillumtint[3];
 	char decal;
 	float decalscale;	//FTESurf Patch 1721: $decalscale, 0 = absent (Source's default 1)
 	char decalsrc;		//FTESurf Patch 1721: $decal as written (the Decal/DecalModulate arms clear st->decal)
@@ -2452,6 +2454,15 @@ static qboolean VMT_ProxDistFade(vmtstate_t *st, const char *var, float *scale, 
 	return true;
 }
 
+//P3073: the proxy of this kind that `var` holds the result of when proxy `at` runs: a chain may write one var twice.
+static int VMT_ProxBefore(const vmtstate_t *st, const char *var, int at, int kind)
+{
+	while (--at >= 0)
+		if (st->prox[at].kind != VMTPRX_CONST && !Q_strcasecmp(st->prox[at].result, var))
+			return st->prox[at].kind == kind ? at : -1;
+	return -1;
+}
+
 static void VMT_ResolveProxies(vmtstate_t *st)
 {
 	int i, sub, pp;
@@ -2495,6 +2506,18 @@ static void VMT_ResolveProxies(vmtstate_t *st)
 	    VMT_ProxValue(st, st->prox[i].src2, &st->refrsine[1]))
 	{
 		st->refrsine[2] = st->prox[i].c;
+		st->refrsine_set = true;
+	}
+	//P3073: and a Sine times (a number - the distance), taken at no distance: surf_interference's end disk
+	else if (i >= 0 && st->prox[i].kind == VMTPRX_MULTIPLY &&
+		(pp = VMT_ProxBefore(st, st->prox[i].src1, i, VMTPRX_SINE)) >= 0 && st->prox[pp].c > 0 &&
+		(sub = VMT_ProxBefore(st, st->prox[i].src2, i, VMTPRX_SUBTRACT)) >= 0 &&
+		VMT_ProxBefore(st, st->prox[sub].src2, sub, VMTPRX_PLAYERPROXIMITY) >= 0 && VMT_ProxValue(st, st->prox[sub].src1, &f) &&
+		VMT_ProxValue(st, st->prox[pp].src1, &st->refrsine[0]) && VMT_ProxValue(st, st->prox[pp].src2, &st->refrsine[1]))
+	{
+		st->refrsine[0] *= f;
+		st->refrsine[1] *= f;
+		st->refrsine[2] = st->prox[pp].c;
 		st->refrsine_set = true;
 	}
 
@@ -2918,7 +2941,10 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 		else if (!Q_strcasecmp(key, "$selfillummask"))
 			Q_strlcpy(st->fullbrightmap, value, sizeof(st->fullbrightmap));
 		else if (!Q_strcasecmp(key, "$selfillumtint"))
-			;	//nettest: recognised-but-ignored Source key; silenced (was per-field developer-1 spam)
+		{
+			VMT_ParseTint(value, st->selfillumtint);
+			st->selfillumtint_set = true;
+		}
 		else if (!Q_strcasecmp(key, "$nofog"))
 			st->nofog = !!atoi(value);
 		else if (!Q_strcasecmp(key, "$wireframe"))
@@ -3305,6 +3331,43 @@ static void VMT_MissPatternSet(vmtstate_t *st, const char *name, int p)
 	st->seamless_set = false;
 	*st->normalmap = 0;
 	Con_DPrintf("%s: relief pattern %s\n", name, vmt_misspatnames[p]);
+}
+
+/*
+What vmt/unlitreflect needs beside progargs to draw a base texture with an $envmap (Patch 990), for a still base and
+for a flipbook (vmt/unlitreflectanim). May take the alpha test out of progargs. Returns whether $detail is the mask.
+*/
+static qboolean VMT_UnlitReflectArgs(vmtstate_t *st, char *progargs, char *extra, size_t extrasize)
+{
+	size_t eoff = 0;
+	qboolean detmask = *st->detail && st->detailblendmode == 9;
+	*extra = 0;
+	if (!strcmp(st->envmap, "env_cubemap") && hl2_envcubemap && hl2_envcubemap->ival)
+		st->wantenvcube = true;
+	if (st->envfrombase)
+	{	//base alpha is the mask, so Source drops the alpha test;
+		//#MASK leaves the name too, or the depth and rtlight overrides still discard (gl_shader.c:6083)
+		char *m = strstr(progargs, "#MASK=");
+		char *e = m ? strstr(m, "#MASKLT") : NULL;
+		if (e)
+			memmove(m, e + 7, strlen(e + 7) + 1);
+		Q_strlcatfz(extra, &eoff, extrasize, "#ENVFROMBASE");
+		st->alphatest = 0;
+	}
+	else if (*st->envmapmask)
+		Q_strlcatfz(extra, &eoff, extrasize, "#ENVFROMMASK");
+	if (detmask)
+	{
+		Q_strlcatfz(extra, &eoff, extrasize, "#DETAILMASK#DETAILSCALE=%f", st->detailscale > 0 ? st->detailscale : 4.0f);
+		if (st->detailblendfactor_set)
+			Q_strlcatfz(extra, &eoff, extrasize, "#DETAILBLEND=%f", st->detailblendfactor);
+		if (st->detscrollrate != 0)
+		{
+			double a = st->detscrollangle * (3.14159265358979323846/180.0);
+			Q_strlcatfz(extra, &eoff, extrasize, "#DETAILSCROLL=%f,%f", st->detscrollrate*cos(a), st->detscrollrate*sin(a));
+		}
+	}
+	return detmask;
 }
 
 //FTESurf Patch 1039: the base texture as a shader image name -- $whiteimage when the material has
@@ -3709,6 +3772,24 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		Q_strlcat(progargs, maskarg, sizeof(progargs));
 	}
 
+	/*
+	P3073: $selfillum with a $selfillumtint or a $selfillummask: the base texture glows in the tint, where the mask says so.
+	#SELFMIX=1 takes the mask from the base's alpha, 2 from the picture $selfillummask names. Without either key the older
+	sum (the base added over its lit self) stays.
+	*/
+	if (st->selfillum && (st->selfillumtint_set || *st->fullbrightmap) &&
+		(!Q_strcasecmp(st->type, "VertexLitGeneric") || !Q_strcasecmp(st->type, "LightmappedGeneric")))
+	{
+		char t[96];
+		Q_snprintfz(t, sizeof(t), "#SELFMIX=%i", *st->fullbrightmap ? 2 : 1);
+		Q_strlcat(progargs, t, sizeof(progargs));
+		if (st->selfillumtint_set)
+		{
+			Q_snprintfz(t, sizeof(t), "#SELFTINT=%f,%f,%f", st->selfillumtint[0], st->selfillumtint[1], st->selfillumtint[2]);
+			Q_strlcat(progargs, t, sizeof(progargs));
+		}
+	}
+
 	if (st->nofog)
 		Q_strlcat(progargs, "#NOFOG", sizeof(progargs));
 
@@ -4023,17 +4104,31 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		class of thing a screenshot of the smoke could never show.
 		*/
 		qboolean animmodel = !Q_strcasecmp(st->type, "VertexLitGeneric");
+		//P3073: an UnlitGeneric flipbook with an $envmap keeps both (surf_interference's portals were a black square around the sky)
+		qboolean animreflect = !Q_strcasecmp(st->type, "UnlitGeneric") && *st->envmap;
 		qboolean animunlit = animmodel || !Q_strcasecmp(st->type, "UnlitGeneric") || !Q_strcasecmp(st->type, "Sprite");	//FTESurf: a sprite is unlit -- keep it off the lightmap (the lit path binds s_lightmap it has no coords for)
 		Q_snprintfz(anim, sizeof(anim), "#ANIMRATE=%f", st->animrate);
 		Q_strlcat(progargs, anim, sizeof(progargs));
-		if (animunlit)
+		if (animreflect)
+		{
+			char extra[256];
+			qboolean detmask = VMT_UnlitReflectArgs(st, progargs, extra, sizeof(extra));
+			Q_strlcat(progargs, extra, sizeof(progargs));
+			Q_strlcat(progargs, envmaptint, sizeof(progargs));
+			Q_strlcat(progargs, envmapsat, sizeof(progargs));
+			Q_strlcat(progargs, envmapcontrast, sizeof(progargs));
+			if (detmask)
+				Q_strlcatfz(script, &offset, sizeof(script), "\tuppermap \"%s%s.vtf\"\n", strcmp(st->detail, "materials/")?"materials/":"", st->detail);
+			vmt_stat_animunlit++;
+		}
+		else if (animunlit)
 		{
 			Q_strlcat(progargs, animmodel ? "#UNLIT=1#MODELLIT" : "#UNLIT=1", sizeof(progargs));
 			vmt_stat_animunlit++;
 		}
 		else if (vmt_ldrlight)
 			Q_strlcat(progargs, "#LDRLIGHT", sizeof(progargs));
-		Q_strlcpy(st->type, "vmt/animated", sizeof(st->type));
+		Q_strlcpy(st->type, animreflect ? "vmt/unlitreflectanim" : "vmt/animated", sizeof(st->type));
 		Q_strlcatfz(script, &offset, sizeof(script),	"\t{\n");
 		Q_strlcatfz(script, &offset, sizeof(script),	"\t\tprogram \"%s%s\"\n", st->type, progargs);
 		Q_strlcatfz(script, &offset, sizeof(script),	"\t\tmap \"$2darray:%s%s.vtf\"\n", strcmp(st->tex[0].name, "materials/")?"materials/":"", st->tex[0].name);
@@ -4184,38 +4279,13 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 	//Patch 990: base + $envmap, which the pass below has never drawn (bhop_ceaseless's labels and logos).
 	else if (!Q_strcasecmp(st->type, "UnlitGeneric") && *st->envmap && !*st->hdrbasetex && !*st->hdrcompressedtex)
 	{
-		char extra[256] = "";
-		size_t eoff = 0;
-		qboolean detmask = *st->detail && st->detailblendmode == 9;
+		char extra[256];
+		qboolean detmask;
 		if (st->vertexcolor)	//each on its own, as Source keys them ($vertexcolor alone no longer brings alpha)
 			Q_strlcat(progargs, "#VERTEXCOL", sizeof(progargs));
 		if (st->vertexalpha)
 			Q_strlcat(progargs, "#VERTEXALPHA", sizeof(progargs));
-		if (!strcmp(st->envmap, "env_cubemap") && hl2_envcubemap && hl2_envcubemap->ival)
-			st->wantenvcube = true;
-		if (st->envfrombase)
-		{	//base alpha is the mask, so Source drops the alpha test;
-			//#MASK leaves the name too, or the depth and rtlight overrides still discard (gl_shader.c:6083)
-			char *m = strstr(progargs, "#MASK=");
-			char *e = m ? strstr(m, "#MASKLT") : NULL;
-			if (e)
-				memmove(m, e + 7, strlen(e + 7) + 1);
-			Q_strlcatfz(extra, &eoff, sizeof(extra), "#ENVFROMBASE");
-			st->alphatest = 0;
-		}
-		else if (*st->envmapmask)
-			Q_strlcatfz(extra, &eoff, sizeof(extra), "#ENVFROMMASK");
-		if (detmask)
-		{
-			Q_strlcatfz(extra, &eoff, sizeof(extra), "#DETAILMASK#DETAILSCALE=%f", st->detailscale > 0 ? st->detailscale : 4.0f);
-			if (st->detailblendfactor_set)
-				Q_strlcatfz(extra, &eoff, sizeof(extra), "#DETAILBLEND=%f", st->detailblendfactor);
-			if (st->detscrollrate != 0)
-			{
-				double a = st->detscrollangle * (3.14159265358979323846/180.0);
-				Q_strlcatfz(extra, &eoff, sizeof(extra), "#DETAILSCROLL=%f,%f", st->detscrollrate*cos(a), st->detscrollrate*sin(a));
-			}
-		}
+		detmask = VMT_UnlitReflectArgs(st, progargs, extra, sizeof(extra));
 		Q_strlcpy(st->type, "vmt/unlitreflect#BASE", sizeof(st->type));
 		Q_strlcatfz(script, &offset, sizeof(script), "\tprogram \"%s%s%s%s%s%s\"\n",
 			st->type, extra, progargs, envmaptint, envmapsat, envmapcontrast);

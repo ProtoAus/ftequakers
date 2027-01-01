@@ -652,6 +652,23 @@ float surf_three_light(vec3 parts, vec3 stored, bool even)
 	}
 #endif
 
+#if defined(FULLBRIGHT) && defined(SELFMIX)	//P3073: the base texture in $selfillumtint takes the light's place as far as the mask says, in linear light
+	#ifndef SELFTINT
+	#define SELFTINT 1.0,1.0,1.0
+	#endif
+	vec3 self_glow(vec3 lit, vec2 tc, float keep)
+	{
+		vec4 g = texture2D(s_fullbright, tc);
+	#if SELFMIX == 2
+		vec3 mask = g.rgb * keep;
+		g.rgb = texture2D(s_diffuse, tc).rgb;
+	#else
+		vec3 mask = vec3(g.a * keep);
+	#endif
+		g.rgb = pow(g.rgb * cvar_r_autoexposure_sky, vec3(2.2)) * vec3(SELFTINT);
+		return pow(mix(pow(max(lit, vec3(0.0)), vec3(2.2)), g.rgb, mask), vec3(1.0/2.2));
+	}
+#endif
 	void main (void)
 	{
 		vec4 diffuse_f;
@@ -923,7 +940,9 @@ float surf_three_light(vec3 parts, vec3 stored, bool even)
 	#endif
 #endif
 
-	#ifdef FULLBRIGHT
+	#if defined(FULLBRIGHT) && defined(SELFMIX)
+		diffuse_f.rgb = self_glow(diffuse_f.rgb, tex_c, 1.0 - snowk);
+	#elif defined(FULLBRIGHT)
 		diffuse_f.rgb += texture2D(s_fullbright, tex_c).rgb * (1.0 - snowk) * texture2D(s_fullbright, tex_c).a;
 	#endif
 

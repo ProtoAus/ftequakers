@@ -16,6 +16,27 @@
 - hidcheck: real input journals of 12 quick reloads each, old and new client at 300 ms: no faults in either; frames without a recorded cause went from 35 to 23, the 12 thrown-back views. In a synthetic case frames that read OK read as not judged now; never as a fault.
 - Not verified: the client on real Windows, a real 300 ms player, journals of a fall and then a load.
 
+## Patch 3073 — surf_interference: portals without edges, and its lamps, crystals and floors as in Source (gl_backend.c, vk_backend.c, both renderers' vmt shaders; HL2 plugin mat_vmt.c, mod_vbsp.c; client QC cl_proximity.qc, cl_sprites.qc)
+
+**Problem.** Lex: the "portals" of surf_interference are "not quite seemless". The map fakes them with panels that all reflect one sky cubemap, with a hole cut by an animated mask, and with lit floor panels level with the floor. Against Momentum from the same 24 spots, seven things were wrong.
+
+**Change.**
+- *A black square around every portal.* An UnlitGeneric with an AnimatedTexture went to `vmt/animated`, which knows no `$envmap`. It now goes to `vmt/unlitreflectanim`: `vmt/unlitreflect` with a flipbook for its base, built from the same source in both renderers.
+- *The course behind the second portal was hidden by sky.* `cl_proximity.qc` takes `$alpha <- PlayerProximity` without a Subtract, a declared `$alpha 1` beside an `$envmap`, and material names that begin with a slash.
+- *A bright rectangle around the floor portals, on every map with HDR light a step between bumped and flat walls.* The three directional lightmaps of a bumped face were shown by their mean, mostly 0.6 to 1 of the flat lightmap. `VBSP_HDRBasis` scales them to average to it, as P2883 does for maps without HDR light.
+- *OpenGL only: a dark one in its place.* `GLBE_DrawWorld` draws everything blended with `identitylighting` 1, so a translucent lit surface (glass, water, a panel) took neither the automatic exposure nor `r_mapbrightness`. `e_lmscale` keeps them there now (`blendlmscale`), as on Vulkan. Sprites and particles are as before.
+- *The lamps' glow stopped at the floor panel's edge.* They sit 1 unit deep in a brush of 8. P847's ray to a glow met the brush and drew the glow under it. A glow inside the brush now stays on top.
+- *White lamps around the portals, dark crystals.* `$selfillumtint` was ignored and a `$selfillummask` was added as a white picture. Materials with either now show the base texture in the tint where the mask says so, in linear light (`#SELFMIX`, `#SELFTINT`). A plain `$selfillum` is as before.
+- *The end disk* swings between its two ripples (`$refractamount` from a Sine times a distance term) instead of standing at the strongest.
+
+**Verified (2 Jan).** Momentum and the game from the same spots, both at exposure 1, unless said otherwise.
+- surf_interference, 24 views, Vulkan and OpenGL. Green of 255, floor and floor panel beside it: Momentum 58 and 59, 0.2.26 51 and 60, now 59 and 60; ceilings 81 and 83, now 83 and 85. At the default exposure the two differ by less than 1 on both renderers.
+- OpenGL 0.2.26 shows the panel at 59.6 at exposure 1, 2 and automatic; now it follows the wall (59.6, 83.6, 80.7).
+- The glow's formula gives 254 167 65 for the lamps; Momentum shows 255 171 65.
+- surf_bossfight, surf_citypop, surf_agony, ten views each, Vulkan: bumped against flat walls of the same picture, in linear light and over Momentum's own ratio: 0.68 to 0.97, 0.64 to 1.08, 0.48 to 0.83, 0.51 to 0.73 and 0.86 to 1.12 in the five views with the largest share of them.
+- The steps to the end disk have a `$color2` from PlayerProximity and LessOrEqual (blue when near). Momentum shows their edges plain white at every distance, as 0.2.26 does, so that chain is left alone.
+- Left: additive glow sprites are about 2.5 times as strong as Momentum's, as before. Lit flipbooks with an `$envmap` (115 materials in 60 installed maps) still have no reflection. Flying through the teleports was not tried.
+
 ## Patch 3072 — Key bindings as one list (client and menu QC only: sh_bindlist.qc new, cl_keycfg.qc, cl_describe.qc, cl_hudedit.qc, cl_pad.qc, m_setkeys.qc, m_setpad.qc, m_settings.qc, m_main.qc)
 
 **Problem.** `config_menu` spread 51 actions over three columns with two keys each and three small sliders between them; Settings listed the same actions as 51 tall rows. Neither showed a third key, and neither let a sensitivity be typed.

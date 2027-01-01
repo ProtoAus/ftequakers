@@ -5707,7 +5707,7 @@ static qboolean VKBE_WarmBatchProgram(const char *name, qboolean capture)
 {
 	return VKBE_SourceSunProgramIs(name, "vmt/lightmapped") || VKBE_SourceSunProgramIs(name, "vmt/transition") ||
 		VKBE_SourceSunProgramIs(name, "defaultwall") || VKBE_SourceSunProgramIs(name, "vmt/unlit") || VKBE_SourceSunProgramIs(name, "vmt/animated") ||
-		VKBE_SourceSunProgramIs(name, "vmt/unlitreflect") || VKBE_SourceSunProgramIs(name, "vmt/lmreflect") ||
+		VKBE_SourceSunProgramIs(name, "vmt/unlitreflect") || VKBE_SourceSunProgramIs(name, "vmt/unlitreflectanim") || VKBE_SourceSunProgramIs(name, "vmt/lmreflect") ||
 		VKBE_SourceSunProgramIs(name, "vmt/imposter") || VKBE_SourceSunProgramIs(name, "vmt/emissive") ||
 		((!capture || strstr(name, "#CHEAPOPAQUE")) && (VKBE_SourceSunProgramIs(name, "vmt/water") || VKBE_SourceSunProgramIs(name, "vmt/wateranim") ||
 			VKBE_SourceSunProgramIs(name, "vmt/waterbudget") || VKBE_SourceSunProgramIs(name, "vmt/waterbudgetanim") ||
@@ -5990,7 +5990,8 @@ static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsig
 		!(VKBE_SourceSunProgramIs(p->name, "vmt/detail") && VKBE_WarmDetailSkin(s, cl.worldmodel)) &&
 		// P2576: use the registered mote gain and precipitation program, including clear captures.
 		!VKBE_SourceSunProgramIs(p->name, "ftesurf_motes") && !VKBE_SourceSunProgramIs(p->name, "ftesurf_psnow") &&
-		!VKBE_SourceSunProgramIs(p->name, "vmt/unlitreflect") && !VKBE_SourceSunProgramIs(p->name, "vmt/lmreflect") &&	//FTESurf Patch 2479: model signs
+		!VKBE_SourceSunProgramIs(p->name, "vmt/unlitreflect") && !VKBE_SourceSunProgramIs(p->name, "vmt/unlitreflectanim") &&
+		!VKBE_SourceSunProgramIs(p->name, "vmt/lmreflect") &&	//FTESurf Patch 2479: model signs
 		!VKBE_SourceSunProgramIs(p->name, "vmt/twotexture") && !VKBE_SourceSunProgramIs(p->name, "ftesurf_snow"))
 		return 0;
 	flags = VKBE_WarmFlags(s, flip);

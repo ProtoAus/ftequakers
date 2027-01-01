@@ -116,6 +116,14 @@ def main():
         raise ValueError('Expected one bump=1 sampler and the animated branch in vmt/refract')
     programs['vmt/refractanim'] = refract.replace(' bump=1 ', ' bump:2DArray=1 ', 1).replace(
         '#include "sys/defs.h"', '#define VMT_REFRACT_ANIMATED\n#include "sys/defs.h"', 1)
+    # P3073: unlitreflectanim = unlitreflect with a flipbook for its base, as GL's.
+    reflect = programs['vmt/unlitreflect']
+    for part in ('!!samps diffuse upper ', '!!argb base=false\n', '#include "sys/defs.h"'):
+        if reflect.count(part) != 1:
+            raise ValueError(f'Expected one {part!r} in vmt/unlitreflect')
+    programs['vmt/unlitreflectanim'] = reflect.replace('!!samps diffuse upper ', '!!samps anim:2DArray=0 upper ').replace(
+        '!!argb base=false\n', '!!argb base=1\n!!argf animrate=10.0\n').replace(
+        '#include "sys/defs.h"', '#define VMT_UNLITREFLECT_ANIMATED\n#include "sys/defs.h"')
     template = (sources / 'vmt' / 'water.template').read_text()
     for name, animate in (('water', False), ('wateranim', True)):
         bump = 'bumpanim:2DArray=3' if animate else 'normalmap'

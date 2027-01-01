@@ -615,6 +615,23 @@ vec3 ModelLight_Display (vec3 l)
 	    return mix(intensity, rgb, adjustment);
 	}
 
+#if defined(FULLBRIGHT) && defined(SELFMIX)	//P3073: the base texture in $selfillumtint takes the light's place as far as the mask says, in linear light
+	#ifndef SELFTINT
+	#define SELFTINT 1.0,1.0,1.0
+	#endif
+	vec3 self_glow(vec3 lit, vec2 tc, float keep)
+	{
+		vec4 g = texture2D(s_fullbright, tc);
+	#if SELFMIX == 2
+		vec3 mask = g.rgb * keep;
+		g.rgb = texture2D(s_diffuse, tc).rgb;
+	#else
+		vec3 mask = vec3(g.a * keep);
+	#endif
+		g.rgb = pow(g.rgb * cvar_r_autoexposure_sky, vec3(2.2)) * vec3(SELFTINT);
+		return pow(mix(pow(max(lit, vec3(0.0)), vec3(2.2)), g.rgb, mask), vec3(1.0/2.2));
+	}
+#endif
 	void main (void)
 	{
 	#if defined(INSTANCED) && defined(BUMPCUBE) && defined(BUMP)
@@ -910,7 +927,9 @@ vec3 ModelLight_Display (vec3 l)
 		diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + spec * pow(cvar_r_autoexposure_sky, 2.2), vec3(1.0/2.2));
 	#endif
 
-	#ifdef FULLBRIGHT
+	#if defined(FULLBRIGHT) && defined(SELFMIX)
+		diffuse_f.rgb = self_glow(diffuse_f.rgb, tex_c, 1.0);
+	#elif defined(FULLBRIGHT)
 		diffuse_f.rgb += texture2D(s_fullbright, tex_c).rgb * texture2D(s_fullbright, tex_c).a;
 	#endif
 

@@ -335,6 +335,7 @@ static struct {
 		void *pendingtexcoordpointer[SHADER_TMU_MAX];
 
 		float identitylighting;	//set to how bright world lighting should be (reduced by realtime_world_lightmaps)
+		float blendlmscale;	//P3073: the exposure for e_lmscale while the blended surfaces draw (identitylighting is 1 then), else 1
 		float identitylightmap;	//set to how bright lightmaps should be (reduced by overbrights+realtime_world_lightmaps)
 		polyoffset_t polyoffset; //mode-specific polygon offsets...
 
@@ -3135,6 +3136,7 @@ void GLBE_Init(void)
 
 	shaderstate.identitylighting = 1;
 	shaderstate.identitylightmap = 1;
+	shaderstate.blendlmscale = 1;
 	for (i = 0; i < MAXRLIGHTMAPS; i++)
 	{
 		shaderstate.dummybatch.lightmap[i] = -1;
@@ -5485,6 +5487,7 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 			if (perm->permutation & PERMUTATION_LIGHTSTYLES)
 			{
 				vec4_t colscale[MAXRLIGHTMAPS];
+				float lmi = shaderstate.identitylighting * shaderstate.blendlmscale;
 				int j, s;
 				for (j = 0; j < MAXRLIGHTMAPS ; j++)
 				{
@@ -5502,12 +5505,12 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 					}
 					if (shaderstate.curentity->model && (shaderstate.curentity->model->engineflags & MDLF_NEEDOVERBRIGHT) && !shaderstate.force2d)
 					{
-						float sc = (1<<bound(0, gl_overbright.ival, 2)) * shaderstate.identitylighting;
+						float sc = (1<<bound(0, gl_overbright.ival, 2)) * lmi;
 						VectorSet(colscale[j], sc, sc, sc);
 					}
 					else
 					{
-						VectorSet(colscale[j], shaderstate.identitylighting, shaderstate.identitylighting, shaderstate.identitylighting);
+						VectorSet(colscale[j], lmi, lmi, lmi);
 					}
 					colscale[j][3] = 1;
 
@@ -5521,14 +5524,15 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 #endif
 			{
 				unsigned short s;
+				float lmi = shaderstate.identitylighting * shaderstate.blendlmscale;
 				if (shaderstate.curentity->model && (shaderstate.curentity->model->engineflags & MDLF_NEEDOVERBRIGHT) && !shaderstate.force2d)
 				{
-					float sc = (1<<bound(0, gl_overbright.ival, 2)) * shaderstate.identitylighting;
+					float sc = (1<<bound(0, gl_overbright.ival, 2)) * lmi;
 					Vector4Set(param4, sc, sc, sc, 1);
 				}
 				else
 				{
-					Vector4Set(param4, shaderstate.identitylighting, shaderstate.identitylighting, shaderstate.identitylighting, 1);
+					Vector4Set(param4, lmi, lmi, lmi, 1);
 				}
 
 				s = shaderstate.curbatch->lmlightstyle[0];	//only one style.
@@ -14626,10 +14630,12 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 #endif
 	batch_t *batches[SHADER_SORT_COUNT];
 	batch_t **ob = shaderstate.mbatches;
+	float oblendlmscale = shaderstate.blendlmscale;	//P3073: a view inside the blended pass (water, a portal) starts with its own
 	qboolean ownedwas;	//FTESurf Patch 780: polymodeowned across a pass
 	int budgetprev;	//FTESurf Patch 782
 	RSpeedLocals();
 	shaderstate.mbatches = batches;
+	shaderstate.blendlmscale = 1;
 
 	shaderstate.usingweaponviewmatrix = -1;
 
@@ -14837,9 +14843,13 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 #endif
 
 		shaderstate.identitylighting = 1;
+		shaderstate.blendlmscale = r_refdef.hdr_value;	//P3073: blended lit surfaces keep the exposure, as on Vulkan
+		shaderstate.lastuniform = 0;
 
 		RSpeedRemark();
 		GLBE_SubmitMeshes(worldbatches, SHADER_SORT_SEETHROUGH+1, SHADER_SORT_NEAREST);
+		shaderstate.blendlmscale = 1;
+		shaderstate.lastuniform = 0;
 		RSpeedEnd(RSPEED_TRANSPARENTS);
 		if (midflush & 4)
 			qglFlush();	//FTESurf Patch 2147: and the transparent pass, before post-processing and the HUD
@@ -14909,6 +14919,7 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 
 	shaderstate.identitylighting = 1;
 
+	shaderstate.blendlmscale = oblendlmscale;
 	shaderstate.mbatches = ob;
 
 	TRACE(("GLBE_DrawWorld: drawn everything\n"));

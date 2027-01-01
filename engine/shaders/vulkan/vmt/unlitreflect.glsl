@@ -58,7 +58,11 @@ void main()
 	if (arg_base)
 	{
 		vec2 btc = tc + e_time * arg_scroll;
+#ifdef VMT_UNLITREFLECT_ANIMATED
+		base = texture(s_anim, vec3(btc, mod(e_time * arg_animrate, float(max(textureSize(s_anim, 0).z, 1)))));	// as vmt/animated
+#else
 		base = texture2D(s_diffuse, btc);
+#endif
 		// $detailblendmode 9: mask the base alpha by the detail's, lerped by $detailblendfactor; the scroll scales too.
 		if (arg_detailmask)
 			base.a = mix(base.a, base.a * texture2D(s_upper, (tc + e_time * arg_detailscroll) * arg_detailscale).a, arg_detailblend);
