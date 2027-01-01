@@ -1,5 +1,19 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3077 — Slider ranges in the key bindings list (client and menu QC only: sh_bindlist.qc)
+
+**Problem.** P3072's sliders ran from 0 to 5 for `sensitivity` and from 0 to 360 for `cl_yawspeed`. Most of that is never used, so a small drag was a large change. Lex asked for 0 to 1 and 20 to 420.
+
+**Change.** The sliders have a start as well as an end: 0 to 1 in steps of 0.01, and 20 to 420 in steps of 1. Arrow keys and a controller stop at those ends.
+- The left end of the first one gives 0.01, the lowest value the list took before: at 0 the mouse would not turn at all.
+- A typed number still goes from 0.01 to 100, and from 0 to 1000. One outside the slider shows at its nearer end and stays until the slider is moved.
+- Settings > General keeps its own sliders for the same two settings.
+
+**Verified (2 Jan, Linux, Vulkan, 0.2.26's programs).**
+- A virtual mouse and keyboard through Wayland, in `config_menu` and in Settings: drags past both ends give 0.01, 1, 20 and 420; arrow keys stop there and step by 0.01 and 1 inside; a typed 500 stays at an arrow to the right and gives 499 to the left, a typed 9 stays and gives 10, a typed 2.4 gives 2.39, and a drag brings each back into the range. The values were read back from the settings and, after Apply, from ftesurf.cfg.
+- `cfg/test/p3072-keys.cfg` gives what it gave before. Both programs compile without a warning and pass `tools/qcframes.py`.
+- Not verified: a person's mouse, a real controller, Windows, X11.
+
 ## Patch 3074 — A load right after a fail no longer turns the view back at high ping (pr_csqc.c, cl_parse.c)
 
 **Problem.** A 300 ms player: loads are almost never smooth. The server sends a relative angle for a load, but an absolute one when it forces a second angle within one round trip: a load right after the fail teleport, or right after another load. The client then set the view to that angle, so everything turned since the load was taken back a round trip later. Two causes:
