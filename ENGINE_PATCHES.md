@@ -1,5 +1,27 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3071 — surf_bossfight's bed, its trains, and the map logic behind them (server QC only: sv_entities.qc, sv_timer.qc, sv_player.qc; tools/test_source_io_order.py)
+
+**Problem.** On surf_bossfight the bed did nothing and the two trains stood still. An audit of the map's 72 outputs found three causes.
+- The bed answers only a player named `pfilter_skip_intro_no`. The map writes that name where it spawns him and sends him on to the bedroom. Arming there counted as a new attempt and cleared it (P1874), on the first spawn and after every `!r`.
+- The switch for the intro asks two filters on one use, "no? then yes" beside "yes? then no". Outputs without a delay were delivered at once, so the second undid the first. Its door lets players through, so +use went past it as well.
+- The trains are props on chains of four and five doors that let players through, run by a `logic_timer`. Doors moved on battle maps only.
+
+**Change.**
+- A reset gives back the name and class the map writes at the player's own spawn point (`SV_SpawnGives`), not none. What the intro switch makes of it stays his choice until he spawns again. Going from one box of a start to another of the same start is no new attempt for the map's names (`run_t_startmove`): the intro leads through four such boxes.
+- A `TestActivator` without a delay is judged in its turn and answers after the other outputs of that fire, as in Source's queue (`SV_TestActivator`).
+- +use finds a door that lets players through by its box, no further than what the eye's trace hit (`SV_UsePassDoor`).
+- `func_door` and `func_door_rotating` that let players through move, in P860's chains and with its entities, so clients of 0.2.26 show them. A door stays frozen when nothing on the map opens it, when it starts open, when it has an `OnClose`, `OnFullyOpen` or `OnFullyClosed`, when what it rides stays, or when anything that hangs on it, however far down, cannot follow.
+
+**Verified (2 Jan, Linux).**
+- The 0.2.26 game with this server code and the released client files, a scripted player. The bed leads through its 14 rooms onto the start, on joining and after `!r`; with the old code the player walks across it. The switch turns the intro off and on, and the choice outlives `!r` and a fall. +use in an intro room does not spoil the next `!r`.
+- The same on a dedicated server with the released client, at 10 and 300 ms and at 120 ms with 16 ms jitter, and then 2% loss with spikes of 250 ms, or bursts: 30 of 30 beds led to the start, and 4 of 4 with the intro off. Twice more the player did not move at all, his client still loading after the join.
+- The trains, in server and client, 24 samples each, against positions worked out from the map's file alone: never more than 0.3 units off. Pictures show both pass. The sky doors swing away from the player, 30 degrees after 1.5 s as the map asks, and close once he leaves; the full 75 were not waited for. The boss's pictures, holes and lightning, their reset and the end teleport already worked.
+- 52 other maps that name players at the spawn, ask filters or have such doors, old code beside new: no error, and on the 19 where `!r` found a name to clear it gives back the one held before. The nine with such doors were run again with the final code. Doors now move on surf_apollonian, surf_legends, surf_vegetables, df_poon-fragmentary_vq3 and bhop_monster_jam; of these only that they are set up was checked.
+- `tools/test_source_io_order.py` passes, its `--baseline` shows the switch undoing itself, and six deliberate faults fail. `test_timer_course.py` and `test_trigger_filters.py` do not compile, before this patch either.
+- Left as it was: the clock hands (solid props do not ride), the trains' light trails (`env_spritetrail`), and the map's "touch a surface and go back" box (`filter_momentum_surface_collision`, P892).
+- Not verified: a person playing the map, Windows.
+
 ## Patch 3070 — A mouse pointer that can be seen at any resolution (cl_screen.c, keys.h, renderer.c, vid.h, gl_vidnt.c, gl_vidwayland.c, gl_vidlinuxglx.c)
 
 **Problem.** A player at 4K could not find the mouse. No pointer image is shipped, so the engine fell back to an arrow of 8x15 pixels at every resolution, black with a grey edge, on a dark menu.
