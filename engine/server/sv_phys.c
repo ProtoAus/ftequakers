@@ -3155,7 +3155,7 @@ static int SV_TodaysSourceVersion(void)
 int SV_SourceVersion(void)
 {	//Patch 3042: one number for both sides, so the client predicts with the same movement
 	if (sv_trialmover)
-		return PMSRC_TRIAL_BASE + SV_TodaysSourceVersion();
+		return sv_surf24 ? PMSRC_TRIAL_LIP : PMSRC_TRIAL_BASE + SV_TodaysSourceVersion();
 	return sv_newmover ? sv_newmover : SV_TodaysSourceVersion();
 }
 

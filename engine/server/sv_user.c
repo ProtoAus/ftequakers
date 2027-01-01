@@ -347,7 +347,7 @@ int SV_PMSrcVer(const float *pin)
 	if (pin[0] > PMSRC_OLDMOVER && pin[0] <= PMSRC_VERSION && pin[0] == (int)pin[0])
 		return pin[0];
 	//and on trial, one number for each kind of play. pm_verify refuses it all the same.
-	if (PMSRC_IS_TRIAL(pin[0]) && pin[0] <= PMSRC_TRIAL_BASE + PMSRC_OLDMOVER && pin[0] == (int)pin[0])
+	if (PMSRC_IS_TRIAL(pin[0]) && PMSRC_KNOWN(pin[0]) && pin[0] == (int)pin[0])
 		return pin[0];
 	return 0;
 }
@@ -1032,7 +1032,8 @@ void SV_New_f (void)
 	}
 	//Patch 3042: the new movement on trial; both sides must be builds of the same trial.
 	if (SV_MoverTrialOn() &&
-		atoi(InfoBuf_ValueForKey(&host_client->userinfo, "*pmtrial")) != PMSRC_TRIAL_BASE)
+		(atoi(InfoBuf_ValueForKey(&host_client->userinfo, "*pmtrial")) != PMSRC_TRIAL_BASE ||
+		 (SV_SourceVersion() == PMSRC_TRIAL_LIP && strcmp(InfoBuf_ValueForKey(&host_client->userinfo, "*pmlip"), STRINGIFY(PMSRC_TRIAL_LIP)))))
 	{
 		SV_ClientPrintf(host_client, PRINT_HIGH, "This server tries out a new movement. It needs the same test build as the server's.\n");
 		SV_DropClient(host_client);

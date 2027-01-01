@@ -376,6 +376,7 @@ typedef struct
 												 * between rising slowly and rising fast for the grip */
 	float				step_height;			/* highest stair that is climbed, and deepest drop that is followed, units */
 	int					ledge_help;				/* 1 = help with one corner on a ledge, and staying on a floor that drops */
+	int					check_lip;				/* 1 = check support ahead before landing above a lip without jump */
 
 	/* slides */
 	int					slides;					/* 1 = slide brushes and areas work, 0 = all slide flags are ignored */
@@ -804,6 +805,11 @@ void Mover_LookDown (const mover_state_t *s, const mover_rules_t *r, const mover
  * above an uphill slope. The exact rule comes with the description of the floor file. */
 int Mover_Land (const mover_state_t *s, const mover_floor_t *f, const mover_input_t *in, const mover_rules_t *r, int when,
 	vec3_t speed);
+
+/* After Mover_Land says yes: should this look defer the landing? Only the check_lip trial asks this.
+ * If yes, use the original velocity and set landed to 0. The actual downward motion still collides normally. */
+int Mover_PassesLip (const mover_state_t *s, const mover_floor_t *f, const mover_input_t *in,
+	const mover_rules_t *r, const mover_world_t *w, int when, const mover_report_t *rep);
 
 /* Writes the result of Mover_Land. Always copies speed to the velocity, and the normal to floor_normal unless f is "nothing".
  * landed 1: on_floor 1, floor_ent from f, grip 1; ticks_since_landing becomes 0 if on_floor was 0 before.

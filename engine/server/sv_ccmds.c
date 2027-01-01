@@ -4807,6 +4807,32 @@ typedef struct
 	int    row;
 	float  pin[SV_PMPIN_COUNT];
 } recsim_pm_t;
+
+/* A trial can be replayed locally, but never counted, even for part of a run. */
+static qboolean SV_RecSimHasTrial (const float *header, const recsim_pm_t *changes, int count)
+{
+	int i;
+	if (PMSRC_IS_TRIAL(header[0]))
+		return true;
+	for (i = 0; i < count; i++)
+		if (changes[i].row >= 0 && PMSRC_IS_TRIAL(changes[i].pin[0]))
+			return true;
+	return false;
+}
+
+qboolean SV_RecSimTrialTest (void)
+{
+	float header[SV_PMPIN_COUNT] = {PMSRC_NEWSURF};
+	recsim_pm_t changes[2] = {{0, {PMSRC_NEWSURF}}, {1, {PMSRC_NEWSURF}}};
+	if (SV_RecSimHasTrial(header, changes, 2))
+		return false;
+	changes[1].pin[0] = PMSRC_TRIAL_LIP;
+	if (!SV_RecSimHasTrial(header, changes, 2))
+		return false;
+	header[0] = PMSRC_TRIAL_BASE + 24;
+	return SV_RecSimHasTrial(header, NULL, 0);
+}
+
 typedef struct
 {
 	int          row;
@@ -6629,7 +6655,7 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 			refuse = "a different map";
 		else if (hdrentbad || hdrentfile != (int)world->entitiescrc)	/* Patch 890 */
 			refuse = hdrentbad ? "an unreadable `entfile`" : "a different entity lump (entfile: an entity fix or .ent differs)";
-		else if (PMSRC_IS_TRIAL(hdrpin[0]))	/* Patch 3042 */
+		else if (SV_RecSimHasTrial(hdrpin, pms, npm))
 			refuse = "a run with the movement on trial (pm_mover_trial), which never counts";
 		else if (pinbad && pinbad[1] == PHYSMODE_SOURCE && !PMSRC_IS_NEW(PMSRC_PINPLAYS(pinbad[0])))	/* Patch 3045: says nothing about the run (surfd/sweep.py knows these words) */
 			refuse = "needs the older build: a run with the older movement, which this one does not have";

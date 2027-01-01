@@ -322,6 +322,76 @@ int Mover_Land (const mover_state_t *s, const mover_floor_t *f, const mover_inpu
 	return 1;
 }
 
+/* The box has to clear the lip entirely. Don't mistake a descending stair for a drop: walking would
+ * follow a floor as far down as step_height. A steep face below that is not a stair. */
+static int MoverFloor_ClearAhead (const mover_state_t *s, const mover_box_t *box, const mover_rules_t *r,
+	const mover_world_t *w, float seconds)
+{
+	mover_hit_t	hit;
+	vec3_t		ahead;
+	int			i;
+
+	for (i = 0; i < 2; i++)
+		ahead[i] = MoverFloor_Add (s->origin[i], MoverFloor_Mul (s->velocity[i], seconds));
+	ahead[2] = s->origin[2];
+	w->sweep (w->ctx, s->origin, ahead, box, MOVER_WHY_ROOM, &hit);
+	if (hit.began_inside || hit.stayed_inside || MoverFloor_Touched (&hit))
+		return 0;
+
+	MoverFloor_SweepUpDown (w, ahead, box, -r->floor_gap, MOVER_WHY_FLOOR, &hit);
+	if (hit.began_inside || hit.stayed_inside || MoverFloor_Touched (&hit))
+		return 0;
+	if (r->ledge_help && r->step_height > r->floor_gap)
+	{
+		MoverFloor_SweepUpDown (w, ahead, box, -r->step_height, MOVER_WHY_FLOOR, &hit);
+		if (hit.began_inside || hit.stayed_inside || (MoverFloor_Touched (&hit) && MoverFloor_Gentle (&hit, r)))
+			return 0;
+	}
+	return 1;
+}
+
+/* Let the real sweep decide whether the falling player touches the top. It can remove vertical speed
+ * without a tick of floor friction. A jump can use the lip to take off, so leave it alone. */
+int Mover_PassesLip (const mover_state_t *s, const mover_floor_t *f, const mover_input_t *in,
+	const mover_rules_t *r, const mover_world_t *w, int when, const mover_report_t *rep)
+{
+	mover_box_t	box;
+	mover_state_t	steered;
+	vec3_t		dir;
+	float		speed, ahead = r->tick_s;
+
+	if (s->on_floor || s->velocity[2] > 0 || f->distance < 0 || f->kind != MOVER_FLOOR_STAND ||
+		f->hit.ent != 0 || f->hit.normal[2] != 1 || s->slide || s->on_ladder || s->began_depth ||
+		in->kind != MOVER_KIND_WALKING || (in->keys & MOVER_KEY_JUMP) || in->hop_wait_s > 0 ||
+		in->carry[0] || in->carry[1] || in->carry[2])
+		return 0;
+	if (s->velocity[2] == 0)
+	{
+		/* When the sweep already hit the top, measure one tick from that touch, not one tick
+		 * from here. The rest of the move has already spent part of that time on the floor. */
+		const mover_contact_t *c = &rep->contact[0];
+		if (when != MOVER_WHEN_END || f->distance != 0 || rep->contact_count != 1 || rep->crossed ||
+			c->from != MOVER_FROM_MOVE || c->hit.ent != 0 || c->hit.normal[2] != 1 || c->before[2] >= 0)
+			return 0;
+		ahead = MoverFloor_Mul (r->tick_s, c->hit.share);
+	}
+
+	Mover_Box (s, r, &box);
+	if (when == MOVER_WHEN_END && Mover_Depth (s, &box, w, NULL))
+		return 0;
+	if (!MoverFloor_ClearAhead (s, &box, r, w, ahead))
+		return 0;
+	if (when == MOVER_WHEN_END)
+		return 1;
+
+	/* The start look knows this tick's steering. A player braking back onto the ledge must land. */
+	steered = *s;
+	Mover_LimitSpeed (&steered, r);
+	speed = Mover_Wish (&steered, in, r, 1, dir);
+	Mover_PushAir (&steered, dir, speed, r);
+	return MoverFloor_ClearAhead (&steered, &box, r, w, r->tick_s);
+}
+
 void Mover_SetFloor (mover_state_t *s, const mover_floor_t *f, int landed, const vec3_t speed, const mover_rules_t *r)
 {
 	MoverFloor_Copy (speed, s->velocity);

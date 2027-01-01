@@ -952,6 +952,114 @@ static int MT_Crouching (void)
 	return fails + !ok;
 }
 
+/* The floor ends at x=2048. At 3000 u/s the feet move 45 units per tick. On the first tick the down
+ * probe reaches the floor; on the second the box clips its top and leaves. The trial should lose vertical
+ * speed to the real collision, but not horizontal speed to ground friction. Keep the two looks connected. */
+static int MT_Lip (void)
+{
+	static const mover_world_t world = {NULL, MT_Sweep, MT_Through, MT_Contents, MT_Fits};
+	mover_rules_t rules;
+	mover_input_t in;
+	mover_state_t s;
+	mover_report_t rep;
+	int i, ok = 1;
+
+	MT_Rules(&rules, MT_SURF);
+	for (i = 0; i < 7; i++)
+	{
+		rules.check_lip = i != 0;
+		memset(&in, 0, sizeof(in));
+		in.kind = MOVER_KIND_WALKING;
+		if (i == 2)
+			in.keys = MOVER_KEY_JUMP;
+		if (i == 4)
+			in.carry[0] = 20;
+		memset(&s, 0, sizeof(s));
+		s.floor_ent = MOVER_NO_ENT;
+		s.floor_normal[2] = s.grip = 1;
+		s.origin[0] = i == 3 ? 1900 : 1990;
+		s.origin[2] = 2.15f;
+		s.velocity[0] = 3000;
+		s.velocity[2] = -90;
+		/* Same end point: a late hit leaves less than one tick of support, an early one more. */
+		if (i >= 5)
+		{
+			s.origin[2] = i == 5 ? 6 : 3;
+			s.velocity[2] = -490;
+		}
+		Mover_Tick(&s, &in, &rules, &world, &rep);
+		if (i == 1 || i == 5)
+			ok &= !s.on_floor && !rep.landed && (i == 1 ? s.velocity[2] < -90 : s.velocity[2] == -6);
+		else
+			ok &= s.on_floor && rep.landed;
+		Mover_Tick(&s, &in, &rules, &world, &rep);
+		if (i == 0 || i == 6)
+			ok &= s.velocity[0] < 2900;
+		if (i == 1 || i == 5)
+			ok &= !s.on_floor && !rep.landed && s.velocity[0] == 3000 && s.velocity[2] == -6;
+		if (i == 2)
+			ok &= rep.jumped && s.velocity[2] > 0;
+	}
+	Con_Printf(ok ? "  ^2ok^7   Surf trial: skimming a lip and taking off\n" :
+		"  ^1FAIL^7 Surf trial: skimming a lip and taking off\n");
+	return !ok;
+}
+
+/* On stairs, with a jump delay, when braking back onto the ledge or entering the pool, the trial must
+ * give the same answer as the ordinary mover. For a jump check both the landing and the next command. */
+static int MT_LipControls (void)
+{
+	static const mover_world_t world = {NULL, MT_Sweep, MT_Through, MT_Contents, MT_Fits};
+	static const struct {
+		const char *name;
+		vec3_t origin, velocity;
+		int brake, jump, wait;
+	} cases[] = {
+		{"descending stairs", {410, -350, 50.15f}, {-3000, 0, -90}},
+		{"jump delay", {1990, 0, 2.15f}, {3000, 0, -90}, 0, 1, 1},
+		{"braking at the edge", {2062, 0, 0.71f}, {300, 0, -102}, 1},
+		{"entering water", {-605, 4240, -237.85f}, {1000, 3000, -90}},
+		{NULL}
+	};
+	mover_state_t s[2];
+	mover_input_t in;
+	mover_rules_t rules;
+	mover_report_t rep[2];
+	int i, j, tick, ok, failed = 0;
+
+	for (i = 0; cases[i].name; i++)
+	{
+		MT_Rules(&rules, MT_SURF);
+		memset(&in, 0, sizeof(in));
+		in.kind = MOVER_KIND_WALKING;
+		in.forward = cases[i].brake ? -260 : 0;
+		in.hop_wait_s = cases[i].wait ? rules.tick_s : 0;
+		memset(s, 0, sizeof(s));
+		s[0].floor_ent = MOVER_NO_ENT;
+		s[0].floor_normal[2] = s[0].grip = 1;
+		memcpy(s[0].origin, cases[i].origin, sizeof(vec3_t));
+		memcpy(s[0].velocity, cases[i].velocity, sizeof(vec3_t));
+		s[1] = s[0];
+		ok = 1;
+		for (tick = 0; tick < 2; tick++)
+		{
+			in.keys = tick && cases[i].jump ? MOVER_KEY_JUMP : 0;
+			for (j = 0; j < 2; j++)
+			{
+				rules.check_lip = j;
+				Mover_Tick(&s[j], &in, &rules, &world, &rep[j]);
+			}
+			ok &= rep[0].landed == rep[1].landed && rep[0].jumped == rep[1].jumped && s[0].on_floor == s[1].on_floor
+				&& !memcmp(s[0].velocity, s[1].velocity, sizeof(vec3_t)) && !memcmp(s[0].origin, s[1].origin, sizeof(vec3_t));
+			if (!tick) ok &= rep[0].landed;
+			if (tick && cases[i].jump) ok &= rep[0].jumped;
+		}
+		Con_Printf("  %s   Surf trial: %s\n", ok ? "^2ok^7" : "^1FAIL^7", cases[i].name);
+		failed += !ok;
+	}
+	return failed;
+}
+
 /* Returns the number of failed checks. record: print the results as they are now, in the form of the table. */
 int PMMover_SelfTest (int record)
 {
@@ -999,7 +1107,7 @@ int PMMover_SelfTest (int record)
 			fails++;
 		}
 	}
-	return fails + (record ? 0 : MT_Hanging() + MT_Crouching());
+	return fails + (record ? 0 : MT_Hanging() + MT_Crouching() + MT_Lip() + MT_LipControls());
 }
 
 #ifdef MOVER_STANDALONE

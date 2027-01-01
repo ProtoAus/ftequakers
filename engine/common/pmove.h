@@ -344,6 +344,8 @@ int PMMover_GroundEnt(void);	//...and which physent the player in pmove stands o
    plus the one the map has with the old mover, so a client knows the kind of play from it. Far above the real ones: an
    engine without the trial, a checker of recordings and an older client all refuse it. */
 #define PMSRC_TRIAL_BASE 1000
+//Patch 3075: 1000 + today's Surf number. Keep the old 1024 trial exact in recordings and projects.
+#define PMSRC_TRIAL_LIP 1026
 #define PMSRC_IS_TRIAL(version) ((version) >= PMSRC_TRIAL_BASE)
 //Only in recordings from Patch 3042 to 3053: this and an old number is a run on the OLD movement, on a map that was on trial.
 #define PMSRC_TRIAL_OLDMARK 2000
@@ -351,9 +353,9 @@ int PMMover_GroundEnt(void);	//...and which physent the player in pmove stands o
 qboolean PM_TrialMap(void);	//pm_mover_trial is on for this map, here or on the server: nothing of it leaves the PC (pr_bgcmd.c)
 #define PMSRC_IS_NEW(version) ((version) > PMSRC_OLDMOVER)	//runs in pm_mover.c, on trial or not
 //the old mover's number for the same kind of play: 24 is Surf
-#define PMSRC_PLAY(version) (PMSRC_IS_TRIAL(version) ? (version) - PMSRC_TRIAL_BASE : (version) == PMSRC_NEWSURF ? 24 : PMSRC_IS_NEW(version) ? 18 : (version))
+#define PMSRC_PLAY(version) ((version) == PMSRC_TRIAL_LIP ? 24 : PMSRC_IS_TRIAL(version) ? (version) - PMSRC_TRIAL_BASE : (version) == PMSRC_NEWSURF ? 24 : PMSRC_IS_NEW(version) ? 18 : (version))
 //Does this engine run it? 0: a server from before the numbers.
-#define PMSRC_KNOWN(version) (((version) <= PMSRC_VERSION || (PMSRC_IS_TRIAL(version) && (version) <= PMSRC_TRIAL_BASE + PMSRC_OLDMOVER)) && PMSRC_IS_NEW(version))
+#define PMSRC_KNOWN(version) ((version) == PMSRC_TRIAL_LIP || (((version) <= PMSRC_VERSION || (PMSRC_IS_TRIAL(version) && (version) <= PMSRC_TRIAL_BASE + PMSRC_OLDMOVER)) && PMSRC_IS_NEW(version)))
 #define PMSRC_NEWBHOP_MAXVELOCITY "100000"	//Momentum's sv_maxvelocity in bhop; Surf and ahop have 3500 there as here
 
 typedef struct {

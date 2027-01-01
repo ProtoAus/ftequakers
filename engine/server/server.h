@@ -1577,6 +1577,7 @@ void SV_FS_ResetFieldCaches(void);	//FTESurf P139: drop the board/ramp evalc_t c
 //FTESurf Patch 346: the pin -- one name table, one fill order, one text form.
 extern const char *sv_pmpin_names[SV_PMPIN_COUNT];
 int SV_PMSrcVer(const float *pin);
+qboolean SV_RecSimTrialTest(void);
 int SV_SourceVersion(void);	// map-selected Source mover, including 18/19 on maps without linked doors
 void SV_SelectPortalMover(const char *entities);
 void SV_MoverTrialBegin(void);	//Patch 3042

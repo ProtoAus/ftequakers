@@ -32,6 +32,14 @@
 - `test_ui_modern_unit.py` passes. Four older graders check rows that are gone (BACKLOG).
 - Not verified: a real mouse and a person's eye (clicks were sent through the game's own input chain), Windows.
 
+## Patch 3075 — Skimming a flat edge in the local Surf trial
+
+**Problem.** When the down trace finds a lip, the next command can take away a tick of speed as floor friction, even though the player was about to clear it. Shortening the trace everywhere also loses real landings. A repeatable example is the fast low line near (3084, -38, -7775) on surf_ace. Ordinary Surf (26) stays as it is.
+
+**Change.** With `pm_mover_trial 1` before starting a Surf map, check for support one tick ahead on both floor looks. Where the sweep hit the top, measure from the time of contact, not from the end of the tick. Keep that collision and its vertical effect; defer the ground decision only. Respect jump requests and cooldown, steering back onto the surface, steps, water and obstruction. Other games and old trial recordings keep their movement. The trial is 1026, distinct from 1024, requires a matching client and cannot count. Use `pm_mover_trial 0` and start the map again to go back.
+
+**Checks.** Native movement and player self-tests include both trials, a short and a sustained contact, descending stairs, braking, jump delay and water entry. The standalone movement checks agree under GCC, Clang and MinGW (Wine). New client on the old trial and old client on ordinary Surf joined; the old client on the new trial was refused. Two local sets of Momentum demos, 490 recordings in all, gave the same one-step output as before with the trial off. Of the timed moving samples with usable reconstructed input, ground disagreements went from 47 to 32 with the trial on. All 33 changed samples in that group were closer in velocity. The game repository's tools/momsurf.md describes the comparison and its limits: not every movement state is recorded, and it doesn't test input or camera feel. This is a practice trial, not a change to ranked movement.
+
 ## Patch 3074 — A load right after a fail no longer turns the view back at high ping (pr_csqc.c, cl_parse.c)
 
 **Problem.** A 300 ms player: loads are almost never smooth. The server sends a relative angle for a load, but an absolute one when it forces a second angle within one round trip: a load right after the fail teleport, or right after another load. The client then set the view to that angle, so everything turned since the load was taken back a round trip later. Two causes:

@@ -383,6 +383,8 @@ static void PT_Numbers (void)
 	PMPlayer_Check("numbers: the older movement is gone", PMSRC_KNOWN(PMSRC_OLDMOVER) || PMSRC_KNOWN(18) || PMSRC_KNOWN(0), 0, 0);
 	PMPlayer_Check("numbers: the new ones are", PMSRC_KNOWN(PMSRC_OLDMOVER+1) && PMSRC_KNOWN(PMSRC_VERSION), 1, 0);
 	PMPlayer_Check("numbers: one on trial is", PMSRC_KNOWN(PMSRC_TRIAL_BASE+18), 1, 0);
+	PMPlayer_Check("numbers: both Surf trials are known and distinct", PMSRC_KNOWN(1024) && PMSRC_KNOWN(1026) &&
+		PMSRC_TRIAL_LIP == 1026 && PMSRC_IS_TRIAL(PMSRC_TRIAL_LIP) && PMSRC_PLAY(1024) == 24 && PMSRC_PLAY(1026) == 24, 1, 0);
 	PMPlayer_Check("numbers: others are not", PMSRC_KNOWN(PMSRC_VERSION+1) || PMSRC_KNOWN(PMSRC_TRIAL_BASE+PMSRC_NEWBHOP) || PMSRC_KNOWN(PMSRC_TRIAL_OLDMARK+18), 0, 0);
 	PT_Player(18);
 	PT_Floor();
@@ -971,6 +973,7 @@ void PMPlayer_SelfTest (void)
 	PT_StrafeHelp();
 	PT_Stored();
 #ifdef HAVE_SERVER
+	PMPlayer_Check("numbers: only ordinary movement throughout a counted run", SV_RecSimTrialTest(), 1, 0);
 	PT_StoredText();
 #endif
 	pmove = *savedmove;

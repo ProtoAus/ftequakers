@@ -72,13 +72,19 @@ static void Tick_BodyToState (const mover_body_t *b, mover_state_t *s)
 
 /* Second half of a look: decides whether the player stands on what was found, and reports a change at once. */
 static void Tick_JudgeFloor (mover_state_t *s, const mover_floor_t *f, const mover_input_t *in, const mover_rules_t *r,
-	int when, mover_report_t *rep)
+	const mover_world_t *w, int when, mover_report_t *rep)
 {
 	vec3_t	speed;
 	int		stood, landed;
 
 	stood = s->on_floor;
 	landed = Mover_Land (s, f, in, r, when, speed);
+	/* Check both looks. Deferring only at tick end would still apply friction at the next start. */
+	if (landed && r->check_lip && Mover_PassesLip (s, f, in, r, w, when, rep))
+	{
+		landed = 0;
+		Tick_Copy (s->velocity, speed);
+	}
 	Mover_SetFloor (s, f, landed, speed, r);
 
 	if (!stood && s->on_floor)
@@ -97,7 +103,7 @@ static void Tick_Look (mover_state_t *s, const mover_input_t *in, const mover_ru
 	int when, mover_report_t *rep, mover_floor_t *f)
 {
 	Mover_LookDown (s, r, w, f);
-	Tick_JudgeFloor (s, f, in, r, when, rep);
+	Tick_JudgeFloor (s, f, in, r, w, when, rep);
 }
 
 /* The look that says how the tick began. Returns the flags of the slide brush below, which Mover_Settle wants to know
@@ -118,7 +124,7 @@ static int Tick_FirstLook (mover_state_t *s, const mover_input_t *in, const move
 	Mover_LookDown (s, r, w, f);
 	brush_slide = Tick_BrushFlags (f);
 	s->slide |= brush_slide;
-	Tick_JudgeFloor (s, f, in, r, MOVER_WHEN_START, rep);
+	Tick_JudgeFloor (s, f, in, r, w, MOVER_WHEN_START, rep);
 	s->began_on_floor = s->on_floor;
 
 	/* Mover_SetFloor always judges the grip anew. In free flight some kinds of play want the one of the tick before. */
