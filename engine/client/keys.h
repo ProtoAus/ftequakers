@@ -327,6 +327,8 @@ extern struct key_cursor_s
 	float scale;
 	qboolean dirty;
 	void *handle;
+	int drawnheight;	//FTESurf Patch 3070: the drawn pointer's height and the desktop's scale it was made for, 0 for an image
+	float drawnscale;
 } key_customcursor[kc_max];
 
 extern unsigned char *chat_buffer;

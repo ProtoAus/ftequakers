@@ -3722,6 +3722,7 @@ static void *X11VID_CreateCursorRGBA(const qbyte *rgbacursor, uploadfmt_t format
 	size_t x, y;
 	XcursorImage *img;
 	XcursorPixel *dest;
+	unsigned int a;
 
 	img = xcursor.ImageCreate(w, h);
 	img->xhot = hotx;
@@ -3734,7 +3735,10 @@ static void *X11VID_CreateCursorRGBA(const qbyte *rgbacursor, uploadfmt_t format
 	case PTI_BGRX8:
 		for (y = 0; y < h; y++)
 			for (x = 0; x < w; x++, rgbacursor+=4)
-				*dest++ = (rgbacursor[3]<<24)|(rgbacursor[2]<<16)|(rgbacursor[1]<<8)|(rgbacursor[0]<<0);	//0xARGB
+			{	//FTESurf Patch 3070: premultiplied, as Xcursor asks; soft edges had a light halo
+				a = (format==PTI_BGRX8)?255:rgbacursor[3];
+				*dest++ = (a<<24)|((rgbacursor[2]*a/255)<<16)|((rgbacursor[1]*a/255)<<8)|(rgbacursor[0]*a/255);	//0xARGB
+			}
 		break;	//supported...
 	case PTI_RGBA8:
 	case PTI_RGBX8:
@@ -3742,7 +3746,10 @@ static void *X11VID_CreateCursorRGBA(const qbyte *rgbacursor, uploadfmt_t format
 	case PTI_LLLX8:
 		for (y = 0; y < h; y++)
 			for (x = 0; x < w; x++, rgbacursor+=4)
-				*dest++ = (rgbacursor[3]<<24)|(rgbacursor[0]<<16)|(rgbacursor[1]<<8)|(rgbacursor[2]<<0);	//0xARGB
+			{
+				a = (format==PTI_RGBX8||format==PTI_LLLX8)?255:rgbacursor[3];
+				*dest++ = (a<<24)|((rgbacursor[0]*a/255)<<16)|((rgbacursor[1]*a/255)<<8)|(rgbacursor[2]*a/255);	//0xARGB
+			}
 		break;
 	default:
 		//panic... format wasn't supported. I hope we didn't spend ages resampling it...

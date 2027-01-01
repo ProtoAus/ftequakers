@@ -3609,6 +3609,7 @@ qboolean Win32VID_Init (rendererstate_t *info, unsigned char *palette, int mode)
 	extern int isPlugin;
 //	qbyte	*ptmp;
 	DEVMODE	devmode;
+	HDC		hdc;
 
 	platform_rendermode = mode;
 
@@ -3616,6 +3617,9 @@ qboolean Win32VID_Init (rendererstate_t *info, unsigned char *palette, int mode)
 
 	hIcon = LoadIcon (global_hInstance, MAKEINTRESOURCE (IDI_ICON1));
 	hArrowCursor = LoadCursor (NULL,IDC_ARROW);
+	hdc = GetDC(NULL);
+	vid.desktopscale = GetDeviceCaps(hdc, LOGPIXELSY)/96.0f;	//FTESurf Patch 3070
+	ReleaseDC(NULL, hdc);
 
 	rf->VID_CreateCursor = WIN_CreateCursor;
 	rf->VID_DestroyCursor = WIN_DestroyCursor;

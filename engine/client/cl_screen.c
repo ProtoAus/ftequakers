@@ -3100,6 +3100,63 @@ qboolean SCR_HardwareCursorIsActive(void)
 		return !!scr_curcursor;
 	return false;
 }
+/*FTESurf Patch 3070: the mouse pointer when no image is set. It was a near-black arrow of 8x15 pixels at every resolution.
+  Now it is drawn for the size it is shown at, so it is sharp at any: 26 pixels high at 1080p, 35 at 1440p, 52 at 4K, and
+  never smaller than that on a desktop that enlarges things.*/
+static int SCR_PointerHeight(void)
+{
+	extern cvar_t cl_cursorscale;
+	float scale = max(1, max(vid.pixelheight/1080.0f, vid.desktopscale));
+	return bound(16, 26*scale*bound(0.5, cl_cursorscale.value, 4) + 0.5, 160);
+}
+//signed distance to the edge of an arrow one unit high with its tip at 0,0; negative inside
+static float SCR_PointerDistance(float x, float y)
+{
+	static const vec2_t corner[] = {{0,0}, {0,0.86}, {0.195,0.685}, {0.325,0.985}, {0.465,0.925}, {0.337,0.63}, {0.60,0.61}};
+	float best = 9;
+	qboolean inside = false;
+	int i, j;
+	for (i = 0, j = countof(corner)-1; i < countof(corner); j = i++)
+	{
+		float ex = corner[j][0]-corner[i][0], ey = corner[j][1]-corner[i][1];
+		float px = x-corner[i][0], py = y-corner[i][1];
+		float along = bound(0, (px*ex + py*ey) / (ex*ex + ey*ey), 1);
+		float dx = px - ex*along, dy = py - ey*along;
+		best = min(best, dx*dx + dy*dy);
+		if ((corner[i][1] > y) != (corner[j][1] > y) && px < ex*py/ey)
+			inside = !inside;
+	}
+	return inside?-sqrt(best):sqrt(best);
+}
+//white to sky blue (the menu's accent) with a dark edge and a soft shadow, as RGBA. *hot is the tip, on both axes
+static qbyte *SCR_DrawPointer(int size, int *width, int *height, int *hot)
+{
+	static const vec3_t top = {255,255,255}, bottom = {140,196,248}, rim = {10,13,20};
+	float edge = max(1.25, size*0.07), blur = size*0.07;
+	int x, y, i, pad = ceil(edge+1);
+	qbyte *data, *out;
+
+	*hot = pad;
+	*width = ceil(size*0.62 + 2*pad + 2*blur);
+	*height = ceil(size + 2*pad + 2.5*blur);
+	out = data = BZ_Malloc(*width * *height * 4);
+	for (y = 0; y < *height; y++)
+	{
+		for (x = 0; x < *width; x++, out += 4)
+		{
+			float px = x+0.5-pad, py = y+0.5-pad, down = bound(0, py/size, 1);
+			float d = SCR_PointerDistance(px/size, py/size)*size;
+			float fill = bound(0, 0.5-d, 1), solid = bound(0, 0.5-(d-edge), 1);
+			float behind = SCR_PointerDistance((px-blur*0.45)/size, (py-blur*0.8)/size)*size;
+			float shadow = bound(0, 0.5-(behind-edge)/(2*blur), 1);
+			float alpha = solid + (1-solid)*0.45*shadow*shadow*(3-2*shadow);
+			for (i = 0; i < 3; i++)
+				out[i] = alpha?(rim[i] + (top[i]+(bottom[i]-top[i])*down - rim[i])*fill)*solid/alpha + 0.5:0;
+			out[3] = alpha*255 + 0.5;
+		}
+	}
+	return data;
+}
 void SCR_DrawCursor(void)
 {
 	extern cvar_t cl_cursor, cl_cursorbiasx, cl_cursorbiasy, cl_cursorscale, cl_prydoncursor;
@@ -3153,6 +3210,8 @@ void SCR_DrawCursor(void)
 
 	if (vrui.enabled && kcurs->handle)
 		kcurs->dirty = true;
+	if (kcurs->drawnheight && (kcurs->drawnheight != SCR_PointerHeight() || kcurs->drawnscale != vid.desktopscale))
+		kcurs->dirty = true;
 
 	if (kcurs->dirty)
 	{
@@ -3164,6 +3223,7 @@ void SCR_DrawCursor(void)
 		}
 
 		kcurs->dirty = false;
+		kcurs->drawnheight = 0;
 		oldcurs = kcurs->handle;
 		if (rf->VID_CreateCursor && !vrui.enabled && strcmp(kcurs->name, "none"))
 		{
@@ -3197,33 +3257,12 @@ void SCR_DrawCursor(void)
 			}
 			if (!filedata)
 			{
-				static qbyte lamecursor[] =
-				{
-#define W 0x8f,0x8f,0x8f,0xff,
-#define B 0x00,0x00,0x00,0xff,
-#define T 0x00,0x00,0x00,0x00,
-					W T T T T T T T
-					W W T T T T T T
-					W B W T T T T T
-					W B B W T T T T
-
-					W B B B W T T T
-					W B B B B W T T
-					W B B B B B W T
-					W B B B B B B W
-
-					W B B B B W W W
-					W B W B B W T T
-					W W T W B B W T
-					W T T W B B W T
-
-					T T T T W B B W
-					T T T T W B B W
-					T T T T T W W T
-#undef W
-#undef B
-				};
-				kcurs->handle = rf->VID_CreateCursor(lamecursor, 8, 15, PTI_LLLA8, 0, 0, 1);	//try the fallback
+				int hot;
+				kcurs->drawnheight = SCR_PointerHeight();
+				kcurs->drawnscale = vid.desktopscale;
+				rgbadata = SCR_DrawPointer(kcurs->drawnheight, &width, &height, &hot);
+				kcurs->handle = rf->VID_CreateCursor(rgbadata, width, height, PTI_RGBA8, hot, hot, 1);
+				BZ_Free(rgbadata);
 			}
 			else if (!filedata)
 				FS_FreeFile(filedata);	//format not okay, just free it.
@@ -3270,8 +3309,8 @@ void SCR_DrawCursor(void)
 	}
 	else
 	{
-		float x, y;
-		Font_BeginScaledString(font_default, mousecursor_x, mousecursor_y, 8, 8, &x, &y);
+		float x, y, size = max(8, SCR_PointerHeight() * (float)vid.height / max(1, vid.pixelheight));
+		Font_BeginScaledString(font_default, mousecursor_x, mousecursor_y, size, size, &x, &y);
 		x -= Font_CharScaleWidth(CON_WHITEMASK, '+' | 0xe000)/2;
 		y -= Font_CharHeight()/2;
 		Font_DrawScaleChar(x, y, CON_WHITEMASK, '+' | 0xe000);

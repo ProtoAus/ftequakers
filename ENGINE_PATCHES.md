@@ -1,5 +1,22 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3070 — A mouse pointer that can be seen at any resolution (cl_screen.c, keys.h, renderer.c, vid.h, gl_vidnt.c, gl_vidwayland.c, gl_vidlinuxglx.c)
+
+**Problem.** A player at 4K could not find the mouse. No pointer image is shipped, so the engine fell back to an arrow of 8x15 pixels at every resolution, black with a grey edge, on a dark menu.
+
+**Change.** The fallback is now drawn by `SCR_DrawPointer` for the size it is shown at: a white to sky blue arrow with a dark edge and a soft shadow.
+- Its height is 26 pixels at 1080p, 35 at 1440p and 52 at 4K, and at least 26 times the desktop's own scale (`vid.desktopscale`, new: Windows and Wayland). It is drawn again when the window, the scale or `cl_cursor_scale` changes.
+- `cl_cursor_scale` (0.5 to 4) is saved now.
+- Wayland: the pointer's image is in the window's buffer pixels, as elsewhere, and its surface is scaled back with a viewport, so it is sharp at 125% or 150%. The converted image and the record of a destroyed pointer were never freed.
+- X11: Xcursor wants premultiplied colours; soft edges would have had a light halo.
+- An image named by `cl_cursor`, `gfx/cursor.lmp` or the game code is used as before. Without hardware pointers the plus sign that stands in grows too.
+
+**Verified (2 Jan).**
+- The 0.2.26 game with this engine on a hidden Linux desktop, the picture taken with its pointer: 1920x1080, 2560x1440 and 3840x2160 with OpenGL, 4K at 150% with Vulkan, 1440p changed to 4K at 150% while the menu was open, and 4K through X11. Each shows the drawn size with its tip on the mouse's pixel. The 0.2.26 engine at 4K, the control, shows the old arrow.
+- `cl_cursor_scale 1.7` is in ftesurf.cfg after quitting and is 1.7 at the next start.
+- The Windows client builds. `WIN_CreateCursor` on its own under Wine gives pointers of 26 to 160 pixels with the right size, tip and colours.
+- Not verified: real Windows, several monitors with different scales there, and real hardware pointers on Linux.
+
 ## Patch 3069 — Individual stages on the TAS upload board (service only: tasupd, tasplaus, tasindex)
 
 **Problem.** A stage time could not be uploaded. Main and Stage 1 both start on segment zero, and the upload board and its mirror only knew whole courses.

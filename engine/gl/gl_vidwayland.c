@@ -369,6 +369,7 @@ struct cursorinfo_s
 	struct wl_buffer *buf;		//can't destroy this too early, or the server bugs out.
 	int hot_x, hot_y;			//hotspot stuff
 	int width, height;			//for invalidating the surface to avoid server bugs.
+	struct wp_viewport *viewport;	//FTESurf Patch 3070
 };
 
 static struct wdisplay_s
@@ -542,6 +543,8 @@ static uint32_t WL_BindVersion(const struct wl_interface *iface, uint32_t advert
 //Patch 1602: HiDPI. The buffer is round(logical size * scale); wp_viewport maps it back onto the logical size.
 #define WP_FRACTIONAL_SCALE_MANAGER_V1_GET_FRACTIONAL_SCALE 1
 #define WP_VIEWPORTER_GET_VIEWPORT 1
+#define WP_VIEWPORT_DESTROY 0
+#define WP_VIEWPORT_SET_SOURCE 1
 #define WP_VIEWPORT_SET_DESTINATION 2
 #define WP_TEARING_CONTROL_MANAGER_V1_GET_TEARING_CONTROL 1
 #define WP_TEARING_CONTROL_V1_SET_PRESENTATION_HINT 0
@@ -1078,6 +1081,7 @@ static void WL_ApplySize(void)
 	w.bufwidth = bw;
 	w.bufheight = bh;
 	w.bufscale120 = scale;
+	vid.desktopscale = scale/120.f;	//FTESurf Patch 3070
 	w.destwidth = w.truewidth;
 	w.destheight = w.trueheight;
 	Con_DPrintf("Wayland: %ix%i logical, scale %g, %ix%i buffer\n", w.truewidth, w.trueheight, scale/120.0, bw, bh);
@@ -1603,110 +1607,112 @@ static void WL_SetHWCursor(void)
 	else
 		pwl_pointer_set_cursor(w.pointer, w.cursorserial, NULL, 0, 0);
 }
+/*FTESurf Patch 3070: the image is in the window's buffer pixels, as on the other platforms. Its surface is scaled back
+  like the window's own (WL_ApplySize), so on an enlarged desktop it keeps its size and is as sharp as the picture.*/
 void *WL_CreateCursor(const qbyte *imagedata, int width, int height, uploadfmt_t format, float hotx, float hoty, float scale)
 {
-	struct wl_surface *surf = NULL;
-	enum wl_shm_format shmfmt;
-	int pbytes;
 	struct wl_shm_pool *pool;
 	struct wl_buffer *buffer = NULL;
+	struct wl_surface *surf;
+	struct cursorinfo_s *c = NULL;
+	struct pendingtextureinfo mips = {};
+	static qboolean allowfmts[PTI_MAX] = {[PTI_BGRX8]=true, [PTI_BGRA8]=true};	//FIXME: populate via wl_shm_add_listener instead of using formats that we THINK will work.
+	const char *xdg_runtime_dir = getenv ("XDG_RUNTIME_DIR");
+	float bufscale = WL_BufferScale();
+	int hot[2], ofs[2], logical[2], buf[2];
+	int fd, x, y;
 	qbyte *outdata;
 	size_t size;
-	const char *xdg_runtime_dir = getenv ("XDG_RUNTIME_DIR");
-	int fd;
-	struct cursorinfo_s *c;
-	static qboolean allowfmts[PTI_MAX] = {[PTI_BGRX8]=true, [PTI_BGRA8]=true};	//FIXME: populate via wl_shm_add_listener instead of using formats that we THINK will work.
-	struct pendingtextureinfo mips = {};
 
-	if (!w.shm)
+	if (!w.shm || !xdg_runtime_dir)
 		return NULL;	//can't shm the image to the server
 
 	mips.mipcount = 1;
 	mips.type = PTI_2D;
 	mips.encoding = format;
-	mips.extrafree = NULL;
-
 	mips.mip[0].width = width*scale;
 	mips.mip[0].height = height*scale;
 	mips.mip[0].depth = 1;
+	if (mips.mip[0].width <= 0 || mips.mip[0].height <= 0)
+		return NULL;
 	mips.mip[0].data = Image_ResampleTexture(format, imagedata, width, height, NULL, mips.mip[0].width, mips.mip[0].height);
 	mips.mip[0].needfree = true;
-	mips.mip[0].datasize = 0;
+	if (!mips.mip[0].data)
+		return NULL;
 	if (!allowfmts[mips.encoding])
 		Image_ChangeFormat(&mips, allowfmts, format, "cursor");
 	if (!allowfmts[mips.encoding])
-		return NULL;	//failure...
-
-	switch(mips.encoding)
-	{	//fte favours byte orders, while packed formats are ordered as hex numbers would be
-		//wayland formats are as hex (explicitly little-endian, so byteswapped)
-	case PTI_RGBA8:	pbytes = 4; shmfmt = WL_SHM_FORMAT_ABGR8888;	break;
-	case PTI_RGBX8:	pbytes = 4; shmfmt = WL_SHM_FORMAT_XBGR8888;	break;
-	case PTI_LLLA8: //just fall through
-	case PTI_BGRA8:	pbytes = 4; shmfmt = WL_SHM_FORMAT_ARGB8888;	break;
-	case PTI_LLLX8: //just fall through
-	case PTI_BGRX8:	pbytes = 4; shmfmt = WL_SHM_FORMAT_XRGB8888;	break;
-	case PTI_RGB8:	pbytes = 3; shmfmt = WL_SHM_FORMAT_BGR888;		break;
-	case PTI_BGR8:	pbytes = 3; shmfmt = WL_SHM_FORMAT_RGB888;		break;
-
-	case PTI_RGB565:pbytes = 2; shmfmt = WL_SHM_FORMAT_RGB565;		break;
-	case PTI_A2BGR10:pbytes= 4; shmfmt = WL_SHM_FORMAT_ABGR2101010;	break;
-	case PTI_L8:
-	default:
-		Sys_Error("WL_CreateCursor: converted to unsupported pixel format %i", format);
-		return NULL;	//failure. can't convert from that format.
+		goto done;	//failure...
+	width = mips.mip[0].width;
+	height = mips.mip[0].height;
+	if (mips.encoding == PTI_BGRX8)
+	{	//the room round it has to be clear
+		for (x = 0; x < width*height; x++)
+			((qbyte*)mips.mip[0].data)[x*4+3] = 255;
+		mips.encoding = PTI_BGRA8;
 	}
-
 	Image_Premultiply(&mips);
 
-	fd = open (xdg_runtime_dir, __O_TMPFILE|O_RDWR|O_EXCL, 0600);
-	size = mips.mip[0].width * mips.mip[0].height * pbytes;
-	if (fd >= 0)
-	{
-		ftruncate (fd, size);
-		outdata = mmap (NULL, size, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
-		if (outdata)
-		{
-			memcpy(outdata, mips.mip[0].data, mips.mip[0].width*mips.mip[0].height*pbytes);
-			pool = pwl_shm_create_pool (w.shm, fd, size);
-			if (pool)
-			{
-				buffer = pwl_shm_pool_create_buffer (pool, 0, mips.mip[0].width, mips.mip[0].height, mips.mip[0].width*pbytes, shmfmt);
-				if (buffer)
-				{
-					surf = pwl_compositor_create_surface(w.compositor);
-					if (surf)
-					{	//yay! something worked for once!
-						pwl_surface_attach(surf, buffer, 0, 0);
-						pwl_surface_damage(surf, 0, 0, mips.mip[0].width, mips.mip[0].height);
-						pwl_surface_commit(surf);
-					}
-					//can't destroy the buffer too early
-				}
-				pwl_shm_pool_destroy (pool);	//nor that
-			}
-			munmap(outdata, size);	//should be serverside by now
-		}
-		close (fd);	//nor that...
-	}
-	if (surf)
-	{
-		c = Z_Malloc(sizeof(*c));
-		c->surf = surf;
-		c->buf = buffer;
-		c->hot_x = hotx;
-		c->hot_y = hoty;
-		c->width = mips.mip[0].width;
-		c->height = mips.mip[0].height;
-		return c;
-	}
-	if (buffer)
-		pwl_buffer_destroy(buffer);	//don't need to track that any more
+	//sizes and the hotspot are whole surface units: put the image where its hotspot falls on one, with clear room up to the next
+	hot[0] = ceil(hotx/bufscale - 0.001);
+	hot[1] = ceil(hoty/bufscale - 0.001);
+	ofs[0] = max(0, (int)(hot[0]*bufscale - hotx + 0.5));
+	ofs[1] = max(0, (int)(hot[1]*bufscale - hoty + 0.5));
+	logical[0] = ceil((width+ofs[0])/bufscale - 0.001);
+	logical[1] = ceil((height+ofs[1])/bufscale - 0.001);
+	buf[0] = max(width+ofs[0], (int)ceil(logical[0]*bufscale - 0.001));
+	buf[1] = max(height+ofs[1], (int)ceil(logical[1]*bufscale - 0.001));
 
-	//free it conversions required it.
+	size = buf[0]*buf[1]*4;
+	fd = open (xdg_runtime_dir, __O_TMPFILE|O_RDWR|O_EXCL, 0600);
+	if (fd < 0)
+		goto done;
+	if (!ftruncate (fd, size) && (outdata = mmap (NULL, size, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0)) != MAP_FAILED)
+	{	//a new file reads as zeros, which is clear
+		for (y = 0; y < height; y++)
+			memcpy(outdata + ((y+ofs[1])*buf[0] + ofs[0])*4, (qbyte*)mips.mip[0].data + y*width*4, width*4);
+		munmap(outdata, size);	//should be serverside by now
+		pool = pwl_shm_create_pool (w.shm, fd, size);
+		if (pool)
+		{
+			buffer = pwl_shm_pool_create_buffer (pool, 0, buf[0], buf[1], buf[0]*4, WL_SHM_FORMAT_ARGB8888);
+			pwl_shm_pool_destroy (pool);
+		}
+	}
+	close (fd);
+	if (!buffer)
+		goto done;
+	surf = pwl_compositor_create_surface(w.compositor);
+	if (!surf)
+	{
+		pwl_buffer_destroy(buffer);
+		goto done;
+	}
+
+	c = Z_Malloc(sizeof(*c));
+	c->surf = surf;
+	c->buf = buffer;
+	c->hot_x = hot[0];
+	c->hot_y = hot[1];
+	c->width = logical[0];
+	c->height = logical[1];
+	if (bufscale != 1 && w.viewporter)
+	{
+		c->viewport = (struct wp_viewport *) pwl_proxy_marshal_constructor((struct wl_proxy *) w.viewporter, WP_VIEWPORTER_GET_VIEWPORT, pwp_viewport_interface, NULL, surf);
+		pwl_proxy_marshal((struct wl_proxy *) c->viewport, WP_VIEWPORT_SET_SOURCE, 0, 0, (wl_fixed_t)min(logical[0]*bufscale*256, buf[0]*256), (wl_fixed_t)min(logical[1]*bufscale*256, buf[1]*256));
+		pwl_proxy_marshal((struct wl_proxy *) c->viewport, WP_VIEWPORT_SET_DESTINATION, logical[0], logical[1]);
+	}
+	else if (bufscale != 1)
+		pwl_surface_set_buffer_scale(surf, (int)bufscale);	//WL_Scale120 only gives whole scales then
+	pwl_surface_attach(surf, buffer, 0, 0);
+	pwl_surface_damage(surf, 0, 0, c->width, c->height);
+	pwl_surface_commit(surf);
+done:
 	if (mips.mip[0].needfree)
-		Z_Free(mips.mip[0].data);
-	return NULL;
+		BZ_Free(mips.mip[0].data);
+	if (mips.extrafree)
+		BZ_Free(mips.extrafree);
+	return c;
 }
 qboolean WL_SetCursor(void *cursor)
 {
@@ -1725,8 +1731,14 @@ void	 WL_DestroyCursor(void *cursor)
 		w.cursor = NULL;
 		WL_SetHWCursor();
 	}
+	if (c->viewport)
+	{
+		pwl_proxy_marshal((struct wl_proxy *) c->viewport, WP_VIEWPORT_DESTROY);
+		pwl_proxy_destroy((struct wl_proxy *) c->viewport);
+	}
 	pwl_surface_destroy(c->surf);
 	pwl_buffer_destroy(c->buf);
+	Z_Free(c);
 }
 
 static void WL_pointer_handle_enter(void *data, struct wl_pointer *pointer, uint32_t serial, struct wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy)

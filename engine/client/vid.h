@@ -112,6 +112,7 @@ typedef struct
 
 	float			dpi_x;
 	float			dpi_y;
+	float			desktopscale;	/*FTESurf Patch 3070: what the desktop enlarges things by on our monitor (1.5 = 150%), 0 if it does not say*/
 
 	conchar_t		*ime_preview;		//pending IME preview text that has been entered but isn't committed yet. set by video code.
 	size_t			ime_previewlen;

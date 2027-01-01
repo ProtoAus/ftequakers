@@ -110,7 +110,7 @@ cvar_t in_windowed_mouse						= CVARF ("in_windowed_mouse","1",
 cvar_t con_ocranaleds						= CVAR  ("con_ocranaleds", "2");
 
 cvar_t cl_cursor							= CVAR  ("cl_cursor", "");
-cvar_t cl_cursorscale						= CVAR  ("cl_cursor_scale", "1.0");
+cvar_t cl_cursorscale						= CVARFD("cl_cursor_scale", "1.0", CVAR_ARCHIVE, "Size of the mouse pointer. 1 is normal; it grows with the resolution by itself.");
 cvar_t cl_cursorbiasx						= CVAR  ("cl_cursor_bias_x", "0.0");
 cvar_t cl_cursorbiasy						= CVAR  ("cl_cursor_bias_y", "0.0");
 //nettest: ignore a filesystem gfx/palette.lmp + gfx/colormap.lmp and use the engine's built-in
@@ -2748,6 +2748,7 @@ qboolean R_ApplyRenderer_Load (rendererstate_t *newr)
 
 	vid.dpi_x = 96;
 	vid.dpi_y = 96;
+	vid.desktopscale = 0;
 
 	Cvar_ApplyLatches(CVAR_RENDEREROVERRIDE, true);
 
