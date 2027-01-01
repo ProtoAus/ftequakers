@@ -1,5 +1,16 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3079 — The HUD's defaults are the owner's layout of 2 January (client QC, default.cfg and defaultuser.cfg)
+
+**Problem.** The shipped HUD was the owner's layout of October. They have changed theirs since and want everyone to have it.
+
+**Change.** 18 settings the HUD editor owns take their values: the places of the speed, strafe bar, keys, players, spectators, split list, comparison and stage banner; a strafe bar of 0.4 the height; thinner run lines; a ghost's name fades from 160 units; split list and key hints off, comparison on.
+- A saved HUD still on the old defaults moves once (`hud_lex_rev` 3079), element by element; a place or value a player changed stays. One saved in Battle or Bomb Surf moves its surf switches under their other names.
+- Patch 898's move no longer touches `hud_compare` and `hud_watch_path_px`, whose old values are the defaults again. A new install is marked done at its first start, so no later start takes back a switch the player has just set.
+- The key display stays on the screen where its place, a part of the screen's width, would run past the edge (15 px at 1280x720).
+- Places are parts of the screen and text is not: where they would meet (1280x720), the players list starts below the map info and the spectators end left of both.
+- The mouse pad stays attached to the keys. The Surf Adviser's tips stay off.
+
 ## Patch 3078 — Maps without static props or detail sprites load again (plugins/hl2/mod_vbsp.c)
 
 **Problem.** On 1 Jan three lobbies went down one after the other, and stayed down. Somebody had asked for bhop_corrida. `VBSP_LoadGameLump` wants room for `count-1` entries beyond the first; `count` is unsigned, so for an empty list (the lump is the count alone, 4 bytes) it wanted 68 GB and refused the map, without a message. A dedicated server ends when its map does not load. It came back on its old map, the directory sent it to bhop_corrida again, and after five tries systemd left it down. The next request took the next lobby. The check is as old as the plugin (2021).
