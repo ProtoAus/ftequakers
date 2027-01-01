@@ -1,5 +1,14 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3078 — Maps without static props or detail sprites load again (plugins/hl2/mod_vbsp.c)
+
+**Problem.** On 1 Jan three lobbies went down one after the other, and stayed down. Somebody had asked for bhop_corrida. `VBSP_LoadGameLump` wants room for `count-1` entries beyond the first; `count` is unsigned, so for an empty list (the lump is the count alone, 4 bytes) it wanted 68 GB and refused the map, without a message. A dedicated server ends when its map does not load. It came back on its old map, the directory sent it to bhop_corrida again, and after five tries systemd left it down. The next request took the next lobby. The check is as old as the plugin (2021).
+
+**Change.** A list with no entries is a map without them: it loads. The size for one entry and more is computed in size_t.
+
+**Verified (2 Jan).** 2419 maps of the lobbies read: 11 have an empty list (bhop_corrida, bhop_corrida2, bhop_halloween16, bkz_junglebhop, kz_cg_venice, kz_cnd_flasherhop, smk_trainstation, speedrun_artakey, speedrun_backrooms, speedrun_trasher2, uss_tubiega_bhop). Dedicated server on Linux: the plugin of 0.2.26 refuses all 11, the new one loads all 11 and runs 200 frames; surf_utopia loads with both.
+- Not changed: a dedicated server still ends when a map does not load for another reason.
+
 ## Patch 3077 — Slider ranges in the key bindings list (client and menu QC only: sh_bindlist.qc)
 
 **Problem.** P3072's sliders ran from 0 to 5 for `sensitivity` and from 0 to 360 for `cl_yawspeed`. Most of that is never used, so a small drag was a large change. Lex asked for 0 to 1 and 20 to 420.

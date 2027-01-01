@@ -7761,7 +7761,9 @@ static qboolean VBSP_LoadGameLump(model_t *mod, qbyte *mod_base, vlump_t *l)
 	hlgamelumpheader_t *blob = (void*)(mod_base + l->fileofs);
 	if (!l->filelen)
 		return true; //missing
-	if (l->filelen < sizeof(*blob) + sizeof(*blob->sl)*(blob->count-1))
+	if (l->filelen >= sizeof(blob->count) && !blob->count)
+		return true;	//FTESurf Patch 3078: an empty list is the count alone. count-1 wrapped below, and the map was refused without a word
+	if (l->filelen < sizeof(*blob) + sizeof(*blob->sl)*((size_t)blob->count-1))
 		return false;	//not even enough space for the header...
 	for (i = 0; i < blob->count; i++)
 	{
