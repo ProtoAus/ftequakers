@@ -1,5 +1,22 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3068 — Surf Analyser: a run shown part by part on the ramp (client QC only: cl_breakdown.qc, _cam, _draw, _card, cl_adviser.qc, cl_adviser_stats.qc, cl_describe.qc, cl_hudedit.qc, cl_main.qc, cl_raceghost.qc, cl_trail.qc; default.cfg)
+
+**Problem.** After a fail the game shows numbers that come and go. They do not say where the run was lost or where a good run was instead, and a beginner cannot use them.
+
+**Change.** When a try ends, a small tag with its key (`breakdown`, H) comes up, and nothing else (`hud_breakdown 1`, on by default). It opens a full-screen view.
+- The try is split at the reference's ramps into start, air and ramps, at most six ramps. Each part is judged only on what happened in it, with the Surf Adviser's limits.
+- A camera at the run paint's place in the frame looks at the part. The lines lie on the surface the player touched, found by a trace along the contact plane, because a ramp can be a brush entity with its visible face some units outside its clip wall. The gap is shaded by the distance to the nearest good run; both riders go at half speed.
+- `hud_breakdown_run` picks what to compare with: every ticked finish of one kind together, one run alone, or the PB. The choice is made when the try ends, so it can be made again; the try's line is kept past the trail's fade while the tag is up.
+- On a stage, a whole run is cut from where it leaves that stage's box to where it leaves the next one's.
+- Recordings and what the game sends are unchanged. The engine commit is these notes.
+
+**Verified (1 Jan, Linux, OpenGL).**
+- `tools/test_surf_breakdown.py` passes and fails on each of 23 deliberate faults. qwprogs.dat and menu.dat are byte for byte those of P3067.
+- The client of 0.2.25 with this client QC and a scripted player: fails on Medley bonus 4, finished runs there and on Hades 2 bonus 4, a fail on stage 2 of Anubis, the run changed after a fail and while the next run was on.
+- Cost: 3.3 ms once as a try ends with five good runs loaded; per frame nothing measurable.
+- Not verified: mouse and keys by hand, Vulkan, Windows. Moving pieces the server sends only to players near them can be missing in the view.
+
 ## Patch 3067 — Surf Adviser: one practice tip after each ramp (client QC only: cl_adviser.qc, cl_adviser_stats.qc, cl_adviser_gap.qc, cl_compare.qc, cl_describe.qc, cl_hudedit.qc, cl_lines.qc, cl_trail.qc, cl_watch.qc; default.cfg)
 
 **Problem.** The Comparison window shows how far behind a run is, not what was done differently. On the hardest bonuses all good runs look nearly alike, so what they share is worth telling.
