@@ -12353,8 +12353,8 @@ typedef struct {
 	qboolean rigid;
 	unsigned short cmdangles[3];
 	double cmdtime;
-	unsigned int seq;
-	double time;
+	unsigned int seq, first;	/*the last and the first command that turned to this target: each gets a server answer*/
+	double time, seen;	/*when it went on screen, when seq did*/
 	qboolean used;
 } predsnap_t;
 static predsnap_t predsnaps[MAX_SPLITS][PRED_SNAP_RING];
@@ -12551,7 +12551,7 @@ static void CSQC_PredictAngleApplySnap(int seat, const vec3_t snap, const usercm
 		for (i = 0; i < PRED_SNAP_RING; i++)
 		{
 			predsnap_t *s = &predsnaps[seat][i];
-			if (s->used || realtime - s->time > PRED_SNAP_LIFE)
+			if (s->used || realtime - s->seen > PRED_SNAP_LIFE)
 				continue;
 			if (s->time >= sampled)
 			{
@@ -12569,6 +12569,7 @@ static void CSQC_PredictAngleApplySnap(int seat, const vec3_t snap, const usercm
 		PA_Log("predangle: %.4f snap seq %u tgt %.3f skip-self (slot seq %u, cmd %.3f base %.3f)", realtime, cmd->sequence, target[YAW],
 			predsnaps[seat][self].seq, SHORT2ANGLE(cmd->angles[YAW]), base[YAW]);
 		predsnaps[seat][self].seq = cmd->sequence;	//CSQC_PredictAngleCorrect windows on it
+		predsnaps[seat][self].seen = realtime;	//first stays: a second load of the same save has its own answer
 		return;
 	}
 	for (i = 0; i < 3; i++)
@@ -12605,8 +12606,8 @@ static void CSQC_PredictAngleApplySnap(int seat, const vec3_t snap, const usercm
 	for (i = 0; i < 3; i++)
 		predsnaps[seat][slot].cmdangles[i] = cmd->angles[i];
 	predsnaps[seat][slot].cmdtime = cl.outframes[cmd->sequence & UPDATE_MASK].senttime;
-	predsnaps[seat][slot].seq = cmd->sequence;
-	predsnaps[seat][slot].time = realtime;
+	predsnaps[seat][slot].seq = predsnaps[seat][slot].first = cmd->sequence;
+	predsnaps[seat][slot].time = predsnaps[seat][slot].seen = realtime;
 	predsnaps[seat][slot].used = false;
 	PA_Log("predangle: %.4f snap seq %u tgt %.3f cmd %.3f base %.3f rot %.3f view %.3f -> %.3f %s", realtime, cmd->sequence, target[YAW],
 		SHORT2ANGLE(cmd->angles[YAW]), base[YAW], rot[YAW], before[YAW], pv->viewangles[YAW], exact ? "applied" : "legacy-applied");
@@ -12644,6 +12645,14 @@ void CSQC_PredictPortalAngles(int seat, const usercmd_t *cmd)
 {
 	if (movevars.physicsmode == PHYSMODE_SOURCE && movevars.sourceversion >= 4)
 		CSQC_PredictAngleApplySnap(seat, pmove.angles, cmd, true);
+}
+
+/*The newest command an answer with basis K settles for the snap it matches: a later command that
+  turned to the same target is still to be answered, and its record stays live.*/
+static unsigned int PredAngUpTo(const predsnap_t *s, unsigned int K)
+{
+	unsigned int seq = (int)(s->seq - K) <= PRED_SNAP_NEWWIN ? s->seq : s->first;
+	return (int)(seq - K) > 0 ? seq : K;
 }
 
 void CSQC_PredictAngleCorrect(int seat, vec3_t delta)
@@ -12716,23 +12725,21 @@ void CSQC_PredictAngleCorrect(int seat, vec3_t delta)
 		predsnap_t *s = &predsnaps[seat][j];
 		if (s->used)
 			continue;
-		if (realtime - s->time > PRED_SNAP_LIFE || (int)(s->seq - (unsigned int)K) < -PRED_SNAP_OLDWIN)
+		if (realtime - s->seen > PRED_SNAP_LIFE || (int)(s->seq - (unsigned int)K) < -PRED_SNAP_OLDWIN)
 		{
 			s->used = true;
 			continue;
 		}
 		if (r < 0 || (int)(s->seq - predsnaps[seat][r].seq) > 0)
 			r = j;
-		if ((int)(s->seq - (unsigned int)K) <= PRED_SNAP_NEWWIN && PredAngTargetClose(s->target, ssrv, s->rigid) &&
+		if ((int)(s->first - (unsigned int)K) <= PRED_SNAP_NEWWIN && PredAngTargetClose(s->target, ssrv, s->rigid) &&
 			(m < 0 || (int)(s->seq - predsnaps[seat][m].seq) > 0))
 			m = j;
 	}
 
 	if (m >= 0)
 	{	//already on screen: only a newer snap the server ran past without making is undone
-		unsigned int upto = predsnaps[seat][m].seq;
-		if ((int)((unsigned int)K - upto) > 0)
-			upto = K;
+		unsigned int upto = PredAngUpTo(&predsnaps[seat][m], K);
 		if (r != m && (int)(predsnaps[seat][r].seq - (unsigned int)K) <= 0)
 		{
 			for (i = 0; i < 3; i++)
@@ -12785,11 +12792,15 @@ void CSQC_PredictAngleCorrect(int seat, vec3_t delta)
 
 /*Patch 396: an absolute svc_setangle.  Patch 335 flushed here, and clearing lastseq let the next
   stale-base replay fire the snap again on top of it.  Review fix: it retires the snaps up to its
-  basis (and the one it matches, as a delta does); a newer snap the server has not run stays live
-  and the view ends on its target, so the absolute only re-bases older state.*/
+  basis (and the one it matches, as a delta does); a newer snap the server has not run stays live,
+  so the absolute only re-bases older state.
+  The server sends an absolute when it forces a second angle within one round trip (a load right after
+  a load or a fail).  A snap it confirms is already on screen, with what the player turned since: the
+  view stays, as for a delta.  Setting the target here took that turn back a round trip later.*/
 qboolean CSQC_PredictAngleAbsolute(int seat, vec3_t ang)
 {
-	int i, K, m = -1, n = -1;
+	int i, K, m = -1, n = -1, r = -1;
+	const char *verdict = "abs-server";
 	unsigned int upto;
 	if ((unsigned int)seat >= MAX_SPLITS)
 		return false;
@@ -12804,32 +12815,43 @@ qboolean CSQC_PredictAngleAbsolute(int seat, vec3_t ang)
 	for (i = 0; i < PRED_SNAP_RING; i++)
 	{	//m as CSQC_PredictAngleCorrect picks it
 		predsnap_t *s = &predsnaps[seat][i];
-		int d = (int)(s->seq - (unsigned int)K);
-		if (!s->used && realtime - s->time <= PRED_SNAP_LIFE && d <= PRED_SNAP_NEWWIN && PredAngTargetClose(s->target, predsrv[seat].target, s->rigid) &&
+		int d = (int)(s->first - (unsigned int)K);
+		if (!s->used && realtime - s->seen <= PRED_SNAP_LIFE && d <= PRED_SNAP_NEWWIN && PredAngTargetClose(s->target, predsrv[seat].target, s->rigid) &&
 			(m < 0 || (int)(s->seq - predsnaps[seat][m].seq) > 0))
 			m = i;
 	}
-	upto = K;
-	if (m >= 0 && (int)(predsnaps[seat][m].seq - upto) > 0)
-		upto = predsnaps[seat][m].seq;
+	upto = m >= 0 ? PredAngUpTo(&predsnaps[seat][m], K) : K;
 	for (i = 0; i < PRED_SNAP_RING; i++)
 	{
 		predsnap_t *s = &predsnaps[seat][i];
 		if (s->used)
 			continue;
-		if (realtime - s->time > PRED_SNAP_LIFE || (int)(s->seq - upto) <= 0)
+		if (realtime - s->seen <= PRED_SNAP_LIFE && (r < 0 || (int)(s->seq - predsnaps[seat][r].seq) > 0))
+			r = i;
+		if (realtime - s->seen > PRED_SNAP_LIFE || (int)(s->seq - upto) <= 0)
 			s->used = true;
 		else if (n < 0 || (int)(s->seq - predsnaps[seat][n].seq) > 0)
 			n = i;
 	}
-	if (n >= 0)
-		VectorCopy(predsnaps[seat][n].target, ang);
+	if (n >= 0 || (m >= 0 && r == m))
+	{	//n is the newest live snap too: the view is its target plus the mouse since
+		VectorCopy(cl.playerview[seat].viewangles, ang);
+		verdict = n >= 0 ? "abs-keep-newer" : "abs-match";
+	}
+	else if (m >= 0)
+	{	//the server ran past a newer snap without making it: only that one is undone
+		if (predsnaps[seat][r].rigid)
+			PredAngCompose(predsnaps[seat][r].target, predsrv[seat].target, cl.playerview[seat].viewangles, ang);
+		else for (i = 0; i < 3; i++)
+			ang[i] = cl.playerview[seat].viewangles[i] + PredAngNorm(predsrv[seat].target[i] - predsnaps[seat][r].target[i]);
+		verdict = "abs-match-undo-newer";
+	}
 	predsrv[seat].basis = K;
 	predsrv[seat].time = realtime;
 	predsrv[seat].valid = true;
 	pred_trace_until[seat] = realtime + 1;
 	PA_Log("predangle: %.4f absolute %.3f basis %i %s seq %i -> %.3f", realtime, predsrv[seat].target[YAW], K,
-		n >= 0 ? "abs-keep-newer" : m >= 0 ? "abs-match" : "abs-server", n >= 0 ? (int)predsnaps[seat][n].seq : m >= 0 ? (int)predsnaps[seat][m].seq : -1, ang[YAW]);
+		verdict, n >= 0 ? (int)predsnaps[seat][n].seq : m >= 0 ? (int)predsnaps[seat][m].seq : -1, ang[YAW]);
 	return m < 0 && n < 0;
 }
 

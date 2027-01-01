@@ -1,5 +1,21 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3074 — A load right after a fail no longer turns the view back at high ping (pr_csqc.c, cl_parse.c)
+
+**Problem.** A 300 ms player: loads are almost never smooth. The server sends a relative angle for a load, but an absolute one when it forces a second angle within one round trip: a load right after the fail teleport, or right after another load. The client then set the view to that angle, so everything turned since the load was taken back a round trip later. Two causes:
+- `CSQC_PredictAngleAbsolute` recognised the predicted load and still set the view to its target.
+- A second turn to the same target moved the first one's record to the new command (skip-self). The first answer then matched nothing, every record was dropped, and the second answer looked unpredicted.
+
+**Change.**
+- An absolute angle that confirms a predicted snap leaves the view alone, as `CSQC_PredictAngleCorrect` does for a relative one. If the server ran past a newer snap without making it, only that one is undone. An angle the client did not predict is set as before.
+- A record keeps its first and its last command, and stays until the last one is answered.
+- Such an answer no longer holds the picture on the old angle until the next packet (`fixangles`).
+
+**Verified (2 Jan).** Dedicated server and client, surf_kitsune, turning at 90 deg/s, 300 ms. Before: the view turned back 15 to 41 degrees after every load pressed within a round trip of a fail or a load. After: none of 104 loads (300 ms, 300 ms with 16 ms jitter and 2% loss, 5 ms). The real functions against a model of `SV_SendFixAngle`, 20,000 random games a scenario: predicted turns in quick succession ended wrong in 61% before, in at most 3% now and then by at most 1.1 degrees (PRED_SNAP_TOL).
+- Windows: the client cross-builds with mingw. The angle functions alone, built with mingw and run under Wine, give the same model numbers as on Linux. The Windows client itself was not started.
+- hidcheck: real input journals of 12 quick reloads each, old and new client at 300 ms: no faults in either; frames without a recorded cause went from 35 to 23, the 12 thrown-back views. In a synthetic case frames that read OK read as not judged now; never as a fault.
+- Not verified: the client on real Windows, a real 300 ms player, journals of a fall and then a load.
+
 ## Patch 3071 — surf_bossfight's bed, its trains, and the map logic behind them (server QC only: sv_entities.qc, sv_timer.qc, sv_player.qc; tools/test_source_io_order.py)
 
 **Problem.** On surf_bossfight the bed did nothing and the two trains stood still. An audit of the map's 72 outputs found three causes.

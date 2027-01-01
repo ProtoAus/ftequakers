@@ -9110,9 +9110,12 @@ void CLQW_ParseServerMessage (void)
 				ac_consumed = CSQC_Parse_SetAngles(destsplit, ang, fixtype==1);
 				if (!ac_consumed)
 				{
-					inf->packet_entities.fixangles[destsplit] = true;
 					VectorCopy (ang, cl.playerview[destsplit].viewangles);
-					VectorCopy (ang, inf->packet_entities.fixedangles[destsplit]);
+					if (fixtype == 1 || ac_direct)	//a predicted turn is on screen already: holding the picture until the next packet is a hitch
+					{
+						inf->packet_entities.fixangles[destsplit] = true;
+						VectorCopy (ang, inf->packet_entities.fixedangles[destsplit]);
+					}
 				}
 				VectorCopy (cl.playerview[destsplit].viewangles, cl.playerview[destsplit].intermissionangles);
 				CL_AngleHistoryFollow(destsplit, angbefore);	//FTESurf Patch 396
