@@ -14,6 +14,24 @@
 - `cfg/test/p3072-keys.cfg` gives what it gave before. Both programs compile without a warning and pass `tools/qcframes.py`.
 - Not verified: a person's mouse, a real controller, Windows, X11.
 
+## Patch 3076 — A simpler HUD editor (client QC only: cl_hudedit.qc; default.cfg comment, docs, tests)
+
+**Problem.** Lex: `hud_edit` is "too complicated" and "overwhelming". It had 21 rows, up to 20 settings in one, and an outline for every part of the HUD, switched on or not.
+
+**Change.**
+- 14 rows. Segments has its size; the strafe bar size, width, height, sensitivity and curve; Boarding size and volume. Run lines, Line labels and Ghost are one row, Demo lines: how much of a line shows (also the watched demo's, `hud_lines_demo` is set to -1 once), run labels, ghost; its box is all lines at once. The Surf Adviser's rows left Comparison. Save & load is gone.
+- Timer, chat and run graph have no row but a switch in Display Info, as has the Surf Adviser, so each can still be turned off. Display Info keeps map info, key hints and crosshair of its 20.
+- No outline for what is off, nor for a menu that is not open. The save, video and vote menus never are while the editor is, so they cannot be moved any more.
+- A right click on an element or its name puts back its place, size and settings, those without a row too (`HE_Retired`); shown stays shown. The `reset` chips are gone. `reset all` still covers everything.
+- A setting whose row is gone keeps its value and works from the console.
+
+**Verified (2 Jan, Linux).**
+- The 0.2.26 game with this client code, every changed control clicked through the game's own input chain and each setting read back: Demo lines' box off and on, with and without labels; Show, labels, ghost, volume; the switches in Display Info; right clicks on the strafe bar, Segments and Demo lines; `hud_edit resetall` on five settings, three of them without a row. Pictures of six panes, and before and after.
+- A config with the old values (`hud_lines_demo` 8, `hud_ghost` 1, the adviser on) moves over, and the adviser can be turned off.
+- With Lex's own HUD settings on surf_medley bonus 4 and three ticked runs: the box hides all lines, labels off leaves them.
+- `test_ui_modern_unit.py` passes. Four older graders check rows that are gone (BACKLOG).
+- Not verified: a real mouse and a person's eye (clicks were sent through the game's own input chain), Windows.
+
 ## Patch 3074 — A load right after a fail no longer turns the view back at high ping (pr_csqc.c, cl_parse.c)
 
 **Problem.** A 300 ms player: loads are almost never smooth. The server sends a relative angle for a load, but an absolute one when it forces a second angle within one round trip: a load right after the fail teleport, or right after another load. The client then set the view to that angle, so everything turned since the load was taken back a round trip later. Two causes:
