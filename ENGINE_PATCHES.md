@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3069 — Individual stages on the TAS upload board (service only: tasupd, tasplaus, tasindex)
+
+**Problem.** A stage time could not be uploaded. Main and Stage 1 both start on segment zero, and the upload board and its mirror only knew whole courses.
+
+**Change.** File, rank and serve main-stage uploads separately by leg. Check the chosen start, required gates and next start or map finish. An unsampled native finish teleport needs review. Old uploads stay on their original boards. The stage-aware mirror must precede the web service; the installer keeps stage submissions closed during its rollback window. No engine, gamecode or recording-format change.
+
+**Verified.** Offline tests exercised stage and whole-course isolation, stored rows, review, replay copies, withdrawal and installer probes. A generated fifth-stage finish went through the web form on loopback, appeared only on that stage and played back; with review enabled it waited instead. Not a live deployment.
+
 ## Patch 3068 — Surf Analyser: a run shown part by part on the ramp (client QC only: cl_breakdown.qc, _cam, _draw, _card, cl_adviser.qc, cl_adviser_stats.qc, cl_describe.qc, cl_hudedit.qc, cl_main.qc, cl_raceghost.qc, cl_trail.qc; default.cfg)
 
 **Problem.** After a fail the game shows numbers that come and go. They do not say where the run was lost or where a good run was instead, and a beginner cannot use them.
