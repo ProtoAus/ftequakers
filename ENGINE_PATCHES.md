@@ -16,6 +16,27 @@
 - hidcheck: real input journals of 12 quick reloads each, old and new client at 300 ms: no faults in either; frames without a recorded cause went from 35 to 23, the 12 thrown-back views. In a synthetic case frames that read OK read as not judged now; never as a fault.
 - Not verified: the client on real Windows, a real 300 ms player, journals of a fall and then a load.
 
+## Patch 3072 — Key bindings as one list (client and menu QC only: sh_bindlist.qc new, cl_keycfg.qc, cl_describe.qc, cl_hudedit.qc, cl_pad.qc, m_setkeys.qc, m_setpad.qc, m_settings.qc, m_main.qc)
+
+**Problem.** `config_menu` spread 51 actions over three columns with two keys each and three small sliders between them; Settings listed the same actions as 51 tall rows. Neither showed a third key, and neither let a sensitivity be typed.
+
+**Change.** Both show the list of WOS-Next's Key bindings window, from one new file, `sh_bindlist.qc`.
+- A line per action: primary key, alternate 1, alternate 2, under eight headings. One scroll up from the first line brings sliders for `sensitivity` and `cl_yawspeed`; a click on the number edits it, also past the slider's end.
+- `config_menu` works on a draft: Apply writes it, Cancel and Esc drop it, and its own key does not close it over unsaved changes. Settings applies each change at once.
+- A key that another action has is asked about first (in the search results it is taken and named, as before). A wheel step is refused for an action that has to be held. The last console key and Escape stay.
+- A bind has no column. Keys fill a line in default.cfg's order; `cl_keyslots` (saved) keeps the lines where the player has them another way.
+- Keys past the third are shown as a number after the action and stay bound. Controller buttons are Settings > Controller's; one pressed in the list is added there.
+- The drawn keyboard (P1392) is behind a button; `config_menu` always opens on the list, so `cl_keycfg_tab` is gone. `cl_yawspeed_ground` is in Settings > General only.
+- `hud_edit ui down <key> [character]` can type now.
+
+**Verified (2 Jan, Linux, Vulkan, 0.2.26's programs).**
+- A virtual keyboard and mouse through Wayland, in a map and in the title menu: a click and J binds Duck, the wheel brings the sliders and hides them, 1.75 and 2.4 typed into the number, both by Enter and by Tab, turn speed dragged, Ctrl+Enter applies, H (taken) asks, Esc drops a right-click clear. Read back from the binds, the settings and ftesurf.cfg.
+- Scripted: the draft against the real binds, a swap inside a line with its columns kept, a wheel step refused for Duck, restore defaults cancelled and confirmed, arrow keys, a bad number, the search results, the drawn keyboard and back, and a controller's D-pad from the list to the sliders, back and through the list. `cfg/test/p3072-keys.cfg` holds the main steps.
+- `p2440-settings.cfg` gives what the old programs give with the new ids. `p2672dlss.cfg` got the new ids and was not run.
+- Pictures at 1920x1080, 1280x720, 2560x1440 (map) and 800x600 (title menu).
+- Both programs compile without a warning and pass `tools/qcframes.py`.
+- Not verified: a person's mouse and keyboard, a real controller, Windows, X11.
+
 ## Patch 3071 — surf_bossfight's bed, its trains, and the map logic behind them (server QC only: sv_entities.qc, sv_timer.qc, sv_player.qc; tools/test_source_io_order.py)
 
 **Problem.** On surf_bossfight the bed did nothing and the two trains stood still. An audit of the map's 72 outputs found three causes.
