@@ -1,5 +1,27 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3080 — Saves in quick succession are instant at high ping (client QC only: cl_warpop.qc, cl_trailrequest.qc, cl_trail.qc)
+
+**Problem.** A save rides one command and is predicted (P1547), but only one could wait for its answer. At 300 ms:
+- A second save within the round trip waited in the queue: made up to a round trip late, where the body was by then. A load pressed behind it hung, then snapped.
+- A save under the load key's hold, or after a reset that lets go of a hold, went as a stringcmd for the same delay.
+- A second `!r` before the first was answered was sent unpredicted.
+
+**Change.**
+- Up to 8 older saves step back with their own ticket and line (`Trail_OpSavePark`) and the next one goes at once. Only when every condition of a predicted save holds, the rate bucket included, so no stringcmd can overtake one.
+- `WarpOp_Row` and `WarpOp_PredList` count every save on its way; each is a row at the end of the list (`WarpOp_SaveNth`). Nothing is predicted when one is past its second and still not acked, or when the list may be full.
+- A save under a hold carries the held row's speed, as `SV_SaveLocCreate` writes it. A run's server refuses one while the load is still opening (P1863) and nothing tells the client, so a step behind one stays unpredicted (`WarpOp_SaveSure`); a load behind one lands the same either way.
+- A reset that is ahead and lets go of the hold no longer blocks a save. `!r` again to the same place is predicted when only such resets are unanswered.
+- An answer lost on the way is told apart from a lost save by the list's count. A load's answer drops the lines the waiting saves were pressed on, as it did for one.
+
+**Verified (2 Jan, Linux, dedicated server and client).**
+- The same seeded random key presses before and after at 300 ms on surf_kitsune and bhop_futile, some with 40 ms jitter and 3% loss or 80 ms blackouts: 56 of 208 saves went the late way before, 1 of 208 after (behind a release lost in a blackout). Also 250 ms freezes, 150 ms and 5 ms.
+- 568 of 568 predicted loads and steps landed on a save the server had stored; no save was lost.
+- `tools/test_savelock_burst.py`: 1001 checks. No new compiler warning.
+- In the lobby logs of four days 17 of 958 saves went the late way, so this is rare in play; the complaint that began this is more likely P3074's.
+- Not verified: Windows; a real player at 300 ms. `tools/test_warpop_reset_order.py` does not compile on main (26 errors, older than this).
+- Left: three or more lost packets in a row still lose a load or a release; a save made while going down into a crouch loads at standing view height (17 units, any ping).
+
 ## Patch 3079 — The HUD's defaults are the owner's layout of 2 January (client QC, default.cfg and defaultuser.cfg)
 
 **Problem.** The shipped HUD was the owner's layout of October. They have changed theirs since and want everyone to have it.
