@@ -1,5 +1,41 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3085 — A noclip speed notch is not forgotten before its echo (client QC only: cl_main.qc)
+
+**Problem.** A wheel notch rides a command, and the client flies at the new speed until the server's echo of `pm_noclipspeed` agrees. It gave up 1 s after the command's ack. The echo is reliable, one message a round trip, and at 330 ms with other messages queued it can come over 2 s late: until then the client flew at the old speed and was corrected on every command (5 u each, 71 u drawn, surf_funhouse_v1, 1 Jan). Also: when one notch's echo came in on the frame the next was pressed, the list was cleared with the new one in it.
+
+**Change.** After that second `Noclip_OpsCheck` keeps the speed for up to 8 s while the server's moves are the ones predicted with it (`Noclip_AckCheck`); 8 in a row that are not, and it is dropped as before: a notch was lost or refused. A notch still waiting for its command stays in the list.
+
+**Verified (2 Jan, Linux, 330 ms, 600 server messages queued before the notch).** Old: an error on every command from 1 s after the ack until the echo, 5 s later. New: 0.00 over the same commands. A debug client that believed in a notch the server never got dropped it after 1.0 s, as before. The cleared notch was seen once in 48 notches about one round trip apart with a debug build of the old code.
+
+## Patch 3084 — A reset right after a start mark, and a reset into a start that asks for a name (QC: cl_warpop.qc, cl_triggers.qc, sv_entities.qc)
+
+**Problem.** `startpos` and a reset within about a round trip: the client still had the old destination and drew the body there first (128 u on surf_andromeda, 270 ms). And after any reset the client did not know the player's map name, so it left a teleport with a name filter at the start to the server (2692 u on surf_ace's bonus start, which sends on whoever is not named for its side).
+
+**Change.** `WarpOp_MarkPending`: a reset is sent without a prediction until the published destination has changed, two round trips at most. A reset that restarts no stage (the leg's first segment) leaves the player with the name `SV_MapStateReset` gives: serverinfo `fs_resetname` is "=" and that name, where all the spawn points in use agree and no door can change it; else, or once a reset gives another name, it stays unknown as before. Contexts are cleared by such a reset, so they are known too.
+
+**Verified (2 Jan, Linux, 300 ms).** surf_andromeda, a mark and a reset 0.02 to 0.8 s later, eight times, and a clear: the old client was on the wrong spot in 3, the new one in none (one waits for the server by design). surf_ace, three resets from the right side: old 2691 to 2694 u each, new 0. New client on an old lobby: as before.
+
+## Patch 3083 — Blocks that send you back are predicted (QC: cl_bhop.qc new, cl_triggers.qc, sv_main.qc)
+
+**Problem.** `func_bhop`'s time limit and landing limit (51 maps, 7,015 blocks), and the ported bhop maps whose blocks give a context with `AddContext` that a filtered teleport reads, ran on the lobby only: the player stood on the block, or hopped on, and was put back a round trip later (188 to 615 u; reports from bhop_3d, kz_bhop_avantura and bhop_orgrimmar).
+
+**Change.** `cl_bhop.qc` runs `SV_BhopFrame`/`SV_BhopTeleport`'s rules after each predicted command, kept per command like the trigger mirror's rows and started again from the acked one. Serverinfo `fs_bhop` is the lobby's default limit, and without it nothing is predicted. `cl_triggers.qc` follows the contexts of maps where every row that writes one is an undelayed, unlimited `!activator` row on a touch trigger; a filter on such a key is then judged here.
+
+**Verified (2 Jan, Linux, 300 ms).** bhop_3d 615 u a send-back before, 0 now, also with jump held, and with saves, loads and resets in between; kz_bhop_avantura 188 u (time) and 230 u (two landings) to 0; bhop_orgrimmar 401 u to 0. Noclip on and off over a block: no false send-back. bhop_sqee (1,044 context rows) and bhop_monster_jam (479 blocks) load and play. Old and new client and lobby mixed: as before.
+- An independent review found a count kept over a load onto a block, and noclip not ending the stay: both closed, the first by reading only.
+- Left: the lobby judges once a packet, so after a lost packet the client can be a command or two early, and a landing and jump inside one such packet counts only here. A func_brush level with a block is not seen as the other ground.
+
+## Patch 3082 — Boosters that switch themselves off are per player and predicted (QC: cl_triggers.qc, sv_entities.qc, sv_main.qc)
+
+**Problem.** A `trigger_multiple` that gives `basevelocity` and disables itself for a moment (193 on 66 maps) was switched for everyone: a second player right behind the first got no boost. The client could not predict the switch either and was corrected at each boost (surf_interference 16.6 u, surf_dune 19.7, surf_anubis 7.6, surf_anoobis 36).
+
+**Change.** `SV_PpMultis` marks them and their switch is kept per player, as P1744's push boosters. Serverinfo `fs_ppmulti` tells the client, which runs the map's own Disable/Enable rows on it.
+
+One that is spent after a single touch (`wait` -1) stays the lobby's.
+
+**Verified (2 Jan, Linux, 300 ms).** Five maps: 0 at every boost. Two players on surf_interference's booster: 16 of 23 passes missed before, none now. Old and new client and lobby mixed: as before.
+
 ## Patch 3081 — A load, step, reset or release lost in a dropout is sent again (client QC only: cl_warpop.qc)
 
 **Problem.** An op rides one command, and three packets carry it. With all three lost the server repeats the command before it and the op never happens. The body went back to where the server had it, or stayed held until `sl_holdoff` 0.3 s later. Where the hold's own stat was lost too, that net was disarmed and the player hung until the next load (in 0.2.24 to 0.2.27). A lost step left the list one save off.
