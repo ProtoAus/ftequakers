@@ -1,5 +1,18 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3089 — Teleports as in Momentum: exactly on the exit, and a fall without direction keys (pr_csqc.c, pmove.h, pr_common.h, sv_tas_rewind.inc; QC: sv_entities.qc, sv_main.qc, sv_timer.qc, cl_triggers.qc, cl_warpop.qc)
+
+**Problem.** Two things a teleport does were not as in Momentum's recordings. We put the player one unit above the exit; none of 190 such exits in the recordings is lifted. And after a teleport that keeps only the fall speed (VelocityMode 2, most falls back to a stage) Momentum takes no forward, back, left or right until the player stands on the ground.
+
+**Change.** The rules are QC's, on Source maps with movement 31 only (serverinfo `fs_exit`). The engine gives the client's replay what it needs to agree:
+- `predinput_limit` and `PMPI_LIMIT` (128): CSQC_PredictInput can set the keys a piece of a command may not use (`pmove.momlimit`, 0 to 511), preloaded with the server's latest. `predinput_version` is 3089. An old client QC never sets the flag; an old engine never offers the version.
+- A TAS rewind stores and puts back `run_drop`, the fall itself. The limit it causes was stored already.
+
+The keys held back are the recording's own limit word, as for a map's limit triggers, so a recording needs nothing new and the checker of patch-3088 reads it.
+
+**Verified (2 Jan, Linux).** surf_ace with a private course through such a teleport: 4 finished runs each with the new and the old build, every one `pm_verify` PASS in the new and the old checker; the exit is at 896 and not 897. Client against server at 300 ms, 22 teleports on surf_medley, surf_ace and surf_andromeda with keys held: 25 corrections, before 26, no errors. 22 of them are the test's own placing of the player, the rest (3, before 4) come in the first moment after joining; none at a teleport. A 0.2.29 client on the new server: 21 corrections on the first two maps, 22 with both old. `test_tas_step.py` and `test_tas_controller.py` pass.
+- Not verified: Windows by hand, a real player at a high ping.
+
 ## Patch 3088 — Surf goes by the whole view angle (usercmd_t, clc_move, recordings; QC: sv_timer.qc, sv_main.qc, sv_tas*.qc)
 
 **Problem.** A command carries the yaw in 65536 steps of 0.0055 degrees. Momentum's moves go by the mouse's own float. In the air each tick's push is then off by up to 0.05 u/s in direction, and it adds up: after three seconds without correction half the runs were more than a quarter of a unit away.
@@ -26,7 +39,7 @@
 - Three seconds without correction, 2,477 windows: within 0.1 unit 12.9% to 91.2%.
 - More than 1 u/s apart: 31 is nearer on 225 ticks, 26 on 7 (a contact one tick early or late). Another 5,668 are the same in both; most come from what maps do to a player, not from the movement.
 - Movements 25 to 30 against the untouched engine: 24 maps, 413 outputs, 564 MB, no byte differs. `pm_selftest` and `pm_dettest` have results for 31. ahop_coast's row in `pm_mover_results.h` is recorded again for all numbers: every build since patch-3041 gives these values with today's game models.
-- Left for later (P3089): teleports that keep only the fall speed hold the keys back in Momentum until you land.
+- Teleports that keep only the fall speed hold the keys back in Momentum until you land: Patch 3089.
 
 ## Patch 3086: your tossed ball stays in view wherever you look (client QC)
 

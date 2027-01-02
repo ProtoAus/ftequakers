@@ -18,7 +18,7 @@ typedef struct
 	vec3_t origin, oldorigin, velocity, angles, viewangles, mins, maxs, viewofs, gravitydir, basevelocity;
 	float teleporttime, gravity, entgravity, waterlevel, watertype;
 	sv_bankgravity_source_t gravitybank_property, gravitybank_cached;
-	float forceduck, momlimit, momcool, momslide;
+	float forceduck, momlimit, momcool, momslide, drop;
 	int flags, pmflags;
 	sv_tas_input_t input; // immutable availability; not a historical live-counter key
 	sv_tas_input_t planinput;
@@ -225,6 +225,7 @@ float SV_TASRewind(edict_t *e, unsigned int slot, unsigned int token, unsigned i
 		TAS_CAPTURE_FIELD("run_momlimit", momlimit);
 		TAS_CAPTURE_FIELD("run_momcool", momcool);
 		TAS_CAPTURE_FIELD("run_momslide", momslide);
+		TAS_CAPTURE_FIELD("run_drop", drop);	/* P3089: falling from a teleport, no direction keys */
 #undef TAS_CAPTURE_FIELD
 		return s->token;
 	}
@@ -293,6 +294,7 @@ float SV_TASRewind(edict_t *e, unsigned int slot, unsigned int token, unsigned i
 	TAS_RESTORE_FIELD("run_momlimit", momlimit);
 	TAS_RESTORE_FIELD("run_momcool", momcool);
 	TAS_RESTORE_FIELD("run_momslide", momslide);
+	TAS_RESTORE_FIELD("run_drop", drop);
 #undef TAS_RESTORE_FIELD
 	// This restore owns its notification; keep historical body angles off the wire.
 	e->v->fixangle = FIXANGLE_NO;

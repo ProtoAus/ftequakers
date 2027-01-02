@@ -1335,6 +1335,7 @@ enum
 	globalfloat (predinput_held)              /*P754: nonzero lets the replay run through PM_NONE*/ \
 	globalfloat (predinput_entgravity)        /*P1211 GRAVITY: this piece's entity gravity, preloaded with the server's*/ \
 	globalfloat (predinput_carry)             /*P2973 CARRY: the unfinished tick before this piece, seconds, preloaded with the replay's*/ \
+	globalfloat (predinput_limit)             /*P3089 LIMIT: the PMLIM_* keys this piece may not use, preloaded with the server's latest*/ \
 	globalfloat (predinput_noclipspeed)       /*P2241: optional target multiplier on a smooth noclip command*/ \
 	globalfloat (predinput_version)           /*P1211: read-only; 1211+ when PMPI_GRAVITY is honoured*/ \
 	\

@@ -502,6 +502,8 @@ void PMPlayer_ThreadState(void *state);
 #define PMPI_GRAVITY      32
 /* P2973: pmove.msec_carry, applied by the same function; predinput_version >= 2973. */
 #define PMPI_CARRY        64
+/* P3089: pmove.momlimit, applied by the same function; predinput_version >= 3089. */
+#define PMPI_LIMIT       128
 
 typedef struct
 {
