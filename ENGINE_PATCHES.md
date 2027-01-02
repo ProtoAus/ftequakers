@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3086: your tossed ball stays in view wherever you look (client QC)
+
+**Problem.** Game report 27 (31 Dec): in Battle Surf, looking up, the ball you toss cannot be seen, so the hit cannot be timed. Its path turns with the yaw alone: 20 units ahead, at most 16 over the eye. Looking straight up it was on the screen 0 % of the way from the hand to the bat; looking 30 degrees down it was over the screen as the swing has to start.
+
+**Change.** `cl_battle.qc` `Battle_TossSeen`: in first person your own toss is drawn turned about the eye by your pitch, where a level view has it. A whack or a drop starts there and eases onto its path (`btl_pwoff`, `btl_ldoff`, half every 0.05 s). Drawing only: the path, the hit (judged by the time between the clicks), the round replay, third person, spectators and everyone else's view stay as they were. Lobbies need nothing new.
+
+**Verified (2 Jan, Linux, surf_greatriver_xdre4m, 30 and 150 ms).** On screen from the hand to the bat, old to new: level 92 % and 92 %, 45 up 70 to 91 %, straight up 0 to 92 %, 30 down 33 to 91 %, straight down 1 to 90 %. Timed hits confirmed by the lobby at each angle, also jumping; missed tosses drop and are picked up as before. Both third-person cameras (`cl_surf_camera`, `chase_active`): the ball where it was. Lobby code builds to the same file. Left: spectators still see a thrower's ball on its real path.
+
 ## Patch 3085 — A noclip speed notch is not forgotten before its echo (client QC only: cl_main.qc)
 
 **Problem.** A wheel notch rides a command, and the client flies at the new speed until the server's echo of `pm_noclipspeed` agrees. It gave up 1 s after the command's ack. The echo is reliable, one message a round trip, and at 330 ms with other messages queued it can come over 2 s late: until then the client flew at the old speed and was corrected on every command (5 u each, 71 u drawn, surf_funhouse_v1, 1 Jan). Also: when one notch's echo came in on the frame the next was pressed, the list was cleared with the new one in it.
