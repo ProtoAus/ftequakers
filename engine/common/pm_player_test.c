@@ -25,7 +25,7 @@ void PMPlayer_Check (const char *what, float got, float want, float slack)
 /* The settings of a kind of play as the game's files have them, for pm_dettest as well: its recorded results go by them. */
 void PMPlayer_TestSettings (int number)
 {
-	const qboolean surf = number == PMSRC_NEWSURF;
+	const qboolean surf = number == PMSRC_NEWSURF || PMSRC_IS_EXACT(number);
 
 	movevars.ticrate			= surf ? 0.015f : 0.01f;
 	movevars.airaccelerate		= surf ? 150 : 1000;
@@ -636,7 +636,7 @@ static void PT_Observers (void)
 
 static void PT_Boxes (void)
 {
-	static const int numbers[] = {18, 23, 24, PMSRC_NEWBHOP, PMSRC_NEWSURF, PMSRC_NEWAHOP, PMSRC_NEWTRICK, PMSRC_NEWHL2, PMSRC_NEWREST};
+	static const int numbers[] = {18, 23, 24, PMSRC_NEWBHOP, PMSRC_NEWSURF, PMSRC_NEWAHOP, PMSRC_NEWTRICK, PMSRC_NEWHL2, PMSRC_NEWREST, PMSRC_EXACTSURF};
 	vec3_t up = {0, 0, 16};
 	physent_t *door, *sheet;
 	trace_t tr;
@@ -761,6 +761,7 @@ static double PT_AlongFace (const vec3_t n, const vec3_t v, float heading, float
 
 static void PT_StrafeHelp (void)
 {
+	mover_rules_t rules;
 	static const float speeds[3] = {150, 250, 400}, gains[3] = {9.7500f, 3.4728f, -12.1863f};
 	const vec3_t n = {0.8f, 0, 0.6f}, v = {0, 1000, 0};
 	const float turn = 328 * (2*M_PI/65536), keep = 1 - 4*0.015f;
@@ -804,7 +805,8 @@ static void PT_StrafeHelp (void)
 	fall = movevars.gravity * movevars.ticrate;
 	most = movevars.airaccelerate * 250 * movevars.ticrate;
 	VectorSet(hit, 30, 1000, -fall);
-	Mover_Deflect(hit, n, along);
+	memset(&rules, 0, sizeof(rules));
+	Mover_Deflect(hit, n, along, &rules);
 	PMPlayer_Check("strafe help: the sum for a ramp", sqrt(PT_AlongFace(n, v, 0, most, fall)), VectorLength(along), 0.001f);
 	for (i = 0; i < 36000; i++)
 		best = max(best, PT_AlongFace(n, v, i * (2*M_PI/36000), most, fall));

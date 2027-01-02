@@ -2696,7 +2696,7 @@ void SV_WritePlayerToClient(sizebuf_t *msg, clstate_t *ent)
 			else
 				cmd.impulse = 0;
 
-			MSGQW_WriteDeltaUsercmd (msg, &nullcmd, &cmd);
+			MSGQW_WriteDeltaUsercmd (msg, &nullcmd, &cmd, false);
 		}
 
 		if (ent->velocity)

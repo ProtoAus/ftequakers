@@ -1962,6 +1962,15 @@ void PM_SpectatorMove (void)
 	VectorMA (pmove.origin, frametime, pmove.velocity, pmove.origin);
 }
 
+float PM_CommandYaw (const usercmd_t *cmd)
+{
+	const float fine = cmd->fineyaw;
+	if (movevars.physicsmode == PHYSMODE_SOURCE && PMSRC_IS_EXACT(movevars.sourceversion) &&
+		fine > -720 && fine < 720 && ANGLE2CODE(fine) == cmd->angles[1])
+		return fine;
+	return SHORT2ANGLE(cmd->angles[1]);
+}
+
 /*
 =============
 PM_PlayerMove
@@ -1994,7 +2003,7 @@ void PM_PlayerMove (float gamespeed)
 
 	// take angles directly from command
 	pmove.angles[0] = SHORT2ANGLE(pmove.cmd.angles[0]);
-	pmove.angles[1] = SHORT2ANGLE(pmove.cmd.angles[1]);
+	pmove.angles[1] = PM_CommandYaw(&pmove.cmd);
 	pmove.angles[2] = SHORT2ANGLE(pmove.cmd.angles[2]);
 
 	//FTESurf: Counter-Strike: Source movement lives in its own module and

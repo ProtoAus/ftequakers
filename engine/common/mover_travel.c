@@ -262,7 +262,7 @@ static void Travel_AddFace (travel_spot_t *spot, const vec3_t normal)
 }
 
 /* Between two faces only the way along their common line is open. */
-static void Travel_AlongLine (const travel_spot_t *spot, vec3_t out)
+static void Travel_AlongLine (const travel_spot_t *spot, vec3_t out, const mover_rules_t *r)
 {
 	const float	*a = spot->face[0];
 	const float	*b = spot->face[1];
@@ -277,7 +277,7 @@ static void Travel_AlongLine (const travel_spot_t *spot, vec3_t out)
 	if (length < TRAVEL_PARALLEL)
 	{
 		/* Parallel faces get here by rounding only. What is open along one of them is open along the other. */
-		Mover_Deflect (spot->arrival, a, out);
+		Mover_Deflect (spot->arrival, a, out, r);
 		return;
 	}
 	for (i = 0; i < 3; i++)
@@ -293,14 +293,14 @@ static void Travel_AlongLine (const travel_spot_t *spot, vec3_t out)
 
 /* The speed after the newest contact, made from the arrival speed of the spot. start is the speed at the start of the call, or
  * right behind the last door. Returns 0 if the move is over; out is 0 0 0 then. */
-static int Travel_NewSpeed (travel_spot_t *spot, int where, const vec3_t start, vec3_t out)
+static int Travel_NewSpeed (travel_spot_t *spot, int where, const vec3_t start, vec3_t out, const mover_rules_t *r)
 {
 	float	along;
 	int		i, j;
 
 	for (i = 0; i < spot->count; i++)
 	{
-		Mover_Deflect (spot->arrival, spot->face[i], out);
+		Mover_Deflect (spot->arrival, spot->face[i], out, r);
 		for (j = 0; j < spot->count; j++)
 		{
 			if (j != i && Travel_LeadsInto (out, spot->face[j]))
@@ -317,7 +317,7 @@ static int Travel_NewSpeed (travel_spot_t *spot, int where, const vec3_t start, 
 	{
 		if (spot->count == 2)
 		{
-			Travel_AlongLine (spot, out);
+			Travel_AlongLine (spot, out, r);
 		}
 		else
 		{
@@ -382,7 +382,7 @@ static int Travel_KeepForLanding (const vec3_t velocity, const mover_hit_t *hit,
 	{
 		return 0;
 	}
-	Mover_Deflect (velocity, hit->normal, turned);
+	Mover_Deflect (velocity, hit->normal, turned, r);
 	if (r->landing == MOVER_LANDING_AHOP && turned[2] > r->leave_speed)
 	{
 		/* In this kind of play a slope that throws the player up fast is meant to do so, like any other face. */
@@ -535,11 +535,24 @@ static int Travel_Shift (mover_body_t *b, const travel_spot_t *spot, const vec3_
  * Mover_Deflect and Mover_Travel
  * ------------------------------------------------------------------------------------------------------------ */
 
-void Mover_Deflect (const vec3_t in, const vec3_t normal, vec3_t out)
+void Mover_Deflect (const vec3_t in, const vec3_t normal, vec3_t out, const mover_rules_t *r)
 {
 	float	part;
 	int		i;
 
+	if (r->exact)
+	{
+		/* Round each product before subtraction. If rounding left a
+		 * component into the plane, remove it before the next sweep. */
+		part = in[0]*normal[0] + in[1]*normal[1] + in[2]*normal[2];
+		for (i = 0; i < 3; i++)
+			out[i] = in[i] - normal[i] * part;
+		part = out[0]*normal[0] + out[1]*normal[1] + out[2]*normal[2];
+		if (part < 0)
+			for (i = 0; i < 3; i++)
+				out[i] -= normal[i] * part;
+		return;
+	}
 	part = Travel_Dot (in, normal);
 	for (i = 0; i < 3; i++)
 	{
@@ -667,7 +680,7 @@ int Mover_Travel (mover_body_t *b, float seconds, int where, const mover_input_t
 			break;
 		}
 		Travel_AddFace (&spot, hit.normal);
-		goes_on = Travel_NewSpeed (&spot, where, start, b->velocity);
+		goes_on = Travel_NewSpeed (&spot, where, start, b->velocity, r);
 		Travel_NoteContact (rep, &hit, before, b->velocity, shifts);
 		if (!goes_on)
 		{

@@ -1,5 +1,33 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3088 — Surf goes by the whole view angle (usercmd_t, clc_move, recordings; QC: sv_timer.qc, sv_main.qc, sv_tas*.qc)
+
+**Problem.** A command carries the yaw in 65536 steps of 0.0055 degrees. Momentum's moves go by the mouse's own float. In the air each tick's push is then off by up to 0.05 u/s in direction, and it adds up: after three seconds without correction half the runs were more than a quarter of a unit away.
+
+**Change.** `usercmd_t.fineyaw`, the yaw in degrees as a float. It counts only if it cuts to the command's own 16-bit yaw and the movement is 31 (`PM_CommandYaw`), so a client cannot send two different views, and everything that reads the step still works. `clc_move`'s loss byte says with its top bit that each yaw is followed by the float; a client sends it only to a server with movement 31.
+- Recordings with `pmsrcver=31` end each `in` and `fzin` row with the yaw the move went by, as `%.9g`, which gives the same float back. `pm_verify`, `pm_recsim`, `pm_stepsim`, `pm_moverbox` and the save states carry it. tools/reccheck.py refuses a value that does not belong to the row's step, a missing column, and the column on any other movement.
+- TAS: a project's angles are whole steps, so a TAS run goes by them (`SV_TASWholeSteps`), on the client too (STAT_FS_TIMERFLAGS).
+
+**Verified (2 Jan, Linux).** Client and server with a real ride on surf_beginner: 169 commands, `pm_verify` PASS, every packet exact. The yaw replaced by its step, the column removed, one value changed in its last bits: each is refused. At 0, 60 and 80 ms, with and without 4% loss, a drawing client shows the one correction of the jump to the start, as with movement 26; a server that ignores the float on purpose gives 336, so the meter works.
+- Not verified: Windows by hand, a real player at a high ping.
+
+## Patch 3087 — Surf as Momentum's recordings have it: movement 31 (mover*.c, com_bih*, box_sweep.h, pm_mover.c, pmove.h, sv_phys.c)
+
+**Problem.** Lex wants Surf as close to Momentum as it can be. Movement 26 had the right rules, but only 17% of the ticks of Momentum's own recordings came out the same to 0.01 u/s: the rest was off by rounding, by where a ramp's edge is hit, and by the floor under a lip that is about to be cleared.
+
+**Change.** Movement 31 (`PMSRC_EXACTSURF`) for every Surf map. 26 stays for its recordings. What differs:
+- the whole yaw (Patch 3088);
+- the view's two axes are made level and length 1 before the keys are mixed, and nothing of a speed into a face is left over from rounding (`mover_rules_t.exact`);
+- the edges and corners of ramps and props are swept without the old margins (`BIH_SweepExact`);
+- a flat lip that the next tick clears is not a floor (`check_lip`, tried as 1026 in Patch 3075).
+
+**Verified (2 Jan).** 618 recorded Momentum runs, 117 maps, 2.65 million ticks, measurements only, nobody's source read.
+- Ticks the same to 0.01 u/s: 16.8% with 26, 99.6% with 31; median error 0.06 to 0.00007 u/s. In the air 99.7%, riding 99.3%, landing on a ramp 99.5%, leaving one 99.6%. Of 128 runs not looked at before the end: 99.9%.
+- Three seconds without correction, 2,477 windows: within 0.1 unit 12.9% to 91.2%.
+- More than 1 u/s apart: 31 is nearer on 225 ticks, 26 on 7 (a contact one tick early or late). Another 5,668 are the same in both; most come from what maps do to a player, not from the movement.
+- Movements 25 to 30 against the untouched engine: 24 maps, 413 outputs, 564 MB, no byte differs. `pm_selftest` and `pm_dettest` have results for 31. ahop_coast's row in `pm_mover_results.h` is recorded again for all numbers: every build since patch-3041 gives these values with today's game models.
+- Left for later (P3089): teleports that keep only the fall speed hold the keys back in Momentum until you land.
+
 ## Patch 3086: your tossed ball stays in view wherever you look (client QC)
 
 **Problem.** Game report 27 (31 Dec): in Battle Surf, looking up, the ball you toss cannot be seen, so the hit cannot be timed. Its path turns with the yaw alone: 20 units ahead, at most 16 over the eye. Looking straight up it was on the screen 0 % of the way from the hand to the bat; looking 30 degrees down it was over the screen as the swing has to start.

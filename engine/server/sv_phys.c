@@ -3133,7 +3133,7 @@ static int SV_NewMoverFor(void)
 	if (sv_profilekind != PMPROFILE_NONE)
 		return PM_ProfileHL2(sv_profilekind) ? PMSRC_NEWHL2 : 0;
 	if (sv_surf24)
-		return PMSRC_NEWSURF;
+		return PMSRC_EXACTSURF;	//Patch 3087, before it PMSRC_NEWSURF
 	if ((!strcmp(pms_appliedmode, "bhop") || !strcmp(pms_appliedmode, "bhop-hl1")) && SV_OrdinaryMap())
 		return PMSRC_NEWBHOP;
 	if (!strcmp(pms_appliedmode, "ahop"))	//Patch 3045

@@ -9778,6 +9778,12 @@ static void SV_RunCmdPart (usercmd_t *ucmd, qboolean recurse, int kind, float to
 #endif
 	}
 
+	if (ucmd->fineyaw && SV_TASWholeSteps(sv_player))
+	{	//Patch 3088
+		tas_cmd = *ucmd;
+		tas_cmd.fineyaw = 0;
+		ucmd = &tas_cmd;
+	}
 	tas_action = SV_TASCommandPlan(ucmd, kind, tas);
 	if (tas_action == SV_TAS_BLOCK)
 	{
@@ -10492,7 +10498,7 @@ if (sv_player->v->health > 0 && before && !after )
 	{
 		vec3_t delta;
 		delta[0] = pmove.angles[0] - SHORT2ANGLE(pmove.cmd.angles[0]);
-		delta[1] = pmove.angles[1] - SHORT2ANGLE(pmove.cmd.angles[1]);
+		delta[1] = pmove.angles[1] - PM_CommandYaw(&pmove.cmd);	//Patch 3087
 		delta[2] = pmove.angles[2] - SHORT2ANGLE(pmove.cmd.angles[2]);
 		if (delta[0] || delta[1] || delta[2])
 		{
@@ -11365,6 +11371,7 @@ static void SV_ExecuteClientMessageBody (client_t *cl)
 	int		checksumIndex;
 	qbyte	checksum, calculatedChecksum;
 	int		seq_hash;
+	qboolean fineyaws = false;	//Patch 3088
 
 	if (!cl->frameunion.frames)
 	{
@@ -11499,6 +11506,8 @@ static void SV_ExecuteClientMessageBody (client_t *cl)
 
 				//only the first player has packetloss calculated.
 				split->lossage = MSG_ReadByte();
+				fineyaws = !!(split->lossage & CLC_MOVE_FINEYAW);	//Patch 3088
+				split->lossage &= ~CLC_MOVE_FINEYAW;
 			}
 			else
 			{
@@ -11506,7 +11515,7 @@ static void SV_ExecuteClientMessageBody (client_t *cl)
 				if (split)
 					split->lossage = cl->lossage;
 			}
-			MSGQW_ReadDeltaUsercmd (&nullcmd, &oldest, PROTOCOL_VERSION_QW);
+			MSGQW_ReadDeltaUsercmd (&nullcmd, &oldest, PROTOCOL_VERSION_QW, fineyaws);
 			if (cl->state < cs_connected || !cl->frameunion.frames)
 				return;
 			frame = &cl->frameunion.frames[frameidx];	//the frames may have been replaced since the start of the message.
@@ -11519,8 +11528,8 @@ static void SV_ExecuteClientMessageBody (client_t *cl)
 				VectorCopy(split->lastcmd.cursor_impact, oldest.cursor_impact);
 				oldest.cursor_entitynumber = split->lastcmd.cursor_entitynumber;
 			}
-			MSGQW_ReadDeltaUsercmd (&oldest, &oldcmd, PROTOCOL_VERSION_QW);
-			MSGQW_ReadDeltaUsercmd (&oldcmd, &newcmd, PROTOCOL_VERSION_QW);
+			MSGQW_ReadDeltaUsercmd (&oldest, &oldcmd, PROTOCOL_VERSION_QW, fineyaws);
+			MSGQW_ReadDeltaUsercmd (&oldcmd, &newcmd, PROTOCOL_VERSION_QW, fineyaws);
 			if (msg_badread)
 				break;	//they're incomplete, so don't save or run any of them.
 			oldest.sequence = cl->netchan.incoming_sequence-2;

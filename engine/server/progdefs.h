@@ -148,6 +148,7 @@ typedef struct nqglobalvars_s
 	pvec_t *input_cmd_msec;
 	pvec_t *input_cmd_piece_msec;
 	pvec_t *input_cmd_offset_msec;
+	pvec_t *input_fineyaw;	// FTESurf Patch 3087: see pr_common.h
 } globalptrs_t;
 
 #define P_VEC(v) (pr_global_struct->v)

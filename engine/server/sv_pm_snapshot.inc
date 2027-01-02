@@ -151,13 +151,14 @@ qboolean SV_PMSnapshotHorizon(int mt, float carry, int next, float nextcarry, fl
  *duration=dt; return true;
 }
 
+/* Patch 3087: a recording of PMSRC_EXACTSURF has a twelfth value, the yaw before it was cut to the eighth's steps. */
 qboolean SV_PMSnapshotInput(const char *args, float rate)
 {
  const char *p=args;
  char *end;
- double value[11];
- int i;
- for(i=0;i<11;++i) {
+ double value[12];
+ int i, count=11;
+ for(i=0;i<count;++i) {
   if(!*p || *p==' ' || *p=='\t' || *p=='\r' || *p=='\n') return false;
   value[i]=strtod(p,&end);
   if(end==p || !(value[i]>=-FLT_MAX && value[i]<=FLT_MAX)) return false;
@@ -168,7 +169,8 @@ qboolean SV_PMSnapshotInput(const char *args, float rate)
    if(end-p>1 && *p=='0') return false;
    for(q=p;q<end;++q) if(*q<'0' || *q>'9') return false;
   }
-  if(i<10) { if(*end!=' ') return false; p=end+1; }
+  if(i==10 && *end==' ') count=12;
+  if(i<count-1) { if(*end!=' ') return false; p=end+1; }
   else if(*end) return false;
  }
  if(!SV_PMSnapshotInteger(value[0],0,2147483647) || !SV_PMSnapshotInteger(value[1],0,2147483647) ||
@@ -184,6 +186,7 @@ qboolean SV_PMSnapshotInput(const char *args, float rate)
  /* Signed-short SHORT2ANGLE, then the writer's %.4f: -180..179.9945.
   * This is the decoded protocol domain, not a movement/detection threshold. */
  for(i=6;i<9;++i) if(value[i]<-180.0 || value[i]>179.9945) return false;
+ if(count==12 && !(value[11]>-720 && value[11]<720)) return false;
  return true;
 }
 
@@ -448,6 +451,10 @@ unsigned int SV_PMSnapshotTest(unsigned int *checks)
   PS_CHECK(!SV_PMSnapshotInput("1 15 0 450 0 0 -360 0 0 2 0",0.015f));
   PS_CHECK(!SV_PMSnapshotInput("1 15 0 450 0 0 -180.0001 0 0 2 0",0.015f));
   PS_CHECK(!SV_PMSnapshotInput("1 15 0 450 0 0 179.9946 0 0 2 0",0.015f));
+  PS_CHECK(SV_PMSnapshotInput("1 15 0 450 0 0 0 90 0 2 0 90.0012436",0.015f));
+  PS_CHECK(!SV_PMSnapshotInput("1 15 0 450 0 0 0 90 0 2 0 90.0012436 1",0.015f));
+  PS_CHECK(!SV_PMSnapshotInput("1 15 0 450 0 0 0 90 0 2 0 ",0.015f));
+  PS_CHECK(!SV_PMSnapshotInput("1 15 0 450 0 0 0 90 0 2 0 nan",0.015f));
  }
 #undef PS_CHECK
  if(checks) *checks=n;

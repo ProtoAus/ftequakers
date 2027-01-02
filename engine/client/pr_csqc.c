@@ -5279,6 +5279,8 @@ static void cs_set_input_state (usercmd_t *cmd)
 		csqcg.input_angles[1] = SHORT2ANGLE(cmd->angles[1]);
 		csqcg.input_angles[2] = SHORT2ANGLE(cmd->angles[2]);
 	}
+	if (csqcg.input_fineyaw)
+		*csqcg.input_fineyaw = cmd->fineyaw;	//FTESurf Patch 3087
 	if (csqcg.input_movevalues)
 	{
 		csqcg.input_movevalues[0] = cmd->forwardmove;
@@ -5384,6 +5386,8 @@ static void cs_get_input_state (usercmd_t *cmd)
 		cmd->angles[1] = ANGLE2SHORT(csqcg.input_angles[1]);
 		cmd->angles[2] = ANGLE2SHORT(csqcg.input_angles[2]);
 	}
+	if (csqcg.input_fineyaw)
+		cmd->fineyaw = *csqcg.input_fineyaw;	//FTESurf Patch 3087: game code that turns the player leaves it, and then it counts no more
 	if (csqcg.input_movevalues)
 	{
 		cmd->forwardmove = csqcg.input_movevalues[0];
@@ -5611,6 +5615,7 @@ static void QCBUILTIN PF_cs_runplayerphysics (pubprogfuncs_t *prinst, struct glo
 	pmove.cmd.angles[0] = ANGLE2SHORT(csqcg.input_angles[0]);
 	pmove.cmd.angles[1] = ANGLE2SHORT(csqcg.input_angles[1]);
 	pmove.cmd.angles[2] = ANGLE2SHORT(csqcg.input_angles[2]);
+	pmove.cmd.fineyaw = csqcg.input_fineyaw ? *csqcg.input_fineyaw : 0;	//FTESurf Patch 3087
 	VectorCopy(csqcg.input_angles, pmove.angles);
 
 	pmove.cmd.sequence = *csqcg.clientcommandframe;

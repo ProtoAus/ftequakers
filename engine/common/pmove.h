@@ -339,7 +339,12 @@ int PMMover_GroundEnt(void);	//...and which physent the player in pmove stands o
 #define PMSRC_NEWTRICK 28	//the practice maps for tricks: bhop's rules with a landing of their own
 #define PMSRC_NEWHL2 29	//both Half-Life 2 profiles; their settings and *movementprofile say the rest
 #define PMSRC_NEWREST 30	//everything else, by its settings: climb, kz, rj, sj, conc, df, Battle, Bomb, no mode
-#define PMSRC_VERSION 30	//the highest number this engine runs
+/* Patch 3087: Surf as Momentum's recordings have it: the view's yaw as the player's mouse made it instead of in 65536 steps
+   (usercmd_t.fineyaw), the edges of ramps (com_bih.c, BIH_SweepExact), nothing left over from rounding (mover.h, exact), and
+   a fall past the lip of a ledge (check_lip). 26 stays as it was for its recordings. */
+#define PMSRC_EXACTSURF 31
+#define PMSRC_IS_EXACT(version) ((version) == PMSRC_EXACTSURF)
+#define PMSRC_VERSION 31	//the highest number this engine runs
 /* The trial of the new player mover (server setting pm_mover_trial). Its number is this
    plus the one the map has with the old mover, so a client knows the kind of play from it. Far above the real ones: an
    engine without the trial, a checker of recordings and an older client all refuse it. */
@@ -353,7 +358,7 @@ int PMMover_GroundEnt(void);	//...and which physent the player in pmove stands o
 qboolean PM_TrialMap(void);	//pm_mover_trial is on for this map, here or on the server: nothing of it leaves the PC (pr_bgcmd.c)
 #define PMSRC_IS_NEW(version) ((version) > PMSRC_OLDMOVER)	//runs in pm_mover.c, on trial or not
 //the old mover's number for the same kind of play: 24 is Surf
-#define PMSRC_PLAY(version) ((version) == PMSRC_TRIAL_LIP ? 24 : PMSRC_IS_TRIAL(version) ? (version) - PMSRC_TRIAL_BASE : (version) == PMSRC_NEWSURF ? 24 : PMSRC_IS_NEW(version) ? 18 : (version))
+#define PMSRC_PLAY(version) ((version) == PMSRC_TRIAL_LIP ? 24 : PMSRC_IS_TRIAL(version) ? (version) - PMSRC_TRIAL_BASE : (version) == PMSRC_NEWSURF || (version) == PMSRC_EXACTSURF ? 24 : PMSRC_IS_NEW(version) ? 18 : (version))
 //Does this engine run it? 0: a server from before the numbers.
 #define PMSRC_KNOWN(version) ((version) == PMSRC_TRIAL_LIP || (((version) <= PMSRC_VERSION || (PMSRC_IS_TRIAL(version) && (version) <= PMSRC_TRIAL_BASE + PMSRC_OLDMOVER)) && PMSRC_IS_NEW(version)))
 #define PMSRC_NEWBHOP_MAXVELOCITY "100000"	//Momentum's sv_maxvelocity in bhop; Surf and ahop have 3500 there as here
@@ -507,6 +512,7 @@ typedef struct
 qboolean PM_ApplyPreInput(playermove_t *move, const pmpreinput_t *input);
 
 void PM_PlayerMove (float gamespeed);
+float PM_CommandYaw (const usercmd_t *cmd);	//Patch 3087: cmd->fineyaw where the movement goes by it and it belongs to cmd->angles, else those
 void PM_Init (void);
 void PM_InitBoxHull (void);
 void PM_AddTouchedEnt (int num);

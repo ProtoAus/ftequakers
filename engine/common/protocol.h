@@ -629,6 +629,7 @@ enum {
 #define	clc_nop 			1
 #define	clc_disconnect		2	//nq only
 #define	clc_move			3	// [[usercmd_t]
+#define CLC_MOVE_FINEYAW	0x80	//FTESurf Patch 3088: in clc_move's loss byte (0 to 100): the yaws are sent with usercmd_t.fineyaw. Only a server with PMSRC_EXACTSURF gets it
 #define	clc_stringcmd		4	// [string] message
 #define	clc_delta			5	// [qbyte] sequence number, requests delta compression of message
 #define clc_tmove			6	// teleport request, spectator only
@@ -1529,6 +1530,10 @@ typedef struct usercmd_s
 
 	//vr things
 	struct vrdevinfo_s vr[VRDEV_COUNT];	//left, right, head.
+
+	//FTESurf Patch 3087: angles[1] before it was cut to a short, in degrees. It counts only while it still gives that short, so
+	//whoever makes or changes angles alone need not know it. Read it with PM_CommandYaw.
+	float	fineyaw;
 } usercmd_t;
 
 typedef struct q2usercmd_s
@@ -1551,6 +1556,7 @@ typedef struct q1usercmd_s
 } q1usercmd_t;
 #define SHORT2ANGLE(x) (x) * (360.0/65536)
 #define ANGLE2SHORT(x) (x) * (65536/360.0)
+#define ANGLE2CODE(x) ((short)((int)(ANGLE2SHORT(x)) & 65535))	//Patch 3087: as the client packs a view angle
 
 
 

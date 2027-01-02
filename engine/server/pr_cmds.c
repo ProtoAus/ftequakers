@@ -1116,6 +1116,7 @@ void PR_LoadGlabalStruct(qboolean muted)
 	cmdglobal(input_cmd_msec);
 	cmdglobal(input_cmd_piece_msec);
 	cmdglobal(input_cmd_offset_msec);
+	cmdglobal(input_fineyaw);	//Patch 3087
 #undef cmdglobal
 
 	memset(&evalc_idealpitch, 0, sizeof(evalc_idealpitch));
@@ -10558,6 +10559,7 @@ static void QCBUILTIN PF_runclientphys(pubprogfuncs_t *prinst, struct globalvars
 	pmove.cmd.angles[0] = ANGLE2SHORT((pr_global_struct->input_angles)[0]);
 	pmove.cmd.angles[1] = ANGLE2SHORT((pr_global_struct->input_angles)[1]);
 	pmove.cmd.angles[2] = ANGLE2SHORT((pr_global_struct->input_angles)[2]);
+	pmove.cmd.fineyaw = pr_global_ptrs->input_fineyaw ? *pr_global_ptrs->input_fineyaw : 0;	//FTESurf Patch 3087
 	VectorCopy(pr_global_struct->input_angles, pmove.angles);
 
 	pmove.cmd.forwardmove = bound(-32767, (pr_global_struct->input_movevalues)[0], 32767);
@@ -10716,6 +10718,8 @@ void SV_SetSSQCInputs(usercmd_t *ucmd)
 		(pr_global_struct->input_angles)[1] = SHORT2ANGLE(ucmd->angles[1]);
 		(pr_global_struct->input_angles)[2] = SHORT2ANGLE(ucmd->angles[2]);
 	}
+	if (pr_global_ptrs->input_fineyaw)
+		*pr_global_ptrs->input_fineyaw = PM_CommandYaw(ucmd);	//FTESurf Patch 3087: what the mover will use, so a recording can keep it
 
 	if (pr_global_ptrs->input_movevalues)
 	{

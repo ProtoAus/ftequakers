@@ -1938,7 +1938,8 @@ void MSGFTE_ReadDeltaUsercmd (const usercmd_t *from, usercmd_t *cmd)
 		MSG_ReadVR(VRDEV_LEFT, cmd);
 }
 #endif
-void MSGQW_WriteDeltaUsercmd (sizebuf_t *buf, const usercmd_t *from, const usercmd_t *cmd)
+/*FTESurf Patch 3088: with fine, a yaw that is sent is followed by usercmd_t.fineyaw. Both ends have to know: CLC_MOVE_FINEYAW.*/
+void MSGQW_WriteDeltaUsercmd (sizebuf_t *buf, const usercmd_t *from, const usercmd_t *cmd, qboolean fine)
 {
 	int		bits;
 
@@ -1954,7 +1955,7 @@ void MSGQW_WriteDeltaUsercmd (sizebuf_t *buf, const usercmd_t *from, const userc
 	{
 		if (cmd->angles[0] != from->angles[0])
 			bits |= CM_ANGLE1;
-		if (cmd->angles[1] != from->angles[1])
+		if (cmd->angles[1] != from->angles[1] || (fine && cmd->fineyaw != from->fineyaw))
 			bits |= CM_ANGLE2;
 		if (cmd->angles[2] != from->angles[2])
 			bits |= CM_ANGLE3;
@@ -1974,7 +1975,11 @@ void MSGQW_WriteDeltaUsercmd (sizebuf_t *buf, const usercmd_t *from, const userc
 		if (bits & CM_ANGLE1)
 			MSG_WriteShort (buf, cmd->angles[0]);
 		if (bits & CM_ANGLE2)
+		{
 			MSG_WriteShort (buf, cmd->angles[1]);
+			if (fine)
+				MSG_WriteFloat (buf, cmd->fineyaw);
+		}
 		if (bits & CM_ANGLE3)
 			MSG_WriteShort (buf, cmd->angles[2]);
 
@@ -1994,7 +1999,7 @@ void MSGQW_WriteDeltaUsercmd (sizebuf_t *buf, const usercmd_t *from, const userc
 }
 
 #ifdef HAVE_CLIENT
-void MSGCL_WriteDeltaUsercmd (sizebuf_t *buf, const usercmd_t *from, const usercmd_t *cmd)
+void MSGCL_WriteDeltaUsercmd (sizebuf_t *buf, const usercmd_t *from, const usercmd_t *cmd, qboolean fine)
 {
 #if defined(Q2CLIENT)
 	if (cls_state && cls.protocol == CP_QUAKE2)
@@ -2006,7 +2011,7 @@ void MSGCL_WriteDeltaUsercmd (sizebuf_t *buf, const usercmd_t *from, const userc
 	}
 	else
 #endif
-		MSGQW_WriteDeltaUsercmd(buf, from, cmd);
+		MSGQW_WriteDeltaUsercmd(buf, from, cmd, fine);
 }
 #endif
 
@@ -2627,7 +2632,7 @@ float MSG_ReadAngle (void)
 	}
 }
 
-void MSGQW_ReadDeltaUsercmd (const usercmd_t *from, usercmd_t *move, int protover)
+void MSGQW_ReadDeltaUsercmd (const usercmd_t *from, usercmd_t *move, int protover, qboolean fine)
 {
 	int bits;
 
@@ -2668,7 +2673,15 @@ void MSGQW_ReadDeltaUsercmd (const usercmd_t *from, usercmd_t *move, int protove
 		if (bits & CM_ANGLE1)
 			move->angles[0] = MSG_ReadShort();
 		if (bits & CM_ANGLE2)
+		{
 			move->angles[1] = MSG_ReadShort();
+			if (fine)
+			{
+				move->fineyaw = MSG_ReadFloat();
+				if (!(move->fineyaw > -720 && move->fineyaw < 720))	//nor a NaN
+					move->fineyaw = 0;
+			}
+		}
 		if (bits & CM_ANGLE3)
 			move->angles[2] = MSG_ReadShort();
 

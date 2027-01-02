@@ -376,6 +376,8 @@ typedef struct
 												 * between rising slowly and rising fast for the grip */
 	float				step_height;			/* highest stair that is climbed, and deepest drop that is followed, units */
 	int					ledge_help;				/* 1 = help with one corner on a ledge, and staying on a floor that drops */
+	int					exact;					/* 1 = the view's two axes are rounded and made length 1 before the keys are mixed, and
+											 * nothing of a speed into a face is left over from rounding */
 	int					check_lip;				/* 1 = check support ahead before landing above a lip without jump */
 
 	/* slides */
@@ -874,7 +876,7 @@ int Mover_Travel (mover_body_t *b, float seconds, int where, const mover_input_t
 /* Speed after touching a face: takes away the part that goes into the face and leaves the rest. No bounce.
  * normal has length 1; if it is 0 0 0, out is a copy of in. A speed that leads away from the face loses that part too.
  * in and out may be the same array. */
-void Mover_Deflect (const vec3_t in, const vec3_t normal, vec3_t out);
+void Mover_Deflect (const vec3_t in, const vec3_t normal, vec3_t out, const mover_rules_t *r);
 
 /* For a player whose box is inside something solid at the start of a tick, after a teleport, or because a door or a platform
  * moved into the player. Moves the origin to a near free place, at most rules.free_reach away.

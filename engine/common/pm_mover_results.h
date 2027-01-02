@@ -130,16 +130,50 @@ static const mtresult_t mt_want[] =
 	{0x9dd6b07fbb830c9dull, {283.96875f, 5000.0f, 135.267761f}, {50, 80, 0, 0, 0, 2, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 18}},
 	/* free flight from the water */
 	{0x3ac076530b40cc2dull, {28.6345673f, 3556.90381f, -257.56723f}, {0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20}},
+	/* jumps in turns (exact) */
+	{0x8d6b83e82712afe0ull, {368.058594f, 74.1782608f, 0.0312497616f}, {26, 0, 0, 0, 0, 5, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+	/* ramp (exact) */
+	{0xbe4ed33c25d16203ull, {1552.41357f, 1856.91907f, -97.8941879f}, {0, 0, 0, 0, 0, 0, 0, 102, 0, 3, 22, 0, 0, 0, 0, 0, 0, 0}},
+	/* seam between two ramps (exact) */
+	{0xbc07af7fadd6b323ull, {1582.22339f, 2075.66455f, 142.162125f}, {0, 0, 0, 0, 120, 0, 0, 146, 0, 2, 29, 0, 0, 0, 0, 0, 0, 0}},
+	/* landing on a hill (exact) */
+	{0x4396916a2f6d37aeull, {329.672516f, 2726.73047f, 92.655014f}, {65, 0, 0, 0, 0, 5, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+	/* up a steep hill (exact) */
+	{0xc0eb1ee7cf9e976bull, {239.412323f, 9855.94043f, 264.627289f}, {70, 0, 0, 0, 0, 4, 4, 11, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0}},
+	/* down a steep hill (exact) */
+	{0x42138531346cf180ull, {676.753967f, 9893.77344f, 94.1072617f}, {68, 0, 0, 0, 0, 4, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+	/* ladder with foot (exact) */
+	{0x3c208f70ca2081f4ull, {624.454041f, 5008.59326f, 5.45123482f}, {158, 127, 0, 0, 44, 3, 0, 43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+	/* water, slime and the climb out (exact) */
+	{0xc7f8f10e06828a45ull, {444.134399f, 3955.09009f, -5.00874996f}, {47, 0, 326, 0, 40, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+	/* crouch (exact) */
+	{0x9d030b4d49481b3bull, {484.465088f, 228.757568f, 9.16874981f}, {367, 0, 0, 0, 365, 8, 8, 33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+	/* booster (exact) */
+	{0x6821fdb5ed675637ull, {-114.929489f, 103.211121f, 0.03125f}, {168, 0, 0, 0, 0, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+	/* door (exact) */
+	{0xddbeaecc39276046ull, {-14.1086626f, 7774.09424f, 0.03125f}, {122, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}},
+	/* corner of two walls (exact) */
+	{0xb51185b913d55f02ull, {1174.42163f, 34.4227753f, 32.2422943f}, {9, 0, 0, 0, 0, 2, 2, 164, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+	/* groove of two ramps (exact) */
+	{0x396ac59dc8a6370dull, {3900.23975f, 1900.34204f, 80.4862671f}, {0, 0, 0, 0, 100, 0, 0, 178, 0, 10, 31, 0, 0, 0, 0, 0, 0, 0}},
+	/* ledge at a steep slope (exact) */
+	{0x1e0454d28353a2beull, {368.032318f, 9172.99121f, -523.363892f}, {108, 0, 0, 0, 58, 1, 0, 115, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0}},
+	/* pause between jumps, odd views (exact) */
+	{0x51dc600844a6d8b4ull, {-806.506348f, 103.819542f, -1521.31409f}, {47, 0, 0, 0, 0, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+	/* standing still (exact) */
+	{0xc7e305b13ba50831ull, {-400.0f, 0.0f, 0.03125f}, {132, 0, 0, 0, 27, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+	/* floor, stairs, wall and corner (exact) */
+	{0xec1ec8a8950b340dull, {1139.771f, 30.7668781f, 0.03125f}, {457, 0, 0, 0, 0, 2, 0, 95, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
 };
 #endif
 #ifdef PMMOVER_DET_RESULTS
 static const detnew_t det_new[] =
 {
-	{0xf53982ca, "ahop_coast", {0x3936d1df87bd5e0dull, 0xa6d582599b929c50ull, 0x1b81696874e19590ull, 0x10cba5432fe681d8ull, 0x19a84d37a3df9261ull, 0x88ce4f2d6453d24dull}},
-	{0x4fb6bb21, "bhop_canals", {0x11cd47379ee5a9b3ull, 0x1d39baf61e7ea5dcull, 0x58c0e26840b6bcddull, 0xf7919fac2d6dc0c2ull, 0x0ae5d174895d273cull, 0x900ec2eaf55c9825ull}},
-	{0x7f53da5d, "bhop_eazy", {0xb245e19b6fbecc4bull, 0xc7b6b52c0a2ae847ull, 0xb5ae548d204a7cacull, 0x8f25fdd02c329241ull, 0xf3943a0b6d0d611eull, 0x4190c21800848b51ull}},
-	{0x5b72f3ac, "surf_beyond2", {0x6be4a53cbe1df686ull, 0x71e40274dbb9ac12ull, 0x8d155c4f83b077fbull, 0x4bc568988c6882c8ull, 0xfabc7fa3cafbd30full, 0x5f2e9d7664401a85ull}},
-	{0xf7871fad, "surf_kitsune", {0x6df39ec4e52ffba1ull, 0x03de411968e6692eull, 0x3d8e414c8601adb6ull, 0x4b54b9e931478db7ull, 0xd6fad3f61f02e574ull, 0xce670f277a08e81cull}},
-	{0xfab0964c, "surf_utopia", {0xfe54fd804eeb7f30ull, 0xb66bfa40d3b8afb4ull, 0xf8a0c4ed8db7c966ull, 0x7f7922bc841abda4ull, 0x12746e84c8a6db32ull, 0x0e3ef1aca0859edcull}},
+	{0xf53982ca, "ahop_coast", {0xa09250fc36c35258ull, 0x93640014c9eb910dull, 0xf5647aedc6d532f7ull, 0xa9d38f969e0e191eull, 0xcadf1771cbcd7725ull, 0x4566d004db3e565dull, 0x17b2eaeb729b7463ull}},
+	{0x4fb6bb21, "bhop_canals", {0x11cd47379ee5a9b3ull, 0x1d39baf61e7ea5dcull, 0x58c0e26840b6bcddull, 0xf7919fac2d6dc0c2ull, 0x0ae5d174895d273cull, 0x900ec2eaf55c9825ull, 0xce38fdb06653c8d6ull}},
+	{0x7f53da5d, "bhop_eazy", {0xb245e19b6fbecc4bull, 0xc7b6b52c0a2ae847ull, 0xb5ae548d204a7cacull, 0x8f25fdd02c329241ull, 0xf3943a0b6d0d611eull, 0x4190c21800848b51ull, 0x8e1967622d8cb3f6ull}},
+	{0x5b72f3ac, "surf_beyond2", {0x6be4a53cbe1df686ull, 0x71e40274dbb9ac12ull, 0x8d155c4f83b077fbull, 0x4bc568988c6882c8ull, 0xfabc7fa3cafbd30full, 0x5f2e9d7664401a85ull, 0x9aae280c7c4fbb7cull}},
+	{0xf7871fad, "surf_kitsune", {0x6df39ec4e52ffba1ull, 0x03de411968e6692eull, 0x3d8e414c8601adb6ull, 0x4b54b9e931478db7ull, 0xd6fad3f61f02e574ull, 0xce670f277a08e81cull, 0x0b67adeb1d484f34ull}},
+	{0xfab0964c, "surf_utopia", {0xfe54fd804eeb7f30ull, 0xb66bfa40d3b8afb4ull, 0xf8a0c4ed8db7c966ull, 0x7f7922bc841abda4ull, 0x12746e84c8a6db32ull, 0x0e3ef1aca0859edcull, 0x0cfe621742324760ull}},
 };
 #endif

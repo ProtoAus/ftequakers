@@ -1580,6 +1580,17 @@ void CL_GatherButtons (usercmd_t *cmd, int pnum)
 
 void CL_ClearAngleHistory(void);		/*FTESurf P136, defined below*/
 
+/*FTESurf Patch 3088: this server's movement goes by usercmd_t.fineyaw, and CLQW_SendCmd's clc_move has room for it.*/
+static qboolean CL_FineYaws(void)
+{
+	return movevars.physicsmode == PHYSMODE_SOURCE && PMSRC_IS_EXACT(movevars.sourceversion) &&
+		cls.protocol == CP_QUAKEWORLD && !(cls.fteprotocolextensions2 & PEXT2_VRINPUTS);
+}
+static float CL_FineYaw(int seat, float yaw)
+{	//a TAS run goes by whole steps (sv_tas_rewind.inc, SV_TASWholeSteps): STAT_FS_TIMERFLAGS (57) has TF_TAS
+	return CL_FineYaws() && !((int)cl.playerview[seat].statsf[57] & 4194304) && yaw > -720 && yaw < 720 ? yaw : 0;
+}
+
 void CL_ClearPendingCommands(void)
 {
 	size_t seat, i;
@@ -2356,6 +2367,7 @@ static void CL_AccumlateInput(int plnum, float frametime/*extra contribution*/, 
 
 	for (i=0 ; i<3 ; i++)
 		cmd->angles[i] = (int)(ANGLE2SHORT(resampled[i]))&65535;
+	cmd->fineyaw = CL_FineYaw(plnum, resampled[YAW]);
 
 	cmd->fservertime = cl.servertime;
 	cmd->servertime = cl.time*1000;
@@ -2488,6 +2500,7 @@ static qboolean CL_TickSlotCmd(int plnum, int slot, float slotms, float cmdlag, 
 		VectorCopy(to, ang);
 	for (i = 0; i < 3; i++)
 		cmd->angles[i] = (int)(ANGLE2SHORT(ang[i]))&65535;
+	cmd->fineyaw = CL_FineYaw(plnum, ang[YAW]);
 
 	//CL_AccumlateInput's servertime chain, from this slot's own end rather than now
 	base = (cl.time*1000 > cmdlag) ? cl.time*1000 - cmdlag : 0;
@@ -3212,7 +3225,7 @@ void CL_UpdateSeats(void)
 CL_SendCmd
 =================
 */
-qboolean CL_WriteDeltas (int plnum, sizebuf_t *buf)
+qboolean CL_WriteDeltas (int plnum, sizebuf_t *buf, qboolean fine)
 {
 	int i;
 	usercmd_t *cmd, *oldcmd;
@@ -3223,21 +3236,21 @@ qboolean CL_WriteDeltas (int plnum, sizebuf_t *buf)
 	cmd = &cl.outframes[i].cmd[plnum];
 	if (cl_c2sImpulseBackup.ival >= 2)
 		dontdrop = dontdrop || cmd->impulse;
-	MSGCL_WriteDeltaUsercmd (buf, &nullcmd, cmd);
+	MSGCL_WriteDeltaUsercmd (buf, &nullcmd, cmd, fine);
 	oldcmd = cmd;
 
 	i = (cls.netchan.outgoing_sequence-1) & UPDATE_MASK;
 	if (cl_c2sImpulseBackup.ival >= 3)
 		dontdrop = dontdrop || cmd->impulse;
 	cmd = &cl.outframes[i].cmd[plnum];
-	MSGCL_WriteDeltaUsercmd (buf, oldcmd, cmd);
+	MSGCL_WriteDeltaUsercmd (buf, oldcmd, cmd, fine);
 	oldcmd = cmd;
 
 	i = (cls.netchan.outgoing_sequence) & UPDATE_MASK;
 	if (cl_c2sImpulseBackup.ival >= 1)
 		dontdrop = dontdrop || cmd->impulse;
 	cmd = &cl.outframes[i].cmd[plnum];
-	MSGCL_WriteDeltaUsercmd (buf, oldcmd, cmd);
+	MSGCL_WriteDeltaUsercmd (buf, oldcmd, cmd, fine);
 
 	return dontdrop;
 }
@@ -3335,7 +3348,7 @@ qboolean CLQ2_SendCmd (sizebuf_t *buf)
 			cmd->buttons |= 128;	//fixme: this isn't really what's meant by the anykey.
 
 	// calculate a checksum over the move commands
-		dontdrop |= CL_WriteDeltas(seat, buf);
+		dontdrop |= CL_WriteDeltas(seat, buf, false);
 
 		if (checksumIndex >= 0)
 		{
@@ -3436,6 +3449,7 @@ qboolean CLQW_SendCmd (sizebuf_t *buf, qboolean actuallysend)
 			MSG_WriteEntity(buf, cmd->cursor_entitynumber);
 		}
 
+		const qboolean fine = CL_FineYaws();	//Patch 3088
 		MSG_WriteByte (buf, clc_move);
 
 		// save the position for a checksum qbyte
@@ -3444,6 +3458,8 @@ qboolean CLQW_SendCmd (sizebuf_t *buf, qboolean actuallysend)
 
 		// write our lossage percentage
 		lost = CL_CalcNet(r_netgraph.value);
+		if (fine)
+			lost = bound(0, lost, 100) | CLC_MOVE_FINEYAW;
 		MSG_WriteByte (buf, (qbyte)lost);
 
 		firstsize=0;
@@ -3454,7 +3470,7 @@ qboolean CLQW_SendCmd (sizebuf_t *buf, qboolean actuallysend)
 			if (plnum)
 				MSG_WriteByte (buf, clc_move);
 
-			dontdrop = CL_WriteDeltas(plnum, buf) || dontdrop;
+			dontdrop = CL_WriteDeltas(plnum, buf, fine) || dontdrop;
 
 			if (!firstsize)
 				firstsize = buf->cursize;

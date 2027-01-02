@@ -314,7 +314,7 @@ typedef struct
 	int				fly;			/* 1 free flight, 2 soft */
 } mtkeys_t;
 
-enum {MT_SURF, MT_BARE, MT_BHOP, MT_TRICK, MT_AHOP, MT_HL2, MT_HL2PRE};	/* kinds of play; BARE: Surf with every help off */
+enum {MT_SURF, MT_BARE, MT_BHOP, MT_TRICK, MT_AHOP, MT_HL2, MT_HL2PRE, MT_EXACT};	/* kinds of play; BARE: Surf with every help off; EXACT: today's Surf (Patch 3087) */
 
 #define JUMP	MOVER_KEY_JUMP
 #define CROUCH	MOVER_KEY_CROUCH
@@ -485,6 +485,23 @@ static const mtcase_t mt_case[] =
 	{"free flight (ahop)",				MT_AHOP,	{800, 0, 0.03125f},		{0, 0, 0},			mt_fly,			N(MT_FLYING)|N(MT_JUMPED)|N(MT_LANDED)|N(MT_LOW)|N(MT_LEGS)|N(MT_DROPPED)},
 	{"free flight from a ladder",		MT_SURF,	{230, 5000, 0.03125f},		{0, 0, 0},			mt_flyladder,	N(MT_FLYING)|N(MT_CLIMB)},
 	{"free flight from the water",		MT_SURF,	{0, 4100, -150},				{100, 0, 0},		mt_flywater,	N(MT_FLYING)|N(MT_WET)},
+	{"jumps in turns (exact)",	MT_EXACT,	{-400, 100, 0.03125f},		{0, 0, 0},			mt_hop,			N(MT_JUMPED)|N(MT_LANDED)},
+	{"ramp (exact)",	MT_EXACT,	{100, 2080, 125},	{700, 0, -100},		mt_ramp,		N(MT_CONTACTS)},
+	{"seam between two ramps (exact)",	MT_EXACT,	{100, 2080, 125},	{900, 0, -100},		mt_seam,		N(MT_CONTACTS)|N(MT_WAYOUTS)|N(MT_FREED)},
+	{"landing on a hill (exact)",	MT_EXACT,	{-300, 3000, 90},	{400, 0, -300},		mt_hill,		N(MT_LANDED)|N(MT_JUMPED)},
+	{"up a steep hill (exact)",	MT_EXACT,	{-60, 10000, 80},	{500, 0, 0},		mt_steep,		N(MT_CONTACTS)|N(MT_LANDED)|N(MT_JUMPED)},
+	{"down a steep hill (exact)",	MT_EXACT,	{430, 10000, 300},	{250, 120, -350},	mt_steep,		N(MT_LANDED)|N(MT_JUMPED)},
+	{"ladder with foot (exact)",	MT_EXACT,	{230, 5000, 0.03125f},		{0, 0, 0},			mt_ladder,		N(MT_CLIMB)|N(MT_FLOOR)|N(MT_LANDED)},
+	{"water, slime and the climb out (exact)",	MT_EXACT,	{0, 4100, 60},		{100, 0, -200},		mt_water,		N(MT_WET)|N(MT_FLOOR)},
+	{"crouch (exact)",	MT_EXACT,	{0, 0, 0.03125f},			{0, 0, 0},			mt_crouch,		N(MT_LOW)|N(MT_JUMPED)|N(MT_FLOOR)},
+	{"booster (exact)",	MT_EXACT,	{-400, 0, 0.03125f},		{0, 0, 0},			mt_booster,		N(MT_FLOOR)|N(MT_JUMPED)|N(MT_LANDED)},
+	{"door (exact)",	MT_EXACT,	{100, 7000, 0.03125f},		{0, 0, 0},			mt_door,		N(MT_CROSSED)|N(MT_JUMPED)|N(MT_LANDED)},
+	{"corner of two walls (exact)",	MT_EXACT,	{1080, -80, 60},			{500, 400, 200},	mt_corner,		N(MT_CONTACTS)|N(MT_LANDED)|N(MT_JUMPED)},
+	{"groove of two ramps (exact)",	MT_EXACT,	{3100, 2000, 60},			{300, 100, -200},	mt_groove,		N(MT_CONTACTS)},
+	{"ledge at a steep slope (exact)",	MT_EXACT,	{-60, 9200, 0.03125f},		{0, 0, 0},			mt_ledge,		N(MT_FLOOR)|N(MT_CONTACTS)},
+	{"pause between jumps, odd views (exact)",	MT_EXACT,	{-400, 0, 0.03125f},		{0, 0, 0},			mt_wait,		N(MT_JUMPED)|N(MT_LANDED)},
+	{"standing still (exact)",	MT_EXACT,	{-400, 0, 0.8f},			{0, 0, 0},			mt_stand,		N(MT_FLOOR)|N(MT_LOW)|N(MT_LANDED)|N(MT_JUMPED)},
+	{"floor, stairs, wall and corner (exact)",	MT_EXACT,	{150, -350, 0.03125f},		{0, 0, 0},			mt_floor,		N(MT_FLOOR)|N(MT_STEPS)|N(MT_CONTACTS)|N(MT_LANDED)},
 };
 
 /* mt_want: what came out when the results were recorded, one for each case, in the same order */
@@ -494,6 +511,13 @@ static const mtcase_t mt_case[] =
 static void MT_Rules (mover_rules_t *r, int play)
 {
 	const int surf = play == MT_SURF || play == MT_BARE;
+
+	if (play == MT_EXACT)
+	{
+		MT_Rules(r, MT_SURF);
+		r->exact = r->check_lip = 1;
+		return;
+	}
 
 	memset(r, 0, sizeof(*r));
 	r->tick_s = play == MT_BHOP || play == MT_AHOP ? 0.01f : 0.015f;

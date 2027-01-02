@@ -92,7 +92,10 @@ static void SV_DetNewMover (model_t *world, const int *lo, const int *hi)
 				yaw += turn;
 				pmove.cmd.msec = number == PMSRC_NEWBHOP || number == PMSRC_NEWTRICK ? 10 : 15;
 				pmove.cmd.angles[1] = (short)yaw;
-				pmove.angles[1] = pmove.cmd.angles[1] * (360.0f/65536.0f);
+				pmove.cmd.fineyaw = 0;
+				if (PMSRC_IS_EXACT(number))	/* Patch 3088: between two steps, by quarters, away from 0 */
+					pmove.cmd.fineyaw = (pmove.cmd.angles[1] + (pmove.cmd.angles[1] < 0 ? -0.25f : 0.25f) * (1 + (i & 1))) * (360.0f/65536.0f);
+				pmove.angles[1] = PM_CommandYaw(&pmove.cmd);
 				pmove.momlimit = pmove.momslide = 0;	pmove.momcool = 0;
 				PM_PlayerMove(1.0f);
 

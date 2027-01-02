@@ -2322,6 +2322,12 @@ static void *QDECL PlugBI_GetEngineInterface(const char *interfacename, size_t s
 		if (structsize == sizeof(tail))
 			return (void*)&tail;
 	}
+	if (!strcmp(interfacename, plugmodeltail3087_name))
+	{	//FTESurf Patch 3087: see com_mesh.h
+		static const int tail = 3087;
+		if (structsize == sizeof(tail))
+			return (void*)&tail;
+	}
 	if (!strcmp(interfacename, plugmodeltail2293_name))
 	{	//FTESurf Patch 2293: see com_mesh.h
 		static const int tail = 2293;

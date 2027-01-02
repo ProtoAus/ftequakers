@@ -47,9 +47,10 @@ typedef struct
 enum
 {
 	BOX_MISSED,			/* the brush does not matter for this way, or another one is nearer */
-	BOX_STOPPED,		/* the brush is the nearest so far; the only answer that changes boxstop_t */
+	BOX_STOPPED,		/* the brush is the nearest so far; replaces boxstop_t */
 	BOX_BEGAN_INSIDE,	/* the box starts in the brush and gets out of it */
-	BOX_STAYED_INSIDE	/* the box starts in the brush and ends in it */
+	BOX_STAYED_INSIDE,	/* the box starts in the brush and ends in it */
+	BOX_SEAM			/* a prop's ramp, if another piece of it goes on there: side is the ramp, share where the box leaves it */
 };
 
 /*
@@ -74,6 +75,14 @@ BOX_INLINE void BoxSweep_Prepare (boxway_t *way, const float *from, const float 
 	}
 }
 
+/* How exactly the edges of a brush are met. The movement numbers up to 30 have only the first. */
+enum
+{
+	BOX_STANDARD,
+	BOX_EXACT,			/* a brush that the box leaves as the move begins is not met */
+	BOX_EXACT_PROP		/* and for a piece of a prop: its ramps are met where the box stops in front of them */
+};
+
 /*
 ================
 BoxSweep_Brush
@@ -85,7 +94,7 @@ side (brush, number) gives the normal (length 1, pointing out of the brush) and 
 ================
 */
 BOX_INLINE int BoxSweep_Brush (const boxway_t *way, const void *brush, int numsides,
-	const float *(*side) (const void *brush, int number), boxstop_t *stop)
+	const float *(*side) (const void *brush, int number), boxstop_t *stop, int mode)
 {
 	const float keep_off = 0.03125f;	/* the box stops 1/32 before a side, so that rounding does not put it inside */
 	const float never_in = -10000.0f;	/* low enough that a box which already touches a side still counts as coming in */
@@ -131,15 +140,18 @@ BOX_INLINE int BoxSweep_Brush (const boxway_t *way, const void *brush, int numsi
 		{
 			float across, contact, stopping;
 
-			/* one side that is never passed is enough to be clear of the whole brush; most brushes end here */
-			if (gap_end > 0.0f)
+			/* One side that is never passed is enough to be clear of the whole brush; most brushes end here. But the place
+			 * 1/32 before a prop's ramp can be reached in this tick and the ramp itself only in the next: that is a hit too.
+			 * It has to be a real approach, not two nearly equal gaps of a way along the ramp. */
+			if (gap_end > 0.0f && !(mode == BOX_EXACT_PROP && nz >= 0.1f && nz < 0.7f &&
+				gap_end < keep_off && gap_end < gap_start * 0.5f))
 			{
 				return BOX_MISSED;
 			}
 
 			began_outside = 1;
 
-			/* never 0, because only one of the two gaps is above 0 */
+			/* above 0: only one gap is above 0, or the second is less than half of the first */
 			across = gap_start - gap_end;
 			contact = gap_start / across;
 			stopping = (gap_start - keep_off) / across;
@@ -177,6 +189,22 @@ BOX_INLINE int BoxSweep_Brush (const boxway_t *way, const void *brush, int numsi
 	if (!began_outside)
 	{
 		return ended_outside ? BOX_BEGAN_INSIDE : BOX_STAYED_INSIDE;
+	}
+
+	/* A contact that is over before the move begins is none. Where the box leaves a prop's edge in this tick, the place 1/32
+	 * before the ramp is not enough: the ramp must still be there. A contact that exists already may go on only if the caller
+	 * finds another piece of the prop there. */
+	if (mode != BOX_STANDARD && first_out <= 0.0f)
+		return BOX_MISSED;
+	if (mode == BOX_EXACT_PROP && first_out < 1.0f && face_contact >= first_out)
+	{
+		if (last_in > never_in && last_in < 0.0f && last_in < stop->limit && face >= 0)
+		{
+			stop->side = face;
+			stop->share = first_out;
+			return BOX_SEAM;
+		}
+		return BOX_MISSED;
 	}
 
 	/* last_in is compared as it is, also below 0: a brush that the box touches already takes over from a limit of 0 */

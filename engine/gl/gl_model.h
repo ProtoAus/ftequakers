@@ -1259,6 +1259,10 @@ typedef struct model_s
 	struct batch_s	**blendlog;
 	unsigned int	blendmarks, numblendlog, maxblendlog;
 	qboolean		blendlogoverflow;
+	//FTESurf Patch 3087: the map's own brushes as they were before bevels, and their places in its leaves (com_bih.h, clipbrush_t),
+	//for movement numbers from 31; q2cbrush_t.clip is the place in it.  NULL = none: ramps that are met at the same moment go by
+	//the tree.  APPEND-ONLY; set only on an exe answering plugmodeltail3087_name.
+	const struct clipbrush_s *clipbrushes;
 } model_t;
 
 #ifndef SERVERONLY

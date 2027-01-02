@@ -276,7 +276,7 @@ static int MoverFloor_ThrownUp (const mover_state_t *s, const mover_floor_t *f, 
 	MoverFloor_Copy (s->velocity, rising);
 	if (when == MOVER_WHEN_START)
 		rising[2] = MoverFloor_Add (rising[2], share);
-	Mover_Deflect (rising, f->hit.normal, along);
+	Mover_Deflect (rising, f->hit.normal, along, r);
 
 	return along[2] > r->leave_speed;
 }
@@ -306,7 +306,7 @@ int Mover_Land (const mover_state_t *s, const mover_floor_t *f, const mover_inpu
 
 	/* The velocity counts exactly as it is at this moment. Gravity that is still to come is no part of the fall that ends
 	 * here; the share is only for the limits above. */
-	Mover_Deflect (s->velocity, f->hit.normal, along);
+	Mover_Deflect (s->velocity, f->hit.normal, along, r);
 
 	/* Downhill the deflected speed is the longer one and the player gains. Uphill it is the shorter one, and the player keeps
 	 * the old speed. A difference that is only rounding must not change the speed. */
@@ -664,7 +664,7 @@ void Mover_Settle (mover_state_t *s, const mover_rules_t *r, const mover_world_t
 
 		/* The part that leads away from the face has to go as well, or a fast player would come off at the next bend. */
 		MoverFloor_Copy (hit.end, s->origin);
-		Mover_Deflect (s->velocity, hit.normal, s->velocity);
+		Mover_Deflect (s->velocity, hit.normal, s->velocity, r);
 		return;
 	}
 

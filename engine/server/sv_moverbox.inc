@@ -105,7 +105,7 @@ static const mbfield_t mb_fields[] =
 	MB_IN("forward", mb.forward, "move key, units a second, back is negative"),
 	MB_IN("side", mb.side, "right is positive"),
 	MB_IN("up", mb.up, "swimming and flying"),
-	MB_V3("pitch", "yaw", "roll", mb.ang, "view angles, degrees; the mover gets them in steps of 360/65536"),
+	MB_V3("pitch", "yaw", "roll", mb.ang, "view angles, degrees; the mover gets them in steps of 360/65536, but the yaw as it is from movement 31 on"),
 	MB_FL("ms", mb.ms, "length of the command in milliseconds, -1: exactly one tick"),
 	MB_IN("trigladder", mb.trigladder, "touches a ladder trigger: 1 yes, 0 no, -1 as the map says.  GoldSrc and QuakeWorld climb by it; Source finds ladder brushes"),
 #undef MBSECT
@@ -469,6 +469,11 @@ static void MB_Command (mbrun_t *r)
 	pmove.cmd.buttons = (unsigned int)mb.buttons;
 	for (k = 0; k < 3; k++)
 		pmove.cmd.angles[k] = SV_RecSim_AngleShort(mb.ang[k]);
+	if (PMSRC_IS_EXACT(movevars.sourceversion))
+	{	//Patch 3088
+		pmove.cmd.angles[1] = ANGLE2CODE(mb.ang[1]);
+		pmove.cmd.fineyaw = mb.ang[1];
+	}
 
 	//what is around the player, as SV_RunCmd and pm_recsim collect it
 	pmove.numphysent = 1;
@@ -782,6 +787,7 @@ static void MB_RecordBefore (int row, float gamespeed)
 		mb.ang[k] = SHORT2ANGLE(pmove.cmd.angles[k]);
 		mb.tracecv[k] = recsim_tracecv[k]->value;
 	}
+	mb.ang[1] = PM_CommandYaw(&pmove.cmd);	//Patch 3088
 	mb.trigladder = -1;
 	mb.gamespeed = gamespeed;
 	if (start)

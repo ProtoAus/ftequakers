@@ -246,6 +246,8 @@ struct bihtrace_s
 	vec3_t endpos;	//bounds.[min|max]
 #if defined(Q2BSPS) || defined(Q3BSPS)
 	boxway_t way;	//a moving player's box, for box_sweep.h (BIH_SweepPlayer)
+	const clipbrush_t *clipbrushes;	//Patch 3087: the model's, NULL = none or not asked for (bih_exact)
+	const cliporder_t *ramporder;	//of the ramp that stops the box right where it is, NULL = something else does
 #endif
 	qboolean solidends;	//FTESurf Patch 2754: nothing but startsolid matters once it is set
 	trace_t trace;
@@ -1161,6 +1163,7 @@ static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 
 			tr->trace.fraction = nearfrac;
 			tr->trace.truefraction = enterfrac;
+			tr->ramporder = NULL;
 
 			if ((u=clipplane-bboxplanes) < countof(bboxplanes))	//hit one of the bbox planes. get the proper plane dist.
 				tr->trace.plane.dist = (u < 3)?tmaxs[u]:-tmins[u-3];
@@ -1340,7 +1343,120 @@ static inline const float *BIH_TurnedSide (const void *turned, int number)
 		+ tr->size.max[2]*fabs(DotProduct(tr->boxaxis[2], plane->normal));
 	return t->plane;
 }
-static void BIH_SweepPlayer (struct bihtrace_s *fte_restrict tr, const q2cbrush_t *brush)
+/* Patch 3087: the edges of ramps, for the movement numbers from 31 (bih_exact). Ramps are most often made of several brushes or
+ * of several pieces of a prop, and a player slides over from one to the next all the time. Which of them holds him in the one
+ * tick in which he is on both, or on neither, decides about his speed.
+ *
+ * The tree is walked by place. Of two ramps that are met right at the start, the one counts that comes first in the first leaf
+ * of the map that has both. */
+static int BIH_RampOrder (const cliporder_t *a, const cliporder_t *b)
+{
+	while (a && b)
+	{
+		if (a->leaf == b->leaf)
+			return a->rank - b->rank;
+		if (a->leaf < b->leaf)
+			a = a->next;
+		else
+			b = b->next;
+	}
+	return 0;
+}
+
+static qboolean BIH_RampSide (const q2cbrush_t *brush, int side)
+{
+	const float up = brush->brushside[side].plane->normal[2];
+	return up >= 0.1f && up < 0.7f;
+}
+
+static float BIH_BoxGap (const boxway_t *way, const float *plane, const float *point)
+{
+	const float reach = way->half[0]*fabsf(plane[0]) + way->half[1]*fabsf(plane[1]) + way->half[2]*fabsf(plane[2]);
+	return DotProduct(point, plane) - (plane[3] + reach);
+}
+
+/* The box leaves this ramp of a prop (BOX_SEAM) after that share of its way. Does another piece of the prop go on there? It has
+ * to reach past the place by the usual gap, and what it holds the box up with has to be a ramp too, not a wall. */
+static qboolean BIH_RampGoesOn (const boxway_t *way, float share, const q2cbrush_t *brush, int side, const q2cbrush_t *pieces, unsigned int numpieces)
+{
+	const float *ramp = BIH_BrushSide(brush, side);
+	const float end = BIH_BoxGap(way, ramp, way->end);
+	const float into = BIH_BoxGap(way, ramp, way->start) - end;
+	vec3_t point;
+	unsigned int i;
+	int j;
+
+	for (j = 0; j < 3; j++)
+		point[j] = way->start[j] + share * (way->end[j] - way->start[j]);
+	for (i = 0; i < numpieces; i++)
+	{
+		const q2cbrush_t *b = &pieces[i];
+		int nearest = 0;
+		float largest = 0;
+		if (b == brush || b->contents != brush->contents || !b->numsides)
+			continue;
+		for (j = 0; j < b->numsides; j++)
+		{
+			const float gap = BIH_BoxGap(way, BIH_BrushSide(b, j), point);
+			if (gap > -DIST_EPSILON)
+				break;
+			if (!j || gap > largest)
+			{
+				largest = gap;
+				nearest = j;
+			}
+		}
+		if (j == b->numsides && BIH_RampSide(b, nearest))
+		{	/* A way along the ramp stays within the usual gap. One that goes deeper may not skip a hole between the two pieces
+			 * that is wider than the part of this way that goes into the other ramp, and the gap. */
+			const float *p = BIH_BrushSide(b, nearest);
+			if (end >= -DIST_EPSILON || BIH_BoxGap(way, p, way->start) <= DIST_EPSILON + into * DotProduct(p, ramp))
+				return true;
+		}
+	}
+	return false;
+}
+
+/* BoxSweep_Brush for a brush that is not turned; BOX_MISSED also where an earlier ramp goes first. */
+static int BIH_SweepExact (struct bihtrace_s *fte_restrict tr, const q2cbrush_t *brush, const q2cbrush_t *pieces, unsigned int numpieces, boxstop_t *stop)
+{
+	const clipbrush_t *clip = tr->clipbrushes && brush->clip ? &tr->clipbrushes[brush->clip-1] : NULL;
+	const int order = clip ? BIH_RampOrder(clip->order, tr->ramporder) : 0;
+	int result;
+
+	if (order < 0)
+		stop->limit = 1;	/* so that it is met at all: right at the start is not nearer than right at the start */
+	result = BoxSweep_Brush(&tr->way, brush, brush->numsides, BIH_BrushSide, stop, brush->contents == FTECONTENTS_BODY ? BOX_EXACT_PROP : BOX_EXACT);
+	if (result == BOX_SEAM)
+	{
+		if (!BIH_RampSide(brush, stop->side) || !BIH_RampGoesOn(&tr->way, stop->share, brush, stop->side, pieces, numpieces))
+			return BOX_MISSED;
+		stop->share = stop->limit = 0;
+		result = BOX_STOPPED;
+	}
+	if (result == BOX_MISSED && (brush->contents & FTECONTENTS_PLAYERCLIP) && clip && clip->mapsides > 0 && clip->mapsides < brush->numsides)
+	{	/* The loader's bevels can end a ramp of player clip a tick too early. They are for coming to it; who is on it already
+		 * goes by the sides that the map has. */
+		boxstop_t bare = *stop;
+		if (BoxSweep_Brush(&tr->way, brush, clip->mapsides, BIH_BrushSide, &bare, BOX_EXACT) == BOX_STOPPED && bare.share == 0 &&
+			BIH_RampSide(brush, bare.side))
+		{
+			*stop = bare;
+			result = BOX_STOPPED;
+		}
+	}
+	if (result == BOX_STOPPED)
+	{
+		const qboolean start = stop->share == 0 && BIH_RampSide(brush, stop->side);
+		if ((order < 0 && !start) || (order > 0 && start))
+			return BOX_MISSED;
+		tr->ramporder = start && clip ? clip->order : NULL;
+	}
+	return result;
+}
+
+/* pieces: the prop's, this brush among them; NULL = it is none of a prop's */
+static void BIH_SweepPlayer (struct bihtrace_s *fte_restrict tr, const q2cbrush_t *brush, const q2cbrush_t *pieces, unsigned int numpieces)
 {
 	boxstop_t stop;
 	int result;
@@ -1355,10 +1471,14 @@ static void BIH_SweepPlayer (struct bihtrace_s *fte_restrict tr, const q2cbrush_
 		turned.tr = tr;
 		turned.brush = brush;
 		turned.plane = plane;
-		result = BoxSweep_Brush(&tr->way, &turned, brush->numsides, BIH_TurnedSide, &stop);
+		result = BoxSweep_Brush(&tr->way, &turned, brush->numsides, BIH_TurnedSide, &stop, BOX_STANDARD);
+		if (result == BOX_STOPPED)
+			tr->ramporder = NULL;
 	}
+	else if (bih_exact)
+		result = BIH_SweepExact(tr, brush, pieces, numpieces, &stop);
 	else
-		result = BoxSweep_Brush(&tr->way, brush, brush->numsides, BIH_BrushSide, &stop);
+		result = BoxSweep_Brush(&tr->way, brush, brush->numsides, BIH_BrushSide, &stop, BOX_STANDARD);
 
 	switch (result)
 	{
@@ -1376,7 +1496,7 @@ static void BIH_SweepPlayer (struct bihtrace_s *fte_restrict tr, const q2cbrush_
 	}
 }
 
-static void BIH_ClipBoxToBrush (struct bihtrace_s *fte_restrict tr, const q2cbrush_t *brush)
+static void BIH_ClipBoxToBrush (struct bihtrace_s *fte_restrict tr, const q2cbrush_t *brush, const q2cbrush_t *pieces, unsigned int numpieces)
 {
 	int			i, j;
 	mplane_t	*plane;
@@ -1394,7 +1514,7 @@ static void BIH_ClipBoxToBrush (struct bihtrace_s *fte_restrict tr, const q2cbru
 
 	if (bih_sourceclip && tr->shape == shape_isbox)
 	{
-		BIH_SweepPlayer(tr, brush);
+		BIH_SweepPlayer(tr, brush, pieces, numpieces);
 		return;
 	}
 	if (!brush->numsides)
@@ -1570,6 +1690,7 @@ static void BIH_ClipBoxToPatch (struct bihtrace_s *fte_restrict tr, q2cbrush_t *
 			if (enterfrac < 0)
 				enterfrac = 0;
 			tr->trace.truefraction = enterfrac;
+			tr->ramporder = NULL;
 			tr->trace.fraction = nearfrac;
 			tr->trace.plane.dist = clipplane->dist;
 			VectorCopy(clipplane->normal, tr->trace.plane.normal);
@@ -1754,7 +1875,7 @@ static void BIH_TraceModel (struct bihtrace_s *fte_restrict tr, const struct bih
 			q2cbrush_t *b = &brushes[i];
 			//the whole move, not movesubbounds: a hull may reach past the leaf's bounds
 			if ((b->contents & tr->hitcontents) && BIH_BoundsIntersect(b->absmins, b->absmaxs, tr->bounds.min, tr->bounds.max))
-				BIH_ClipBoxToBrush (tr, b);
+				BIH_ClipBoxToBrush (tr, b, brushes, nb);
 		}
 		if (bih_probe_seq != probeseq)
 		{
@@ -1795,6 +1916,7 @@ static void BIH_TraceModel (struct bihtrace_s *fte_restrict tr, const struct bih
 	if (sub.truefraction < tr->trace.truefraction)
 	{
 		tr->trace.truefraction = sub.truefraction;
+		tr->ramporder = NULL;
 		tr->trace.fraction = sub.fraction;
 		tr->trace.plane.dist = sub.plane.dist;
 		VectorCopy(sub.plane.normal, tr->trace.plane.normal);
@@ -1838,7 +1960,7 @@ static inline qboolean BIH_TraceLeaf (struct bihtrace_s *fte_restrict tr, const 
 		{
 			q2cbrush_t *b = BIH_LEAFBRUSH(node);
 			if (BIH_BoundsIntersect(b->absmins, b->absmaxs, movesubbounds->min, movesubbounds->max))
-				BIH_ClipBoxToBrush (tr, b);
+				BIH_ClipBoxToBrush (tr, b, NULL, 0);
 		}
 		return true;
 #endif
@@ -2215,7 +2337,7 @@ static qboolean BIH_Trace(model_t *model, int forcehullnum, const framestate_t *
 	key.nodes = m->cnodes;
 	key.contents = contents;
 	key.forcehullnum = forcehullnum;
-	key.flags = (capsule?1u:0u) | (axis?2u:0u) | (bih_sourceclip?4u:0u) | (bih_phybrushes?8u:0u) | (bih_phyfix?16u:0u) | (bih_oldwind?64u:0u) | (bih_vphys?128u:0u) | (bih_oldbevel?256u:0u) | (bih_vphysmdl?512u:0u) | (bih_oldscale?2048u:0u) | (bih_solidends?4096u:0u) | (bih_turnback?8192u:0u);
+	key.flags = (capsule?1u:0u) | (axis?2u:0u) | (bih_sourceclip?4u:0u) | (bih_phybrushes?8u:0u) | (bih_phyfix?16u:0u) | (bih_oldwind?64u:0u) | (bih_vphys?128u:0u) | (bih_oldbevel?256u:0u) | (bih_vphysmdl?512u:0u) | (bih_oldscale?2048u:0u) | (bih_solidends?4096u:0u) | (bih_turnback?8192u:0u) | (bih_exact?16384u:0u);
 	key.bevels = pm_trisoup_bevels.ival;
 	key.rotated = pm_rotatedboxhulls.ival;
 	VectorCopy(start, key.v+0);
@@ -2326,6 +2448,8 @@ static qboolean BIH_TraceUncached(model_t *model, int forcehullnum, const frames
 #endif
 	tr.trace.fraction = tr.trace.truefraction = 1;
 	tr.trace.surface = &(nullsurface.c);
+	tr.ramporder = NULL;
+	tr.clipbrushes = NULL;
 
 	if (model)	// map is loaded...
 	{
@@ -2334,6 +2458,8 @@ static qboolean BIH_TraceUncached(model_t *model, int forcehullnum, const frames
 		VectorCopy (maxs, tr.size.max);
 
 #if defined(Q2BSPS) || defined(Q3BSPS)
+		if (bih_exact)
+			tr.clipbrushes = model->clipbrushes;
 		if (bih_sourceclip && !tr.boxrotated)
 			BoxSweep_Prepare(&tr.way, tr.startpos, tr.endpos, mins, maxs);	//it goes to the middle of the box by itself
 #endif

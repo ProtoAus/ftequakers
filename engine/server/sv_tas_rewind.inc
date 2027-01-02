@@ -398,6 +398,13 @@ static void SV_TASInputInvalidate(client_t *cl)
 	}
 }
 
+/* Patch 3088: a TAS project is built from these commands and holds their angles in whole steps, so its run must go by them.
+ * What the client predicts for it is then off by less than a step of the yaw. */
+static qboolean SV_TASWholeSteps(edict_t *e)
+{
+	return SV_TASInputField(e, "run_tas_mode") || SV_TASInputField(e, "run_tas_used");
+}
+
 static int SV_TASInputCapture(const usercmd_t *cmd, sv_tas_input_t *out)
 {
 	vec3_t moves, angles;
@@ -604,6 +611,7 @@ static void SV_TASApplyInput(edict_t *e, usercmd_t *cmd, const sv_tas_input_t *i
 	VectorClear(cmd->cursor_start); VectorClear(cmd->cursor_impact);
 	cmd->cursor_entitynumber = 0;
 	memset(cmd->vr, 0, sizeof(cmd->vr));
+	cmd->fineyaw = 0;	//Patch 3087
 	for (i = 0; i < 3; ++i)
 	{
 		cmd->angles[i] = in->angle[i];

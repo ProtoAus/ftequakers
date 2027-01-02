@@ -4707,6 +4707,7 @@ typedef struct
 	float  carry;		/* <carry> sub-tick remainder before it */
 	float  mv[3];		/* forward side up, as handed to the mover */
 	vec3_t ang;			/* pitch yaw roll */
+	float  fineyaw;		/* Patch 3087: the yaw the mover used, in recordings of PMSRC_EXACTSURF; 0 absent */
 	int    bt;			/* the bits a movement reads: 1 jump 2 duck 4 speed 8 walk key */
 	int    nsam;		/* samples that preceded this row in the file */
 	int    fl;			/* v9: 1 onground as the engine read it, 2 teleport_time, 4 not WALK; -1 absent */
@@ -5841,10 +5842,12 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 						 !memcmp(physical,ln,content) && SV_PMSnapshotInput(ln+3,rate));
 					int nf = 0;
 					if(!valid && !sesbad) sesbad="snapshot replay has malformed or nonfinite input metadata";
-					if(valid) nf = sscanf(fzargs ? fzargs : ln + 3, "%i %i %f %f %f %f %f %f %f %i %i",
+					if(valid) nf = sscanf(fzargs ? fzargs : ln + 3, "%i %i %f %f %f %f %f %f %f %i %i %f",
 					           &r->pk, &r->mt, &r->carry,
 					           &r->mv[0], &r->mv[1], &r->mv[2],
-					           &r->ang[0], &r->ang[1], &r->ang[2], &r->bt, &r->fl);
+					           &r->ang[0], &r->ang[1], &r->ang[2], &r->bt, &r->fl, &r->fineyaw);
+					if (nf < 12)
+						r->fineyaw = 0;
 					if (nf < 10)
 						r->mt = -1;
 					if (nf < 11)
@@ -7148,6 +7151,7 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 				pmove.cmd.angles[0]   = SV_RecSim_AngleShort(r->ang[0]);
 				pmove.cmd.angles[1]   = SV_RecSim_AngleShort(r->ang[1]);
 				pmove.cmd.angles[2]   = SV_RecSim_AngleShort(r->ang[2]);
+				pmove.cmd.fineyaw     = r->fineyaw;	/* Patch 3087 */
 				VectorCopy(r->ang, pmove.angles);
 
 				if (exact && proxy)
@@ -7930,9 +7934,10 @@ static void SV_StepSim_f (void)
 		pmove.cmd.upmove = (int)f[15];
 		k = (int)f[16];
 		pmove.cmd.buttons = PMMover_UnpackButtons(k);
-		pmove.cmd.angles[0] = ANGLE2SHORT(f[17]);
-		pmove.cmd.angles[1] = ANGLE2SHORT(f[18]);
+		pmove.cmd.angles[0] = ANGLE2CODE(f[17]);
+		pmove.cmd.angles[1] = ANGLE2CODE(f[18]);
 		pmove.cmd.angles[2] = 0;
+		pmove.cmd.fineyaw = f[18];
 		VectorSet(pmove.angles, f[17], f[18], 0);
 
 		pmove.numphysent = 1;

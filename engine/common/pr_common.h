@@ -1362,6 +1362,7 @@ enum
 	globalfloat (input_sequence)			/*float		filled by getinputstate, read by runplayerphysics*/ \
 	globalfloat (input_timelength)			/*float		filled by getinputstate, read by runplayerphysics*/ \
 	globalvector(input_angles)				/*vector	filled by getinputstate, read by runplayerphysics*/ \
+	globalfloat (input_fineyaw)				/*FTESurf P3087: input_angles_y before it was cut to 65536 steps, where the movement goes by it; it counts while it still gives that step. Filled and read like input_angles*/ \
 	globalvector(input_movevalues)			/*vector	filled by getinputstate, read by runplayerphysics*/ \
 	globalfloat (input_buttons)				/*float		filled by getinputstate, read by runplayerphysics*/ \
 	globalfloat (input_impulse)				/*float		filled by getinputstate, read by runplayerphysics*/ \

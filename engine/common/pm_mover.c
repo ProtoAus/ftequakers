@@ -127,8 +127,9 @@ static void PMMover_Rules (mover_rules_t *r, float tick, float width)
 	r->leave_speed = 140;
 	r->step_height = movevars.stepheight;
 	r->ledge_help = movevars.snaptoground || movevars.groundquadrants;
-	/* Only the unranked Surf trial. A counted run and its replay must keep the old decision. */
-	r->check_lip = movevars.sourceversion == PMSRC_TRIAL_LIP && r->landing == MOVER_LANDING_SURF;
+	/* The numbers up to 30 keep the old decision, except the trial that had it first. */
+	r->check_lip = (movevars.sourceversion == PMSRC_TRIAL_LIP || PMSRC_IS_EXACT(movevars.sourceversion)) && r->landing == MOVER_LANDING_SURF;
+	r->exact = PMSRC_IS_EXACT(movevars.sourceversion);
 
 	r->slides = movevars.slide || (pmove.momslide & PMSLIDE_ACTIVE);	/* the setting is about brushes; an area always acts */
 	r->slide_hold_reach = 64;

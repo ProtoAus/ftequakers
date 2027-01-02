@@ -22,6 +22,7 @@ typedef struct
 	int oldscale;				//Patch 2150: 1 = a BIH_MODELSCALED prop traces its scale-1 hull (movement numbers below 19); appended likewise
 	int solidends;				//Patch 2754: 1 = the caller drops a sweep that starts solid, so its walk may end there
 	int turnback;				//Patch 3063: 1 = the box need not be square: a turned prop's triangles are met in the map's axes (pmovetst.c, PM_DoorFront only)
+	int exact;					//Patch 3087: 1 = the edges of ramps as movement numbers from 31 meet them (box_sweep.h, BOX_EXACT)
 } bih_tstate_t;
 extern FTE_TLS bih_tstate_t *bih_ts;
 size_t BIH_ThreadStateSize(void);
@@ -36,6 +37,7 @@ void BIH_ThreadState(void *state);	//NULL: the main one
 #define bih_oldscale		(bih_ts->oldscale)
 #define bih_solidends		(bih_ts->solidends)
 #define bih_turnback		(bih_ts->turnback)
+#define bih_exact			(bih_ts->exact)
 #define bih_probe_plane		(bih_ts->probe_plane)
 #define bih_probe_kind		(bih_ts->probe_kind)
 #define bih_probe_idx		(bih_ts->probe_idx)

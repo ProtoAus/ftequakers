@@ -14,6 +14,18 @@ typedef struct
 	mplane_t	*plane;
 	q2mapsurface_t	*surface;
 } q2cbrushside_t;
+/* Patch 3087, for the movement numbers from 31: what a map's own brush was before the loader added bevels, and its place in
+ * the map's leaves. Two ramps that are met at the same moment are told apart by the first leaf that has both. */
+typedef struct cliporder_s
+{
+	int			leaf, rank;
+	const struct cliporder_s *next;	// by leaf
+} cliporder_t;
+typedef struct clipbrush_s
+{
+	int			mapsides;		// the first ones of brushside
+	const cliporder_t *order;
+} clipbrush_t;
 typedef struct q2cbrush_s
 {
 	int			checkcount;		// to avoid repeated testings
@@ -21,6 +33,7 @@ typedef struct q2cbrush_s
 	vec3_t		absmins;
 	vec3_t		absmaxs;
 	int			numsides;
+	int			clip;			// Patch 3087: 1 + its place in model_t.clipbrushes, 0 = none. In what was padding (64-bit), so the size stays
 	q2cbrushside_t *brushside;
 } q2cbrush_t;
 typedef struct

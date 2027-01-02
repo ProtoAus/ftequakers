@@ -359,7 +359,20 @@ float Mover_Wish (const mover_state_t *s, const mover_input_t *in, const mover_r
 	angles[0] = flat ? 0 : in->view[0];
 	angles[1] = in->view[1];
 	angles[2] = flat ? 0 : in->view[2];
-	Mover_ViewDirs (angles, ahead, right, NULL);
+	if (flat && r->exact)
+	{
+		/* Round to radians before taking the sine and cosine. Normalize the
+		 * horizontal axes before mixing the keys, not just the result. */
+		float yaw = angles[1] * (float)(3.14159265358979323846 / 180.0);
+		float x = cosf (yaw), y = sinf (yaw);
+		float scale = 1.0f / sqrtf (x*x + y*y);
+		ahead[0] = x * scale;
+		ahead[1] = right[0] = y * scale;
+		right[1] = -ahead[0];
+		ahead[2] = right[2] = 0;
+	}
+	else
+		Mover_ViewDirs (angles, ahead, right, NULL);
 
 	for (i = 0; i < 3; i++)
 		wish[i] = ahead[i] * forward + right[i] * side;

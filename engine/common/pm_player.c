@@ -450,6 +450,7 @@ static void PMPlayer_Sweeps (qboolean on)
 	bih_oldwind = on && number < 13;		/* terrain wound the old way */
 	bih_oldbevel = on && number < 16;		/* slanted edges of far brushes a little off */
 	bih_oldscale = on && number < 19;		/* scaled props as large as without the scale */
+	bih_exact = on && PMSRC_IS_EXACT(number);	/* Patch 3087: the edges of ramps */
 	if (on)
 		pmp->sweeps = (bih_sourceclip ? PMSWEEP_BRUSH : 0) |
 			(bih_phybrushes && bih_phyfix && bih_vphys && bih_vphysmdl &&

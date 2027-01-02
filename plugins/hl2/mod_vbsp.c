@@ -584,6 +584,7 @@ typedef struct vbspinfo_s
 	int				numbrushes;
 	q2cbrush_t		*brushes;
 	q2cbrush_t		**brushfarfix;	//FTESurf Patch 1748: [numbrushes], VBSP_FarBrushFix's; NULL = the exe predates mover 16
+	clipbrush_t		*clipbrushes;	//FTESurf Patch 3087: [numbrushes], for model_t.clipbrushes; NULL = the exe predates mover 31
 	qboolean		*brushlightopaque;
 	qboolean		*brushvisopaque;	//FTESurf Patch 879: ...and hides what is behind it (VBSP_CONTENTS_LIGHTONLY)
 	model_t			*wl_trace_model;	//unregistered world-only light BIH; map-owned
@@ -1451,6 +1452,7 @@ static qboolean vbsp_tail1919;	//FTESurf Patch 1919: ...plugmodeltail1919_name: 
 static qboolean vbsp_tail2150;	//FTESurf Patch 2150: ...plugmodeltail2150_name: model_t has scaledprops/scaledknown, BIH_MODELSCALED
 static qboolean vbsp_tail2293;	//FTESurf Patch 2293: ...plugmodeltail2293_name: model_t has LightPointLightmap
 static qboolean vbsp_tail2307;	//FTESurf Patch 2307: ...plugmodeltail2307_name: model_t has blendmark/blendlog
+static qboolean vbsp_tail3087;	//FTESurf Patch 3087: ...plugmodeltail3087_name: model_t has clipbrushes
 static unsigned int vbsp_stat_vphysmodels, vbsp_stat_vphysrefused, vbsp_stat_vphyspieces;
 
 typedef struct
@@ -2998,6 +3000,7 @@ static qboolean VBSP_LoadBrushes (model_t *mod, qbyte *mod_base, vlump_t *l)
 	prv->numbrushes = count;
 	//FTESurf Patch 1748: an exe without tail 1748 has no BIH_BRUSHPAIR and no model_t farfix fields
 	prv->brushfarfix = vbsp_tail1748 ? plugfuncs->GMalloc(&mod->memgroup, sizeof(*prv->brushfarfix) * (count+1)) : NULL;
+	prv->clipbrushes = vbsp_tail3087 ? plugfuncs->GMalloc(&mod->memgroup, sizeof(*prv->clipbrushes) * (count+1)) : NULL;
 
 	/*Patch 318: reset here rather than at map load, because this is the one
 	  place the counters are filled and submodel brushes come out of the same
@@ -3035,6 +3038,11 @@ static qboolean VBSP_LoadBrushes (model_t *mod, qbyte *mod_base, vlump_t *l)
 			prv->brushvisopaque[i] = vis;
 		}
 		out->contents = VBSP_TranslateContentBits(prv, LittleLong(in->contents));
+		if (prv->clipbrushes)
+		{	//FTESurf Patch 3087
+			out->clip = i+1;
+			prv->clipbrushes[i].mapsides = out->numsides;
+		}
 		VBSP_BevelsFound(mod, out, job.found, i);
 		if (prv->brushfarfix)
 			prv->brushfarfix[i] = VBSP_FarBrushFixed(mod, out, &prv->brushsides[LittleLong(in->firstside)], LittleLong(in->numsides), job.found, i);
@@ -3150,6 +3158,52 @@ static qboolean VBSP_LoadLeafBrushes (model_t *mod, qbyte *mod_base, vlump_t *l)
 		*out = prv->brushes + (wide ? LittleLong(inl[i]) : (unsigned short)(short)LittleShort(ins[i]));
 
 	return true;
+}
+
+/*FTESurf Patch 3087: in which leaves every solid brush is, and as which one there, for two ramps that are met at the same moment
+  (com_bih.c, BIH_RampOrder).  By leaf and not by the brush's number: the order inside a leaf is the map compiler's own. */
+static void VBSP_OrderClipBrushes (model_t *mod)
+{
+	vbspinfo_t	*prv = (vbspinfo_t*)mod->meshinfo;
+	size_t		total = 0, first, count, j;
+	cliporder_t	*entry;
+	int			i;
+
+	if (!prv->clipbrushes)
+		return;
+	for (i = 0; i < mod->numleafs; i++)
+	{	//leaves may share a range, so this counts places and not the lump
+		first = mod->leafs[i].firstleafbrush;
+		count = mod->leafs[i].numleafbrushes;
+		if (count && (first > (size_t)prv->numleafbrushes || count > (size_t)prv->numleafbrushes - first))
+		{
+			Con_Printf(CON_WARNING "%s: leaf %i lists brushes that are not there\n", mod->name, i);
+			return;
+		}
+		total += count;
+	}
+	if (total > SANITY_LIMIT(*entry))
+		return;
+	entry = plugfuncs->GMalloc(&mod->memgroup, sizeof(*entry) * (total+1));
+	if (!entry)
+		return;
+	for (i = mod->numleafs; i-- > 0; )	//backwards, so that every list begins with the lowest leaf
+	{
+		first = mod->leafs[i].firstleafbrush;
+		count = mod->leafs[i].numleafbrushes;
+		for (j = 0; j < count; j++)
+		{
+			const q2cbrush_t *b = prv->leafbrushes[first+j];
+			clipbrush_t *clip = &prv->clipbrushes[b - prv->brushes];
+			if (!(b->contents & (FTECONTENTS_PLAYERCLIP|FTECONTENTS_SOLID)))
+				continue;
+			entry->leaf = i;
+			entry->rank = (int)j;
+			entry->next = clip->order;
+			clip->order = entry++;
+		}
+	}
+	mod->clipbrushes = prv->clipbrushes;
 }
 
 /*
@@ -17151,6 +17205,8 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 	noerrors = noerrors && VBSP_LoadLeafs			(mod, mod_base, &header.lumps[VLUMP_LEAFS], header.version);
 	if (noerrors && haverenderer)
 		VBSP_LoadLeafWater							(mod, mod_base, &header.lumps[VLUMP_LEAFWATERDATA]);	//FTESurf Patch 1013
+	if (noerrors)
+		VBSP_OrderClipBrushes						(mod);	//FTESurf Patch 3087
 	noerrors = noerrors && VBSP_LoadNodes			(mod, mod_base, &header.lumps[VLUMP_NODES]);
 	noerrors = noerrors && VBSP_LoadSubmodels		(mod, mod_base, &header.lumps[VLUMP_MODELS]);
 	if (!VBSP_FinishLump(mod, &latelump))	//FTESurf Patch 2778
@@ -17456,7 +17512,8 @@ static qboolean VBSP_LoadMap (model_t *mod, void *filein, size_t filelen)
 		mod = modfuncs->BeginSubmodelLoad(name);
 		//FTESurf Patch 1717: only as much of model_t as the exe has (its tails, com_mesh.h); a whole-struct copy
 		//on an older exe ran past this slot into the next model's name
-		memcpy(mod, wmod, vbsp_tail2293 ? sizeof(*mod) : vbsp_tail2150 ? offsetof(model_t, LightPointLightmap) :
+		memcpy(mod, wmod, vbsp_tail3087 ? sizeof(*mod) : vbsp_tail2307 ? offsetof(model_t, clipbrushes) :
+			vbsp_tail2293 ? offsetof(model_t, blendmark) : vbsp_tail2150 ? offsetof(model_t, LightPointLightmap) :
 			vbsp_tail1919 ? offsetof(model_t, scaledprops) :
 			vbsp_tail1748 ? offsetof(model_t, LightPointSource) :
 			vbsp_tail1717 ? offsetof(model_t, farfixbrushes) :
@@ -17914,6 +17971,7 @@ qboolean VBSP_Init(void)
 	vbsp_tail2150 = plugfuncs->GetEngineInterface(plugmodeltail2150_name, sizeof(int)) != NULL;	//FTESurf Patch 2150
 	vbsp_tail2293 = plugfuncs->GetEngineInterface(plugmodeltail2293_name, sizeof(int)) != NULL;	//FTESurf Patch 2293
 	vbsp_tail2307 = plugfuncs->GetEngineInterface(plugmodeltail2307_name, sizeof(int)) != NULL;	//FTESurf Patch 2307
+	vbsp_tail3087 = plugfuncs->GetEngineInterface(plugmodeltail3087_name, sizeof(int)) != NULL;	//FTESurf Patch 3087
 
 	//nettest: a dedicated/headless server has no client Image/renderer interface (the same condition the
 	//"hl2: VTF/VMT/TTH support unavailable" banners report).  Mark qrenderer QR_NONE so the renderer-only
