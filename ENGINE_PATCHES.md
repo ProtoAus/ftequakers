@@ -1,5 +1,27 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3081 — A load, step, reset or release lost in a dropout is sent again (client QC only: cl_warpop.qc)
+
+**Problem.** An op rides one command, and three packets carry it. With all three lost the server repeats the command before it and the op never happens. The body went back to where the server had it, or stayed held until `sl_holdoff` 0.3 s later. Where the hold's own stat was lost too, that net was disarmed and the player hung until the next load (in 0.2.24 to 0.2.27). A lost step left the list one save off.
+
+**Change.** `WarpOp_Lost`, at the start of a replay from a snapshot, looks at the ops it is past that `STAT_FS_WOPACK` has not named:
+- The body went on as if none was pressed: none ran; all go again in order.
+- Held with its release run, or not held by its load: that one goes again, which is harmless twice.
+- A newer op ran and the cursor in `STAT_FS_WOPCUR` is short by exactly the unsettled steps: those were lost.
+- Else the stat decides, once it is sure to be current: it changed in a later snapshot, or a command sent since was answered (a step waits for that twice).
+- A lost op goes after the newer ones only where both end in the same place; else it is dropped. A let-go load goes as `WOP_LOADNOW`. Three tries, 1.5 s.
+- The replay starts from the lost ops until they are carried, so the body is not drawn where the server still has it.
+- The release's net waits for the release's own answer, a second at most.
+- A lost save is not sent again: it would be at another place.
+
+**Verified (2 Jan, Linux, dedicated server and client, 5 to 300 ms, all packets lost for 90 to 200 ms every 1 to 3 s).**
+- The final build, 12 games: 62 of 952 ops lost, 44 sent again, none that had run (checked against the server's own log). The ones left alone were mostly replaced by a newer load or reset. Builds just before it: 243 lost, 171 sent again, none that had run.
+- Five games without a lost op, two of them with jitter and 3 to 5% loss: nothing sent again.
+- Sent again about 0.35 to 0.45 s after the press at 300 ms, 0.1 s at 5 ms.
+- `tools/test_savelock_burst.py`: 1001 checks. No compiler warning. An independent review with a model of the netcode: two rare doubles found and closed.
+- Not verified: Windows; a real player on a bad line.
+- Left: a step lost right before a reset leaves the list one off, as before; after a hang of about a second some are still missed; a save inside a teleport only the server knows can be stepped past once in thousands of dropouts.
+
 ## Patch 3080 — Saves in quick succession are instant at high ping (client QC only: cl_warpop.qc, cl_trailrequest.qc, cl_trail.qc)
 
 **Problem.** A save rides one command and is predicted (P1547), but only one could wait for its answer. At 300 ms:
